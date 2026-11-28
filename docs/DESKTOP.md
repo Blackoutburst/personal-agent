@@ -205,3 +205,8 @@ Not verified in a live Electron window on Windows (no signing-in possible here);
   DOM stand-in, and headless-Chromium screenshots (the #78 browser, not the verify steps, which have no script step) of the card in each
   state, light/dark and with a changed accent, on `public/companion.css`. Unverified: the card inside the real app page and
   that electron-updater's `downloadUpdate()` after a user-click behaves as in its docs. Version 0.5.0.
+- #113: the Windows icons (tray, window/taskbar via `build/icon.png`, exe/installer via `build/icon.ico`) are the companion on a
+  transparent background, cropped to a ~3% margin (the old art was an opaque cream square with wide margins). Regenerate
+  with `python3 desktop/scripts/make-icons.py` (Pillow + numpy) from `desktop/art/companion-source.png`; `public/icons`
+  (web/PWA/Android) is untouched. Pixel-checked by `test/desktop-icon-art.test.mjs` (corner alpha 0, coverage >= 85% for the
+  png and each .ico image). **Not seen on real Windows**: how the taskbar, tray and Explorer actually render it.
