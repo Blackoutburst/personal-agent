@@ -46,7 +46,7 @@ export const wakeToolFilter = (kind, { manager = false } = {}) => {
 };
 const baseWakeFilter = kind => name => !WEB_TOOLS.includes(name) && !['mcp__scheduler__create_release_watch', 'mcp__scheduler__create_topic_watch', 'mcp__scheduler__update_release_watch',
   'mcp__scheduler__create_event', 'mcp__scheduler__update_event', 'mcp__scheduler__delete_event', 'mcp__scheduler__github_create_repo',
-  'mcp__scheduler__read_x_post', 'mcp__scheduler__watch_x_video'].includes(name)
+  'mcp__scheduler__read_x_post', 'mcp__scheduler__watch_x_video', 'mcp__scheduler__watch_video'].includes(name)
   // The companion's own wakes (#54) and contact wakes (#58) never send mail: mail stays with owner chats and Board/mail wakes.
   && !(TALKING_WAKES.includes(kind) && name === 'mcp__scheduler__mail_send')
   // Nor do they launch or stop agents (#72): that follows owner chats and Board wakes (runner events arrive as Board wakes).

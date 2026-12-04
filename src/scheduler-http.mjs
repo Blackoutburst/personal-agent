@@ -2,6 +2,7 @@ import { SchedulerError } from './scheduler.mjs';
 import { calendarOperation, isCalendarAction } from './calendar.mjs';
 import { githubOperation } from './github.mjs';
 import { xOperation } from './x-posts.mjs';
+import { videoOperation } from './video-watch.mjs';
 import { mailOperation } from './mail.mjs';
 import { studioCalendarOperation } from './studio-calendar.mjs';
 import { agentsOperation } from './agent-runner-client.mjs';
@@ -13,13 +14,15 @@ const exact = (value, keys) => value && typeof value === 'object' && !Array.isAr
 // Shared by the freshly authenticated owner UI and the application-owned tool broker.
 // Only the browser path may change quiet hours or opt in to proactive heartbeats.
 // Calendar actions (#44) travel the same two paths.
-export async function schedulerOperation(scheduler, companionId, payload, { allowSettings = false, calendar = null, github = null, x = null, mail = null, studioCalendar = null, agents = null, unattended = false } = {}) {
+export async function schedulerOperation(scheduler, companionId, payload, { allowSettings = false, calendar = null, github = null, x = null, video = null, mail = null, studioCalendar = null, agents = null, unattended = false } = {}) {
   // C-chan's agent runner (#72): companion tool path only, for the owners allowed to manage agents.
   if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'agents') return agentsOperation(agents, companionId, payload.input, { unattended: unattended === true });
   // GitHub tools (#45) exist only on the companion's tool path; the owner manages the link in Me › Connectors.
   if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'github') return githubOperation(github, companionId, payload.input);
   // X post reading (#46) likewise exists only for the companion's tools.
   if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'x') return xOperation(x, companionId, payload.input);
+  // Watching an uploaded video file (#114) is companion-only too; the path rules live in src/video-watch.mjs and src/files.mjs.
+  if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'video') return videoOperation(video, companionId, payload.input);
   // The mail connector (#50) likewise: its limits are enforced in src/mail.mjs.
   if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'mail') return mailOperation(mail, companionId, payload.input);
   // The shared Studio calendar (#65) on the companion's tool path; membership is checked in src/studio-calendar.mjs.

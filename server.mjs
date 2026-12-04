@@ -31,6 +31,7 @@ import { Studio, createStudioHttp } from './src/studio.mjs';
 import { StudioCalendar } from './src/studio-calendar.mjs';
 import { OwnerProfiles, createOwnerProfileHttp } from './src/owner-profile.mjs';
 import { XPosts } from './src/x-posts.mjs';
+import { VideoWatcher } from './src/video-watch.mjs';
 import { SecretBox } from './src/secrets.mjs';
 import { DiscordLinks, DiscordBridge } from './src/discord.mjs';
 import { FileStore, FileError, FILE_LIMITS } from './src/files.mjs';
@@ -141,7 +142,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   let companionHttp;
   let studioHttp;
   let ownerProfileHttp, desktopHttp;
-  let schedulerHttp, schedulerService, schedulerStore, calendar = null, studioCalendar = null, github = null, mail = null, x = null, discord = null;
+  let schedulerHttp, schedulerService, schedulerStore, calendar = null, studioCalendar = null, github = null, mail = null, x = null, video = null, discord = null;
   let groupChat = null, groupHttp = null;
   let asr = null, files = null, fileHttp, contacts = null, weather = null, boardCompanion = null, agents = null, agentEvents = null, agentOwners = [], pushDevices = null, pushNotifier = null, webPush = null, webPushNotifier = null, connectors = null;
   let activeClients = null, pushHold = null, minecraft = null;
@@ -243,7 +244,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
           return fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
         }
         const parsed = await readJsonBody(req, 16384);
-        const result = parsed.failure ?? await schedulerOperation(schedulerService, companionId, parsed.value, { calendar, github, mail, x, studioCalendar, agents,
+        const result = parsed.failure ?? await schedulerOperation(schedulerService, companionId, parsed.value, { calendar, github, mail, x, video, studioCalendar, agents,
           unattended: unattendedTokens.has(token) });
         if (result.closeConnection) res.setHeader('connection', 'close');
         return send(result.status, result.body);
@@ -344,7 +345,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
               env: { COMPANION_SCHEDULER_URL: `http://127.0.0.1:${server.address().port}/internal/scheduler`,
                 COMPANION_SCHEDULER_TOKEN: tokenFor(companionId, unattended === true) }, allowedTools: ['create_schedule', 'list_schedules', 'cancel_schedule', 'schedule_followup', 'cancel_followup', 'create_release_watch', 'create_topic_watch', 'update_release_watch',
                   'list_calendar', 'create_event', 'update_event', 'delete_event',
-                  'github_list_repos', 'github_repo', 'github_pulls', 'github_pull', 'github_create_repo', 'read_x_post', 'watch_x_video',
+                  'github_list_repos', 'github_repo', 'github_pulls', 'github_pull', 'github_create_repo', 'read_x_post', 'watch_x_video', 'watch_video',
                   'mail_status', 'mail_inbox', 'mail_read', 'mail_send', 'mail_mark_handled', 'mail_opt_out',
                   'studio_calendar_list', 'studio_calendar_create', 'studio_calendar_update', 'studio_calendar_delete',
                   // C-chan's agent runner (#72) and roster (#73), only for the owners allowed to manage agents.
@@ -455,6 +456,8 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
       x = new XPosts({ store, files, secrets: new SecretBox({ keyFile: githubOptions.keyFile ?? process.env.COMPANION_SECRETS_KEY
         ?? join(process.env.HOME ?? '', '.config/personal-agent/connector-secrets.key') }), ...(xOptions.fetchImpl ? { fetchImpl: xOptions.fetchImpl } : {}),
         transcriber: xOptions.transcriber !== undefined ? xOptions.transcriber : asr });
+      // Uploaded video files (#114): the same frames + transcript pipeline, on demand with watch_video.
+      video = new VideoWatcher({ files, transcriber: xOptions.transcriber !== undefined ? xOptions.transcriber : asr });
       // Mail (#50, docs/MAIL.md): the mailbox from this owner's owners.json entry, read and sent on the server only.
       // #64: owners sharing one address share one mailbox state, kept under the first such owner's companion id.
       mail = new Mail({ store, configFor: companionId => runner?.ownerFor(companionId)?.mail ?? null,

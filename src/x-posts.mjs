@@ -8,10 +8,10 @@
 // Read-only: only GET requests to the two APIs and the twimg media hosts; there is no posting, liking, following or DMs.
 // Everything fetched is untrusted data. Protected and deleted posts fail with a clear code instead of a guess.
 // Media is saved in the companion's workspace under inbox/x/<post id>/ so the model can open the pictures.
-import { execFile } from 'node:child_process';
-import { lstatSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, unlinkSync, readdirSync } from 'node:fs';
+import { lstatSync, mkdtempSync, openSync, closeSync, writeSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extractFrames, transcribeVideo } from './video-watch.mjs';
 
 export class XError extends Error {
   constructor(code, status = 400) { super(code); this.name = 'XError'; this.code = code; this.status = status; }
@@ -19,8 +19,7 @@ export class XError extends Error {
 
 const LINK = /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx|fixvx)\.com\/(?:i\/web|i|[A-Za-z0-9_]{1,15})\/status(?:es)?\/(\d{1,20})(?!\d)/gi;
 const MEDIA_HOSTS = new Set(['pbs.twimg.com', 'video.twimg.com']);
-const LIMITS = Object.freeze({ links: 3, photos: 4, image: 8 * 1024 ** 2, video: 80 * 1024 ** 2, videoSeconds: 600,
-  transcriptSeconds: 300, transcript: 6000, text: 4000 });
+const LIMITS = Object.freeze({ links: 3, photos: 4, image: 8 * 1024 ** 2, video: 80 * 1024 ** 2, videoSeconds: 600, text: 4000 });
 export const X_MESSAGES = Object.freeze({
   X_NOT_FOUND: 'This post does not exist any more, or never did (deleted, or the account is suspended).',
   X_PROTECTED: 'This post is from a protected account, so it cannot be read.',
@@ -39,8 +38,6 @@ export function statusLinks(text) {
 const postId = link => { const id = /^\d{1,20}$/.test(String(link)) ? String(link) : statusLinks(link)[0]; if (!id) throw new XError('X_INVALID_LINK'); return id; };
 const clip = (value, size = LIMITS.text) => typeof value === 'string' ? (value.length > size ? value.slice(0, size) + '…' : value) : null;
 const iso = value => { const time = typeof value === 'number' ? value * 1000 : Date.parse(value); return Number.isFinite(time) ? new Date(time).toISOString() : null; };
-const run = (file, args, timeout) => new Promise((resolve, reject) => execFile(file, args, { timeout, maxBuffer: 4 * 1024 ** 2, env: { PATH: process.env.PATH, HOME: process.env.HOME ?? '' } },
-  (error, stdout) => error ? reject(error) : resolve(stdout)));
 
 // FxTwitter status → the app's post shape.
 function fromFx(tweet, depth = 0) {
@@ -231,23 +228,10 @@ export class XPosts {
         return result;
       }
       const file = await this.#download(pick.url, join(work, 'video.mp4'), LIMITS.video, 'video');
-      const duration = target.duration || 10, count = duration <= 15 ? 3 : duration <= 60 ? 5 : 6;
-      for (const name of readdirSync(folder)) if (/^frame-\d+\.jpg$/.test(name)) rmSync(join(folder, name), { force: true });
-      for (let index = 0; index < count; index++) {
-        const at = (duration * (index + 0.5) / count).toFixed(2), dest = join(folder, `frame-${index + 1}.jpg`);
-        try { await run(this.#ffmpeg, ['-nostdin', '-loglevel', 'error', '-ss', at, '-i', file, '-frames:v', '1', '-vf', 'scale=min(768\\,iw):-2', '-q:v', '4', '-y', dest], 30000); result.frames.push({ at: Number(at), path: dest }); }
-        catch { /* a frame past the end */ }
-      }
+      const duration = target.duration || 10;
+      result.frames = await extractFrames({ ffmpeg: this.#ffmpeg, file, folder, duration });
       if (target.type === 'gif') result.notes.push('A looping GIF: no sound.');
-      else if (!this.#transcriber) result.notes.push('Speech transcription is not set up on this server.');
-      else if (duration > LIMITS.transcriptSeconds) result.notes.push(`No transcript: the video is longer than ${LIMITS.transcriptSeconds / 60} minutes.`);
-      else {
-        try {
-          const spoken = await this.#transcriber.transcribe(file);
-          result.transcript = spoken.text?.trim() ? { language: spoken.language ?? null, text: clip(spoken.text.trim(), LIMITS.transcript) } : null;
-          if (!result.transcript) result.notes.push('No speech heard.');
-        } catch { result.notes.push('No transcript: the video has no sound, or it could not be transcribed.'); }
-      }
+      else result.transcript = await transcribeVideo({ transcriber: this.#transcriber, file, duration, notes: result.notes });
       if (!result.frames.length) result.notes.push('No frames could be taken from the video.');
       return result;
     } finally { rmSync(work, { recursive: true, force: true }); }
