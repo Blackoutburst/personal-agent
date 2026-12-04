@@ -3,13 +3,12 @@
 // uploaded (app or Discord DM, found under inbox/), watched on demand with watch_video. Uploading stays cheap: nothing is
 // decoded until the companion asks. File names and contents are untrusted: every child process gets an argument array.
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { FileError, sniffMime } from './files.mjs';
+import { join } from 'node:path';
+import { FileError, sniffMime, framesKey } from './files.mjs';
 
-export const VIDEO_LIMITS = Object.freeze({ video: 80 * 1024 ** 2, videoSeconds: 600, transcriptSeconds: 300, transcript: 6000, frames: 6 });
+export const VIDEO_LIMITS = Object.freeze({ video: 80 * 1024 ** 2, videoSeconds: 600, transcriptSeconds: 300, transcript: 6000, frames: 6, folders: 20 });
 export const VIDEO_MESSAGES = Object.freeze({
   VIDEO_INVALID_PATH: 'Give the path of a file inside your own workspace, for example inbox/<thread>/clip.mp4.',
   VIDEO_NOT_FOUND: 'That file does not exist in your workspace.',
@@ -60,13 +59,13 @@ export async function transcribeVideo({ transcriber, file, duration, notes }) {
 
 // watch_video: a video file in the companion's own workspace.
 export class VideoWatcher {
-  #files; #ffmpeg; #ffprobe; #transcriber;
+  #files; #ffmpeg; #ffprobe; #transcriber; #busy = new Map(); // key -> queue tail: one call per file at a time
   constructor({ files, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', transcriber = null }) { this.#files = files; this.#ffmpeg = ffmpeg; this.#ffprobe = ffprobe; this.#transcriber = transcriber; }
 
   async watch(companionId, path) {
     if (typeof path !== 'string' || !path || path.length > 4096 || /[\x00-\x1f]/.test(path)) throw new VideoError('VIDEO_INVALID_PATH');
-    let name, bytes;
-    try { ({ name, bytes } = this.#files.readWorkspaceFile(companionId, path, VIDEO_LIMITS.video)); }
+    let name, bytes, resolved;
+    try { ({ name, bytes, path: resolved } = this.#files.readWorkspaceFile(companionId, path, VIDEO_LIMITS.video)); }
     catch (error) {
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR') throw new VideoError('VIDEO_NOT_FOUND', 404);
       if (error instanceof FileError) throw new VideoError(error.code === 'FILE_TOO_LARGE' ? 'VIDEO_TOO_LARGE' : error.code === 'INVALID_FILE' ? 'VIDEO_INVALID_PATH' : error.code === 'FILE_PATH_REJECTED' ? 'VIDEO_PATH_REJECTED' : 'VIDEO_UNAVAILABLE', error.code === 'FILE_PATH_REJECTED' ? 403 : error.code === 'FILE_TOO_LARGE' ? 413 : error.status);
@@ -74,8 +73,16 @@ export class VideoWatcher {
       throw new VideoError('VIDEO_UNAVAILABLE', 503);
     }
     if (!/^video\//.test(sniffMime(bytes))) throw new VideoError('VIDEO_NOT_VIDEO', 415);
+    // One folder per resolved file (a relative and an absolute path to it are the same), one call at a time per folder.
+    const key = framesKey(resolved), key2 = companionId + key, previous = this.#busy.get(key2) ?? Promise.resolve();
+    const turn = previous.catch(() => {}).then(() => this.#watch(companionId, key, name, bytes));
+    const tail = turn.catch(() => {}); this.#busy.set(key2, tail);
+    try { return await turn; } finally { if (this.#busy.get(key2) === tail) this.#busy.delete(key2); }
+  }
+
+  async #watch(companionId, key, name, bytes) {
     let folder;
-    try { folder = this.#files.workspaceDir(companionId, 'inbox', 'video-frames', createHash('sha256').update(resolve('/', path)).digest('hex').slice(0, 16)); }
+    try { folder = this.#files.workspaceDir(companionId, 'inbox', 'video-frames', key); }
     catch { throw new VideoError('VIDEO_UNAVAILABLE', 503); }
     const result = { name, bytes: bytes.length, duration: null, frames: [], transcript: null, notes: [],
       limits: { maxMegabytes: VIDEO_LIMITS.video / 1024 ** 2, maxMinutes: VIDEO_LIMITS.videoSeconds / 60, maxFrames: VIDEO_LIMITS.frames, transcriptMaxMinutes: VIDEO_LIMITS.transcriptSeconds / 60 } };
@@ -88,6 +95,8 @@ export class VideoWatcher {
       result.duration = Math.round(duration * 10) / 10;
       if (duration > VIDEO_LIMITS.videoSeconds) { result.notes.push(`The video is longer than ${VIDEO_LIMITS.videoSeconds / 60} minutes, so it was not opened.`); return result; }
       result.frames = await extractFrames({ ffmpeg: this.#ffmpeg, file, folder, duration });
+      // Bounded: the oldest frame folders go first (never one another call is working in).
+      this.#files.pruneVideoFrames(companionId, VIDEO_LIMITS.folders, new Set([...this.#busy.keys()].filter(k => k.startsWith(companionId)).map(k => k.slice(companionId.length))));
       if (!result.frames.length) result.notes.push('No frames could be taken from the video.');
       result.transcript = await transcribeVideo({ transcriber: this.#transcriber, file, duration, notes: result.notes });
       return result;

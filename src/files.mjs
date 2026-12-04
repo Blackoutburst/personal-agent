@@ -8,6 +8,8 @@ import { join, resolve, relative, isAbsolute, sep, basename, dirname } from 'nod
 export const FILE_LIMITS = Object.freeze({ normal: 25 * 1024 ** 2, video: 100 * 1024 ** 2,
   quota: 1024 ** 3, count: 1000, attachments: 8, pendingMs: 24 * 3600_000 });
 export const FILE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const FRAMES_KEY = /^[a-f0-9]{16}$/;
+export const framesKey = resolvedPath => createHash('sha256').update(resolvedPath).digest('hex').slice(0, 16);
 const KEY = /^[A-Za-z0-9._-]{1,80}$/;
 // The longest voice message accepted (the apps stop recording at 5 minutes).
 const VOICE_MS = 10 * 60_000, CLIENT_VOICE_MS = 3_600_000; // what the chat client accepts (public/conversation-client.mjs)
@@ -197,6 +199,8 @@ export class FileStore {
     for (const path of [this.path(row), this.path(row, true), row.voice ? this.path(row) + '.m4a' : null, row.workspace_path].filter(Boolean)) {
       try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw new FileError('FILE_UNAVAILABLE', 503); }
     }
+    // The key frames of an uploaded video go with its inbox copy.
+    if (row.workspace_path) this.removeVideoFrames(row.companion_id, row.workspace_path);
     this.db.prepare('DELETE FROM conv_files WHERE id=?').run(row.id);
   }
   removePending(companionId, id) {
@@ -305,18 +309,57 @@ export class FileStore {
     const fd = openSync(selected, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || before.ino !== info.ino || before.dev !== info.dev || !inside(realpathSync(selected), root)) { closeSync(fd); refuse('FILE_PATH_REJECTED', 403); }
-    return { fd, info, name: basename(selected) };
+    return { fd, info, name: basename(selected), path: selected };
   }
 
   // A workspace file's bytes, for the Board attach tool (at most maxBytes).
   readWorkspaceFile(companionId, path, maxBytes) {
-    const { fd, info, name } = this.#openWorkspaceFile(companionId, path);
+    const { fd, info, name, path: resolvedPath } = this.#openWorkspaceFile(companionId, path);
     try {
       if (info.size > maxBytes) refuse('FILE_TOO_LARGE', 413);
       const bytes = Buffer.alloc(info.size); let offset = 0, size;
       while (offset < bytes.length && (size = readSync(fd, bytes, offset, bytes.length - offset, null))) offset += size;
-      return { name, bytes: bytes.subarray(0, offset) };
+      return { name, bytes: bytes.subarray(0, offset), path: resolvedPath };
     } finally { closeSync(fd); }
+  }
+
+  // Video key frames (#115) live in inbox/video-frames/<key of the resolved file>/. Everything below only ever touches
+  // real (non-link) directories directly inside that folder of the companion's own workspace.
+  #framesParent(companionId) {
+    const root = this.workspaceRoot(companionId), parent = join(root, 'inbox', 'video-frames');
+    for (const path of [join(root, 'inbox'), parent]) {
+      let info; try { info = lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+      if (!info.isDirectory() || info.isSymbolicLink() || !inside(realpathSync(path), root)) return null;
+    }
+    return parent;
+  }
+  #removeFramesFolder(parent, key) {
+    if (!FRAMES_KEY.test(key)) return false;
+    const target = join(parent, key);
+    try {
+      const info = lstatSync(target);
+      if (!info.isDirectory() || info.isSymbolicLink() || dirname(realpathSync(target)) !== realpathSync(parent)) return false;
+      rmSync(target, { recursive: true, force: true }); return true;
+    } catch { return false; }
+  }
+  removeVideoFrames(companionId, resolvedPath) {
+    try { const parent = this.#framesParent(companionId); return parent ? this.#removeFramesFolder(parent, framesKey(resolvedPath)) : false; }
+    catch { return false; }
+  }
+  // Keeps the newest `keep` frame folders (by modification time), never removing the ones in `busy`. Returns the number removed.
+  pruneVideoFrames(companionId, keep, busy = new Set()) {
+    let removed = 0;
+    try {
+      const parent = this.#framesParent(companionId); if (!parent) return 0;
+      const folders = [];
+      for (const key of readdirSync(parent)) {
+        if (!FRAMES_KEY.test(key) || busy.has(key)) continue;
+        try { const info = lstatSync(join(parent, key)); if (info.isDirectory() && !info.isSymbolicLink()) folders.push({ key, time: info.mtimeMs }); } catch { /* gone */ }
+      }
+      folders.sort((a, b) => b.time - a.time || (a.key < b.key ? 1 : -1));
+      for (const { key } of folders.slice(Math.max(0, keep - busy.size))) if (this.#removeFramesFolder(parent, key)) removed++;
+    } catch { /* best effort */ }
+    return removed;
   }
 
   async outgoing(companionId, { threadId, requestId, path, caption }, current) {
