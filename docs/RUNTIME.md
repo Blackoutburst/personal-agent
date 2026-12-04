@@ -289,6 +289,14 @@ Tools (scheduler MCP, chat turns only, never wakes): `read_x_post(url)` for link
 `watch_x_video(url)`: downloads the smallest mp4 of at least ~600 kbit/s (max 80 MB, 10 minutes, else only the
 thumbnail with a note), saves 3–6 key frames with ffmpeg and transcribes speech up to 5 minutes with the speech to
 text below. Without it, videos get frames and a "transcription is not set up" note.
+`watch_video(path)` (#114) is the same frames + transcript pipeline (`src/video-watch.mjs`, shared with `watch_x_video`)
+for a video file the owner uploaded (app or Discord DM, found under the companion's `inbox/`). It is a tool the
+companion calls on demand, so uploads stay cheap and nothing is decoded until asked. The path must be a regular,
+non-linked file inside the companion's own workspace (same rules as `send_file`; no URLs); the bytes are read once,
+sniffed as mp4/mov/webm (not by name), copied to a private temp file and decoded there, so the file name never reaches a
+command line (ffprobe/ffmpeg get argument arrays). Limits: 80 MB, 10 minutes, 3 / 5 / 6 frames by length, transcript up to
+5 minutes. Frames land in `inbox/video-frames/<hash of path>/frame-N.jpg`. The result lists `limits` and `notes`: a
+too-long, too-large or undecodable video returns a clear note (or error for size / type / path) instead of a crash.
 Only GET requests reach the two APIs and the `pbs.twimg.com` / `video.twimg.com` media hosts; there is no posting,
 liking, following or DM access.
 

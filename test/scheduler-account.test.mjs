@@ -213,7 +213,7 @@ test('generated owner MCP bindings run the actual scheduler child and permit onl
   assert.deepEqual(tools.result.tools.map(tool => tool.name), ['create_schedule', 'list_schedules', 'cancel_schedule', 'schedule_followup', 'cancel_followup', 'create_release_watch', 'create_topic_watch', 'update_release_watch',
     'list_calendar', 'create_event', 'update_event', 'delete_event', 'github_list_repos', 'github_repo', 'github_pulls', 'github_pull', 'github_create_repo',
     'mail_status', 'mail_inbox', 'mail_read', 'mail_send', 'mail_mark_handled', 'mail_opt_out',
-    'studio_calendar_list', 'studio_calendar_create', 'studio_calendar_update', 'studio_calendar_delete', 'read_x_post', 'watch_x_video',
+    'studio_calendar_list', 'studio_calendar_create', 'studio_calendar_update', 'studio_calendar_delete', 'read_x_post', 'watch_video', 'watch_x_video',
     'agents_launch', 'agents_roster', 'agents_save_agent', 'agents_archive_agent', 'agents_save_team', 'agents_archive_team', 'agents_manager', 'agents_approve_project', 'agents_revoke_project', 'agents_decide', 'agents_list', 'agents_status', 'agents_merge', 'agents_stop']);
   const input = { requestId: 'from-real-mcp-child', text: 'Created through the owned scheduler tool', dueAt: iso(f.clock + 10 * MINUTE) };
   const created = toolValue(await ownerA.call('create_schedule', input));
