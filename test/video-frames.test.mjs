@@ -3,14 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BootstrapStore } from '../src/store.mjs';
 import { Conversations } from '../src/conversations.mjs';
-import { FileStore } from '../src/files.mjs';
+import { FileStore, framesKey } from '../src/files.mjs';
 import { VideoWatcher, VIDEO_LIMITS } from '../src/video-watch.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -106,25 +106,68 @@ test('real ffmpeg: frames are written, bounded folder is kept, results keep thei
   assert.equal(f.folders().length, 1);
 });
 
-// #115 round 2: the folders above the key folder are re-checked right before each removal, so a link swapped in after the earlier check is not followed.
-for (const swap of ['video-frames', 'inbox']) for (const op of ['removeVideoFrames', 'pruneVideoFrames']) {
-  test(`${op}: ${swap} swapped for a link after the check removes nothing outside`, async t => {
-    const f = setup(t), file = join(f.ws, 'inbox', 'thread', 'clip.mp4'); writeFileSync(file, MP4);
-    await f.video.watch(f.A, 'inbox/thread/clip.mp4');
-    const [key] = f.folders(); assert.match(key, /^[0-9a-f]{16}$/);
-    // "Another companion's" workspace (and a plain outside folder) holding a frames folder of the same name.
-    const other = join(f.dir, 'other-ws'), outside = join(f.dir, 'outside');
-    for (const base of [join(other, 'inbox', 'video-frames', key), join(outside, 'video-frames', key), join(outside, 'x', key)]) { mkdirSync(base, { recursive: true }); writeFileSync(join(base, 'frame-1.jpg'), 'precious'); }
-    const target = swap === 'inbox' ? join(f.ws, 'inbox') : f.framesRoot();
-    let swapped = 0;
-    f.files.framesBeforeRemoval = () => {
-      if (swapped++) return;
-      renameSync(target, target + '.real'); symlinkSync(swap === 'inbox' ? join(other, 'inbox') : join(other, 'inbox', 'video-frames'), target);
-    };
-    const result = op === 'removeVideoFrames' ? f.files.removeVideoFrames(f.A, file) : f.files.pruneVideoFrames(f.A, 0);
-    assert.ok(result === false || result === 0, 'nothing reported removed');
-    assert.equal(swapped, 1, 'the swap happened before the removal');
-    for (const base of [join(other, 'inbox', 'video-frames', key), join(outside, 'video-frames', key), join(outside, 'x', key)]) assert.equal(readFileSync(join(base, 'frame-1.jpg'), 'utf8'), 'precious');
-    assert.ok(existsSync(join(target + '.real', ...(swap === 'inbox' ? ['video-frames', key] : [key]))), 'the real folder was left alone too');
-  });
-}
+// #115 round 3: a separate process keeps exchanging (renameat2 RENAME_EXCHANGE) inbox, inbox/video-frames and a folder inside
+// a frames folder with links to an outside folder and to a second companion's frames, while removeVideoFrames and
+// pruneVideoFrames run over and over. Nothing outside the companion's own frames may ever be removed.
+const EXCHANGER = `import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+swap = libc.renameat2
+swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+stop, args = sys.argv[1], [a.encode() for a in sys.argv[2:]]
+pairs, done, i = list(zip(args[::2], args[1::2])), 0, 0
+print('ready', flush=True)
+while not os.path.exists(stop):
+    a, b = pairs[i % len(pairs)]; i += 1
+    if swap(-100, a, -100, b, 2) == 0:
+        done += 1
+        swap(-100, a, -100, b, 2)
+print(done, flush=True)
+`;
+const canExchange = (() => {
+  if (process.platform !== 'linux') return 'needs Linux';
+  try { execFileSync('python3', ['-I', '-c', 'import ctypes; ctypes.CDLL(None).renameat2'], { stdio: 'ignore' }); return false; }
+  catch { return 'python3 with renameat2 is not available'; }
+})();
+const RACE_ITERATIONS = Number(process.env.VIDEO_FRAMES_RACE_ITERATIONS) || 4000;
+
+test('frames removal under concurrent link exchanges never removes anything outside', { skip: canExchange, timeout: 600_000 }, async t => {
+  const f = setup(t), inbox = join(f.ws, 'inbox'), frames = f.framesRoot();
+  mkdirSync(frames);
+  const file = join(f.ws, 'inbox', 'thread', 'clip.mp4'), key = framesKey(file), stale = 'feedfacefeedface';
+  // What must survive: an outside folder and a second companion's frames, holding the same names as ours.
+  const outside = join(f.dir, 'outside'), outsideInbox = join(f.dir, 'outside-inbox'), other = join(f.dir, 'other-ws', 'inbox'), outsideSub = join(f.dir, 'outside-sub');
+  const precious = [join(outside, key), join(outside, stale), join(outsideInbox, 'video-frames', key), join(outsideInbox, 'video-frames', stale),
+    join(other, 'video-frames', key), join(other, 'video-frames', stale), outsideSub];
+  const plant = () => { let lost = 0; for (const dir of precious) if (!existsSync(join(dir, 'frame-1.jpg'))) { lost++; mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'frame-1.jpg'), 'precious'); } return lost; };
+  plant();
+  symlinkSync(outside, join(inbox, 'vf-out')); symlinkSync(join(other, 'video-frames'), join(inbox, 'vf-other'));
+  symlinkSync(outsideInbox, join(f.ws, 'inbox-out')); symlinkSync(other, join(f.ws, 'inbox-other'));
+  // Our own frames are (re)made through descriptors, so the test itself never writes through a swapped link.
+  const inboxFd = openSync(inbox, 'r'), framesFd = openSync(frames, 'r'); t.after(() => { closeSync(inboxFd); closeSync(framesFd); });
+  const own = (dir, name) => `/proc/self/fd/${dir}/${name}`;
+  const makeOwn = name => { try { mkdirSync(own(framesFd, name)); writeFileSync(own(framesFd, name + '/frame-1.jpg'), 'x'); mkdirSync(own(framesFd, name + '/sub')); writeFileSync(own(framesFd, name + '/sub/frame-2.jpg'), 'x'); } catch { /* still there */ } };
+  const subLink = () => { try { if (!lstatSync(own(inboxFd, 'sub-out')).isSymbolicLink()) rmSync(own(inboxFd, 'sub-out'), { recursive: true }); else return; } catch { /* missing */ } try { symlinkSync(outsideSub, own(inboxFd, 'sub-out')); } catch { /* the exchanger moved something in meanwhile */ } };
+  subLink();
+  const script = join(f.dir, 'exchanger.py'), stop = join(f.dir, 'stop'); writeFileSync(script, EXCHANGER);
+  const child = spawn('python3', ['-I', script, stop,
+    frames, join(inbox, 'vf-out'), frames, join(inbox, 'vf-other'), inbox, join(f.ws, 'inbox-out'), inbox, join(f.ws, 'inbox-other'),
+    join(frames, key, 'sub'), join(inbox, 'sub-out')], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = ''; child.stdout.on('data', chunk => { out += chunk; });
+  const exited = new Promise(done => child.on('exit', done));
+  let lost = 0, removed = 0;
+  try {
+    while (!out.includes('ready')) { if (child.exitCode !== null) assert.fail('the exchanger did not start'); await new Promise(done => setTimeout(done, 10)); }
+    for (let i = 0; i < RACE_ITERATIONS; i++) {
+      makeOwn(key); makeOwn(stale); subLink();
+      if (f.files.removeVideoFrames(f.A, file)) removed++;
+      removed += f.files.pruneVideoFrames(f.A, 0);
+      lost += plant();
+    }
+  } finally { writeFileSync(stop, ''); await exited; }
+  const exchanges = Number(out.split('\n')[1]);
+  t.diagnostic(`${RACE_ITERATIONS} iterations, ${exchanges} exchanges, ${removed} own folders removed, ${lost} outside folders lost`);
+  assert.equal(lost, 0, 'nothing outside was removed');
+  assert.ok(exchanges > 1000, 'the exchanges really ran: ' + exchanges);
+  assert.ok(removed > RACE_ITERATIONS / 10, 'own frames were still removed while racing: ' + removed);
+  for (const dir of [inbox, frames]) assert.ok(lstatSync(dir).isDirectory() && !lstatSync(dir).isSymbolicLink(), dir + ' is left in place');
+});

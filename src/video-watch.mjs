@@ -34,9 +34,10 @@ export async function probeSeconds(ffprobe, file) {
 }
 
 // Up to 3 / 5 / 6 frames spread over the video (middle of equal slices), scaled to at most 768 px wide.
-export async function extractFrames({ ffmpeg, file, folder, duration }) {
+// clear: false when the caller has already emptied the folder itself (watch_video does it through a pinned directory).
+export async function extractFrames({ ffmpeg, file, folder, duration, clear = true }) {
   const count = duration <= 15 ? 3 : duration <= 60 ? 5 : VIDEO_LIMITS.frames, frames = [];
-  for (const name of readdirSync(folder)) if (/^frame-\d+\.jpg$/.test(name)) rmSync(join(folder, name), { force: true });
+  if (clear) for (const name of readdirSync(folder)) if (/^frame-\d+\.jpg$/.test(name)) rmSync(join(folder, name), { force: true });
   for (let index = 0; index < count; index++) {
     const at = (duration * (index + 0.5) / count).toFixed(2), dest = join(folder, `frame-${index + 1}.jpg`);
     try { await run(ffmpeg, ['-nostdin', '-loglevel', 'error', '-ss', at, '-i', file, '-frames:v', '1', '-vf', 'scale=min(768\\,iw):-2', '-q:v', '4', '-y', dest], 30000); frames.push({ at: Number(at), path: dest }); }
@@ -75,14 +76,15 @@ export class VideoWatcher {
     if (!/^video\//.test(sniffMime(bytes))) throw new VideoError('VIDEO_NOT_VIDEO', 415);
     // One folder per resolved file (a relative and an absolute path to it are the same), one call at a time per folder.
     const key = framesKey(resolved), key2 = companionId + key, previous = this.#busy.get(key2) ?? Promise.resolve();
-    const turn = previous.catch(() => {}).then(() => this.#watch(companionId, key, name, bytes));
+    const turn = previous.catch(() => {}).then(() => this.#watch(companionId, key, resolved, name, bytes));
     const tail = turn.catch(() => {}); this.#busy.set(key2, tail);
     try { return await turn; } finally { if (this.#busy.get(key2) === tail) this.#busy.delete(key2); }
   }
 
-  async #watch(companionId, key, name, bytes) {
+  async #watch(companionId, key, resolved, name, bytes) {
     let folder;
-    try { folder = this.#files.workspaceDir(companionId, 'inbox', 'video-frames', key); }
+    // The previous frames of this file go first, removed through the pinned frames directory (never by path); then a fresh folder.
+    try { this.#files.removeVideoFrames(companionId, resolved); folder = this.#files.workspaceDir(companionId, 'inbox', 'video-frames', key); }
     catch { throw new VideoError('VIDEO_UNAVAILABLE', 503); }
     const result = { name, bytes: bytes.length, duration: null, frames: [], transcript: null, notes: [],
       limits: { maxMegabytes: VIDEO_LIMITS.video / 1024 ** 2, maxMinutes: VIDEO_LIMITS.videoSeconds / 60, maxFrames: VIDEO_LIMITS.frames, transcriptMaxMinutes: VIDEO_LIMITS.transcriptSeconds / 60 } };
@@ -94,7 +96,7 @@ export class VideoWatcher {
       if (duration === null) { result.notes.push('The video could not be decoded (damaged, empty or an unsupported format), so there are no frames or transcript.'); return result; }
       result.duration = Math.round(duration * 10) / 10;
       if (duration > VIDEO_LIMITS.videoSeconds) { result.notes.push(`The video is longer than ${VIDEO_LIMITS.videoSeconds / 60} minutes, so it was not opened.`); return result; }
-      result.frames = await extractFrames({ ffmpeg: this.#ffmpeg, file, folder, duration });
+      result.frames = await extractFrames({ ffmpeg: this.#ffmpeg, file, folder, duration, clear: false });
       // Bounded: the oldest frame folders go first (never one another call is working in).
       this.#files.pruneVideoFrames(companionId, VIDEO_LIMITS.folders, new Set([...this.#busy.keys()].filter(k => k.startsWith(companionId)).map(k => k.slice(companionId.length))));
       if (!result.frames.length) result.notes.push('No frames could be taken from the video.');
