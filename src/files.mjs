@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdirSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeSync,
-  renameSync, unlinkSync, readdirSync, rmSync, constants } from 'node:fs';
+  renameSync, unlinkSync, readdirSync, rmSync, rmdirSync, readlinkSync, constants } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { clientText } from './client-text.mjs';
 import { join, resolve, relative, isAbsolute, sep, basename, dirname } from 'node:path';
@@ -8,6 +8,29 @@ import { join, resolve, relative, isAbsolute, sep, basename, dirname } from 'nod
 export const FILE_LIMITS = Object.freeze({ normal: 25 * 1024 ** 2, video: 100 * 1024 ** 2,
   quota: 1024 ** 3, count: 1000, attachments: 8, pendingMs: 24 * 3600_000 });
 export const FILE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const FRAMES_KEY = /^[a-f0-9]{16}$/;
+export const framesKey = resolvedPath => createHash('sha256').update(resolvedPath).digest('hex').slice(0, 16);
+// Descriptor-relative removal of frame folders (#115), Linux only (see FileStore#withFramesDir).
+const PROC_FD = '/proc/self/fd', DIR_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0) | (constants.O_CLOEXEC ?? 0);
+const PINNED_DIRS = process.platform === 'linux' && constants.O_DIRECTORY !== undefined && constants.O_NOFOLLOW !== undefined;
+const at = (fd, name) => `${PROC_FD}/${fd}/${name}`;
+// Opens the directory `name` inside the open directory `fd`; fails (ELOOP / ENOTDIR) when `name` is a link or not a directory.
+const openAt = (fd, name) => openSync(at(fd, name), DIR_FLAGS);
+// Removes the real directory `name` inside the open directory parentFd and everything in it. Each level is opened without
+// following links and emptied through its own descriptor; entries are unlinked (unlink never follows a link) and only
+// entries that unlink reports as directories are descended into. A link in place of `name` is left alone.
+function removeTreeAt(parentFd, name, depth = 0) {
+  let fd;
+  try { fd = openAt(parentFd, name); } catch { return false; }
+  try {
+    for (const entry of readdirSync(at(fd, '.'))) {
+      try { unlinkSync(at(fd, entry)); }
+      catch (error) { if ((error.code === 'EISDIR' || error.code === 'EPERM') && depth < 8) removeTreeAt(fd, entry, depth + 1); }
+    }
+  } catch { /* best effort */ } finally { closeSync(fd); }
+  try { rmdirSync(at(parentFd, name)); return true; } catch { return false; }
+}
+const removeFramesAt = (framesFd, key) => FRAMES_KEY.test(key) && removeTreeAt(framesFd, key);
 const KEY = /^[A-Za-z0-9._-]{1,80}$/;
 // The longest voice message accepted (the apps stop recording at 5 minutes).
 const VOICE_MS = 10 * 60_000, CLIENT_VOICE_MS = 3_600_000; // what the chat client accepts (public/conversation-client.mjs)
@@ -197,6 +220,8 @@ export class FileStore {
     for (const path of [this.path(row), this.path(row, true), row.voice ? this.path(row) + '.m4a' : null, row.workspace_path].filter(Boolean)) {
       try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw new FileError('FILE_UNAVAILABLE', 503); }
     }
+    // The key frames of an uploaded video go with its inbox copy.
+    if (row.workspace_path) this.removeVideoFrames(row.companion_id, row.workspace_path);
     this.db.prepare('DELETE FROM conv_files WHERE id=?').run(row.id);
   }
   removePending(companionId, id) {
@@ -305,18 +330,59 @@ export class FileStore {
     const fd = openSync(selected, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || before.ino !== info.ino || before.dev !== info.dev || !inside(realpathSync(selected), root)) { closeSync(fd); refuse('FILE_PATH_REJECTED', 403); }
-    return { fd, info, name: basename(selected) };
+    return { fd, info, name: basename(selected), path: selected };
   }
 
   // A workspace file's bytes, for the Board attach tool (at most maxBytes).
   readWorkspaceFile(companionId, path, maxBytes) {
-    const { fd, info, name } = this.#openWorkspaceFile(companionId, path);
+    const { fd, info, name, path: resolvedPath } = this.#openWorkspaceFile(companionId, path);
     try {
       if (info.size > maxBytes) refuse('FILE_TOO_LARGE', 413);
       const bytes = Buffer.alloc(info.size); let offset = 0, size;
       while (offset < bytes.length && (size = readSync(fd, bytes, offset, bytes.length - offset, null))) offset += size;
-      return { name, bytes: bytes.subarray(0, offset) };
+      return { name, bytes: bytes.subarray(0, offset), path: resolvedPath };
     } finally { closeSync(fd); }
+  }
+
+  // Video key frames (#115) live in inbox/video-frames/<key of the resolved file>/. Removal never goes by workspace path:
+  // the workspace root, inbox and video-frames are opened one after the other (O_DIRECTORY | O_NOFOLLOW, each through
+  // /proc/self/fd/<previous fd>/<name>) and everything is then removed relative to the pinned video-frames descriptor, so
+  // a later exchange of a parent folder for a link cannot redirect it. Where /proc/self/fd does not work (not Linux),
+  // nothing is removed and the folders stay.
+  #withFramesDir(companionId, use, fallback) {
+    if (!PINNED_DIRS) return fallback;
+    const fds = [];
+    try {
+      const root = realpathSync(this.workspaceRoot(companionId));
+      const rootFd = openSync(root, DIR_FLAGS); fds.push(rootFd);
+      const top = fstatSync(rootFd), proc = lstatSync(at(rootFd, '.'));
+      // /proc/self/fd must really resolve to the open directory, or no relative removal is possible.
+      if (!top.isDirectory() || proc.dev !== top.dev || proc.ino !== top.ino) return fallback;
+      const inboxFd = openAt(rootFd, 'inbox'); fds.push(inboxFd);
+      const framesFd = openAt(inboxFd, 'video-frames'); fds.push(framesFd);
+      for (const fd of [inboxFd, framesFd]) { const info = fstatSync(fd); if (!info.isDirectory() || info.dev !== top.dev) return fallback; }
+      // At pinning time the pinned folder is the real root/inbox/video-frames (no link anywhere on the way).
+      if (readlinkSync(`${PROC_FD}/${framesFd}`) !== join(root, 'inbox', 'video-frames')) return fallback;
+      return use(framesFd);
+    } catch { return fallback; }
+    finally { for (const fd of fds.reverse()) try { closeSync(fd); } catch { /* already closed */ } }
+  }
+  removeVideoFrames(companionId, resolvedPath) {
+    return this.#withFramesDir(companionId, framesFd => removeFramesAt(framesFd, framesKey(resolvedPath)), false);
+  }
+  // Keeps the newest `keep` frame folders (by modification time), never removing the ones in `busy`. Returns the number removed.
+  pruneVideoFrames(companionId, keep, busy = new Set()) {
+    return this.#withFramesDir(companionId, framesFd => {
+      const folders = [];
+      for (const key of readdirSync(at(framesFd, '.'))) {
+        if (!FRAMES_KEY.test(key) || busy.has(key)) continue;
+        try { const info = lstatSync(at(framesFd, key)); if (info.isDirectory()) folders.push({ key, time: info.mtimeMs }); } catch { /* gone */ }
+      }
+      folders.sort((a, b) => b.time - a.time || (a.key < b.key ? 1 : -1));
+      let removed = 0;
+      for (const { key } of folders.slice(Math.max(0, keep - busy.size))) if (removeFramesAt(framesFd, key)) removed++;
+      return removed;
+    }, 0);
   }
 
   async outgoing(companionId, { threadId, requestId, path, caption }, current) {
