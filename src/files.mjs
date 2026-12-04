@@ -326,38 +326,44 @@ export class FileStore {
   // Video key frames (#115) live in inbox/video-frames/<key of the resolved file>/. Everything below only ever touches
   // real (non-link) directories directly inside that folder of the companion's own workspace.
   #framesParent(companionId) {
-    const root = this.workspaceRoot(companionId), parent = join(root, 'inbox', 'video-frames');
-    for (const path of [join(root, 'inbox'), parent]) {
-      let info; try { info = lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-      if (!info.isDirectory() || info.isSymbolicLink() || !inside(realpathSync(path), root)) return null;
-    }
-    return parent;
+    const root = realpathSync(this.workspaceRoot(companionId));
+    return this.#framesParentOk(root) ? { root, parent: join(root, 'inbox', 'video-frames') } : null;
   }
-  #removeFramesFolder(parent, key) {
+  // Re-run immediately before every removal: both folders are real directories (not links) and video-frames really is root/inbox/video-frames.
+  #framesParentOk(root) {
+    try {
+      const parent = join(root, 'inbox', 'video-frames');
+      for (const path of [join(root, 'inbox'), parent]) { const info = lstatSync(path); if (!info.isDirectory() || info.isSymbolicLink()) return false; }
+      return realpathSync(parent) === parent;
+    } catch { return false; }
+  }
+  #removeFramesFolder(root, key) {
     if (!FRAMES_KEY.test(key)) return false;
-    const target = join(parent, key);
+    this.framesBeforeRemoval?.(); // test seam: lets a test swap a link between the earlier check/listing and the removal
+    if (!this.#framesParentOk(root)) return false;
+    const parent = join(root, 'inbox', 'video-frames'), target = join(parent, key);
     try {
       const info = lstatSync(target);
-      if (!info.isDirectory() || info.isSymbolicLink() || dirname(realpathSync(target)) !== realpathSync(parent)) return false;
+      if (!info.isDirectory() || info.isSymbolicLink() || dirname(realpathSync(target)) !== parent) return false;
       rmSync(target, { recursive: true, force: true }); return true;
     } catch { return false; }
   }
   removeVideoFrames(companionId, resolvedPath) {
-    try { const parent = this.#framesParent(companionId); return parent ? this.#removeFramesFolder(parent, framesKey(resolvedPath)) : false; }
+    try { const found = this.#framesParent(companionId); return found ? this.#removeFramesFolder(found.root, framesKey(resolvedPath)) : false; }
     catch { return false; }
   }
   // Keeps the newest `keep` frame folders (by modification time), never removing the ones in `busy`. Returns the number removed.
   pruneVideoFrames(companionId, keep, busy = new Set()) {
     let removed = 0;
     try {
-      const parent = this.#framesParent(companionId); if (!parent) return 0;
-      const folders = [];
+      const found = this.#framesParent(companionId); if (!found) return 0;
+      const { root, parent } = found, folders = [];
       for (const key of readdirSync(parent)) {
         if (!FRAMES_KEY.test(key) || busy.has(key)) continue;
         try { const info = lstatSync(join(parent, key)); if (info.isDirectory() && !info.isSymbolicLink()) folders.push({ key, time: info.mtimeMs }); } catch { /* gone */ }
       }
       folders.sort((a, b) => b.time - a.time || (a.key < b.key ? 1 : -1));
-      for (const { key } of folders.slice(Math.max(0, keep - busy.size))) if (this.#removeFramesFolder(parent, key)) removed++;
+      for (const { key } of folders.slice(Math.max(0, keep - busy.size))) if (this.#removeFramesFolder(root, key)) removed++;
     } catch { /* best effort */ }
     return removed;
   }

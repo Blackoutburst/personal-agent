@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -105,3 +105,26 @@ test('real ffmpeg: frames are written, bounded folder is kept, results keep thei
   for (const r of [a, b]) { assert.equal(r.frames.length, 3); assert.ok(r.frames.every(x => readFileSync(x.path).subarray(0, 2).toString('hex') === 'ffd8')); assert.deepEqual(Object.keys(r).sort(), ['bytes', 'duration', 'frames', 'limits', 'name', 'notes', 'transcript']); }
   assert.equal(f.folders().length, 1);
 });
+
+// #115 round 2: the folders above the key folder are re-checked right before each removal, so a link swapped in after the earlier check is not followed.
+for (const swap of ['video-frames', 'inbox']) for (const op of ['removeVideoFrames', 'pruneVideoFrames']) {
+  test(`${op}: ${swap} swapped for a link after the check removes nothing outside`, async t => {
+    const f = setup(t), file = join(f.ws, 'inbox', 'thread', 'clip.mp4'); writeFileSync(file, MP4);
+    await f.video.watch(f.A, 'inbox/thread/clip.mp4');
+    const [key] = f.folders(); assert.match(key, /^[0-9a-f]{16}$/);
+    // "Another companion's" workspace (and a plain outside folder) holding a frames folder of the same name.
+    const other = join(f.dir, 'other-ws'), outside = join(f.dir, 'outside');
+    for (const base of [join(other, 'inbox', 'video-frames', key), join(outside, 'video-frames', key), join(outside, 'x', key)]) { mkdirSync(base, { recursive: true }); writeFileSync(join(base, 'frame-1.jpg'), 'precious'); }
+    const target = swap === 'inbox' ? join(f.ws, 'inbox') : f.framesRoot();
+    let swapped = 0;
+    f.files.framesBeforeRemoval = () => {
+      if (swapped++) return;
+      renameSync(target, target + '.real'); symlinkSync(swap === 'inbox' ? join(other, 'inbox') : join(other, 'inbox', 'video-frames'), target);
+    };
+    const result = op === 'removeVideoFrames' ? f.files.removeVideoFrames(f.A, file) : f.files.pruneVideoFrames(f.A, 0);
+    assert.ok(result === false || result === 0, 'nothing reported removed');
+    assert.equal(swapped, 1, 'the swap happened before the removal');
+    for (const base of [join(other, 'inbox', 'video-frames', key), join(outside, 'video-frames', key), join(outside, 'x', key)]) assert.equal(readFileSync(join(base, 'frame-1.jpg'), 'utf8'), 'precious');
+    assert.ok(existsSync(join(target + '.real', ...(swap === 'inbox' ? ['video-frames', key] : [key]))), 'the real folder was left alone too');
+  });
+}
