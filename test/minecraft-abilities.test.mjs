@@ -663,9 +663,12 @@ test('t70 root cause: each window click carries its own window\'s state id, not 
   assert.equal(patchWindowState(early), false, 'Mineflayer\'s inventory plugin not injected yet');
 });
 
-test('t70: the patch recognises the state-id listener of the pinned Mineflayer', () => {
+test('t70: the patch recognises the state-id listener of the pinned Mineflayer (skipped without packages)', t => {
   const require = createRequire(import.meta.url);
-  const source = readFileSync(require.resolve('mineflayer/lib/plugins/inventory.js'), 'utf8');
+  let inventoryPath;
+  try { inventoryPath = require.resolve('mineflayer/lib/plugins/inventory.js'); }
+  catch (error) { if (error.code === 'MODULE_NOT_FOUND') return t.skip('npm packages are not installed'); throw error; }
+  const source = readFileSync(inventoryPath, 'utf8');
   const line = /const listener = (packet => \{ stateId = packet\.stateId \})/.exec(source);
   assert.ok(line, 'mineflayer still keeps one state id from window_items and set_slot');
   assert.match(line[1].replace(/\s/g, ''), /^\(?packet\)?=>\{stateId=packet\.stateId;?\}$/, 'the pattern patchWindowState looks for');
