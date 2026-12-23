@@ -3,8 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { BotBody, validateAction, actionTimeout, ACTION_TYPES, LIMITS, patchWindowState } from '../src/minecraft-body.mjs';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { parseReply, buildPrompt, boundedState, MinecraftAgent, parseMinecraftConfig, PROMPT_LIMITS } from '../src/minecraft.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -663,9 +664,14 @@ test('t70 root cause: each window click carries its own window\'s state id, not 
   assert.equal(patchWindowState(early), false, 'Mineflayer\'s inventory plugin not injected yet');
 });
 
-test('t70: the patch recognises the state-id listener of the pinned Mineflayer', () => {
+test('t70: the patch recognises the state-id listener of the pinned Mineflayer (skipped without packages)', t => {
+  // Skip only when the mineflayer package folder is absent (searched where require would search). A folder that is there
+  // but lacks package.json, or whose inventory.js is missing, is a broken install and fails below.
   const require = createRequire(import.meta.url);
-  const source = readFileSync(require.resolve('mineflayer/lib/plugins/inventory.js'), 'utf8');
+  const packageDir = (require.resolve.paths('mineflayer') || []).map(dir => join(dir, 'mineflayer')).find(dir => existsSync(dir));
+  if (!packageDir) return t.skip('npm packages are not installed');
+  JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const source = readFileSync(join(packageDir, 'lib/plugins/inventory.js'), 'utf8');
   const line = /const listener = (packet => \{ stateId = packet\.stateId \})/.exec(source);
   assert.ok(line, 'mineflayer still keeps one state id from window_items and set_slot');
   assert.match(line[1].replace(/\s/g, ''), /^\(?packet\)?=>\{stateId=packet\.stateId;?\}$/, 'the pattern patchWindowState looks for');
