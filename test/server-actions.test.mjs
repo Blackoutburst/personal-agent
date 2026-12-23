@@ -349,15 +349,18 @@ test('redact: the time for a hostile line grows with its length, not faster', ()
   // The same amount of text twice: 16 short lines, then one line 16 times as long. Linear takes the same time for both,
   // quadratic 16 times as long for the second; twice as long is allowed, plus 100 ms for the clock's coarse steps. It is CPU
   // time of this thread, but on a busy server even that varies by five times from one moment to the next. So there is no
-  // limit in seconds, and the best of up to six measurements counts for each side. The short sizes come first, so that a
+  // limit in seconds, and the smallest of many single measurements counts for each side. The short sizes come first, so that a
   // very slow version fails soon.
   const cpu = text => { const from = process.threadCpuUsage(); redact(text); const used = process.threadCpuUsage(from); return (used.user + used.system) / 1000; };
   const check = (name, make) => {
     for (const size of [16_384, 65_536, 262_144]) {
       const small = make(size / 16), large = make(size); let short = Infinity, long = Infinity;
-      for (let i = 0; i < 6; i++) {
-        let sum = 0; for (let j = 0; j < 16; j++) sum += cpu(small);
-        short = Math.min(short, sum); long = Math.min(long, cpu(large));
+      // Load only ever adds time, so the smallest of many single runs is the best estimate of the cost without load. Each
+      // side is measured as single runs (the short side times 16 x its smallest), alternating, until the bound holds or 24
+      // rounds are used; slow code stays far above the bound in every round, so more rounds cannot make it pass.
+      for (let i = 0; i < 24; i++) {
+        for (let j = 0; j < 4; j++) short = Math.min(short, 16 * cpu(small));
+        long = Math.min(long, cpu(large));
         if (long <= 2 * short + 100) break;
       }
       assert.ok(long <= 2 * short + 100, `${name}: ${short} ms of CPU for 16 x ${size / 16} characters, ${long} ms for ${size}`);
