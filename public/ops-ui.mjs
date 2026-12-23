@@ -11,6 +11,10 @@ const KINDS = { launch: 'Lancement', escalate: 'Escalade', return: 'Retour', res
   decided_split: 'Découpage', decided_escalate_model: 'Modèle supérieur', decided_accept: 'Acceptée (revue)', decided_return: 'Renvoyée (revue)',
   decided_escalate_owner: 'Question à Blackout', decided_answer: 'Réponse', decided_pause: 'Pause', decided_approval: 'Accord de Blackout',
   decided_approval_revoked: 'Accord retiré' };
+const SERVER_STATE = { on: 'Activées', off: 'Désactivées par Blackout', not_installed: 'Pas installées sur le serveur', log_unreadable: 'Arrêtées : le journal des actions est illisible' };
+const SERVER_ACTIONS = { logs: 'Lecture des journaux', addProject: 'Ajout d\'un projet', addRepo: 'Ajout d\'un dépôt', installPackage: 'Installation d\'un paquet',
+  restartRunner: 'Redémarrage du runner', unknown: 'Action inconnue' };
+const SERVER_RESULT = { running: 'en cours', done: 'fait', refused: 'refusée', failed: 'échec' };
 export const REFRESH_MS = 10_000;
 
 export const duration = seconds => seconds < 90 ? `${Math.round(seconds)} s` : seconds < 5400 ? `${Math.round(seconds / 60)} min`
@@ -101,10 +105,25 @@ export function createOpsUI({ document, fetchImpl = fetch, home, visible = () =>
     return wrap;
   }
 
+  // Server actions (#121): what C-chan did on the server, from the runner's own log.
+  function serverActions(data) {
+    const wrap = node('div', { className: 'ops-server-actions' });
+    wrap.append(node('div', { textContent: SERVER_STATE[data.state] ?? data.state }));
+    const list = node('ul', { className: 'ops-decisions' });
+    for (const row of data.actions ?? []) {
+      const input = Object.values(row.input ?? {}).join(' '), result = row.result ?? {};
+      const added = [result.installed?.length ? `paquets : ${result.installed.join(', ')}` : '', result.newUnits?.length ? `nouveaux services : ${result.newUnits.join(', ')}` : ''].filter(Boolean).join(' · ');
+      list.append(node('li', { textContent: [when(row.at), SERVER_ACTIONS[row.action] ?? row.action, input, SERVER_RESULT[row.state] ?? row.state, row.message, added,
+        row.from === 'wake' ? 'de sa propre initiative' : ''].filter(Boolean).join(' · ') }));
+    }
+    wrap.append(list.children.length ? list : empty('Aucune action serveur pour le moment.'));
+    return wrap;
+  }
+
   function render(data) {
     body.replaceChildren(section('Agents', agents(data.agents ?? [])), section('Pipeline', pipeline(data.pipeline)),
       ...(data.manager ? [section('Gestion', manager(data.manager))] : []),
-      section('Décisions de C-chan', decisions(data.decisions ?? [])), section('Consommation', usage(data.usage)));
+      section('Décisions de C-chan', decisions(data.decisions ?? [])), ...(data.serverActions ? [section('Actions serveur', serverActions(data.serverActions))] : []), section('Consommation', usage(data.usage)));
     stamp.textContent = ` Mis à jour ${when(data.at)}`;
   }
 

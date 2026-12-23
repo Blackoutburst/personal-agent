@@ -12,6 +12,7 @@ stop or change anything from here.
 | Pipeline: todo / in progress / review / blocked / done, per ticket | read-only `list_tickets` of the runner's configured Board projects (`OpsBoard`, cached 15 s). `null` (shown as "Board unreachable") when the read fails |
 | C-chan's decisions: launched, escalated, returned, results, review, accepted, blocked | derived from the runner's event log (below) |
 | Usage: runs, turns and run time per model, last 24 h and 7 days, plan-limit stops | the runner's run list |
+| Server actions (#121): time, action, input, result, and whether they are on | the runner's action log ([SERVER-ACTIONS.md](SERVER-ACTIONS.md)). Web only |
 | Per-ticket Board messages | click a ticket: read-only `get_ticket` then `get_thread` for a ticket of an allowed project |
 
 **Explicit decisions (#76).** With manager mode, C-chan logs her decisions with a reason (`agents_decide`). They are

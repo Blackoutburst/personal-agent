@@ -1,0 +1,176 @@
+#!/usr/bin/python3 -I
+"""/usr/local/sbin/cchan-server-action (#121, docs/SERVER-ACTIONS.md): the root part of C-chan's server actions.
+
+Installed root:root 0755 by install.sh. /etc/sudoers.d/cchan-server-action lets the runner's account start exactly the
+six command lines below. The one value an action needs (a project id, a repo name, or a package name with the id of the
+runner's record) is read from stdin and checked here again, so nothing the caller writes is ever part of a sudo command line. No shell is involved.
+
+  logs-companion, logs-runner   the last lines of one of two fixed units
+  install-package               starts the unit cchan-server-package, which runs this file again as `package-unit` (not in
+                                sudoers): simulate, refuse anything but new packages from Ubuntu, install, write RESULT
+  add-repo                      apply.mjs in the agent sandbox, as cchan-agents (repos.json is in the sandbox's folder)
+  add-project, restart-runner   apply.mjs as ubuntu, in its own unit so it outlives the runner it restarts
+
+Prints one JSON object (logs: plain text). Exit 0 done or started, 2 refused or failed.
+Off switch: sudo touch /etc/cchan-server-actions.off
+"""
+import json, os, re, subprocess, sys, syslog
+
+OFF = '/etc/cchan-server-actions.off'
+NODE = '/opt/blackoutburst-platform-runtime/node-v24.22.1'
+SANDBOX_NODE = '/var/lib/cchan-agents/bin/node'
+APPLY = '/usr/local/lib/cchan-server-actions/apply.mjs'
+SELF = '/usr/local/sbin/cchan-server-action'
+RESULT = '/var/lib/cchan-server-actions/package.json'  # root-owned, readable by the runner; the last install only
+TOOLS = {'journalctl': '/usr/bin/journalctl', 'apt-get': '/usr/bin/apt-get', 'systemctl': '/usr/bin/systemctl',
+         'systemd-run': '/usr/bin/systemd-run', 'cchan-sandbox-run': '/usr/local/sbin/cchan-sandbox-run'}
+UNITS = {'logs-companion': 'personal-agent-account.service', 'logs-runner': 'cchan-agent-runner.service'}
+PROJECT = r'[0-9a-f]{32}'
+REPO = r'[a-z0-9][a-z0-9-]{0,39}'
+PACKAGE = r'[a-z0-9][a-z0-9+.-]{0,78}[a-z0-9+.]'  # Debian's rule; a trailing "-" would mean "remove" to apt
+JOB = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+# needrestart must not restart the runner or the companion after an install.
+APT_ENV = {'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_SUSPEND': '1', 'NEEDRESTART_MODE': 'l'}
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LC_ALL': 'C', **APT_ENV}
+
+# Tests only: a caller that is not root may point at fake programs. As root the paths above are always used.
+if os.geteuid() != 0:
+    fake = os.environ.get('CCHAN_ACTION_TEST_BIN')
+    if not fake:
+        sys.exit('run through sudo')
+    TOOLS = {name: os.path.join(fake, name) for name in TOOLS}
+    OFF = os.path.join(fake, 'off')
+    SELF = os.path.abspath(__file__)
+    RESULT = os.path.join(fake, 'result', 'package.json')
+
+job = None  # set in the install's unit: its answer goes to RESULT
+
+
+def finish(ok, **fields):
+    syslog.syslog('%s %s' % ('ok' if ok else 'refused', json.dumps(fields)[:900]))
+    if job:
+        os.makedirs(os.path.dirname(RESULT), mode=0o755, exist_ok=True)
+        with open(RESULT + '.new', 'w') as out:
+            json.dump({'id': job, 'ok': ok, **fields}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(RESULT + '.new', RESULT)
+    print(json.dumps({'ok': ok, **fields}))
+    sys.exit(0 if ok else 2)
+
+
+def refuse(code, message, **fields):
+    finish(False, code=code, message=message, **fields)
+
+
+def run(*args):
+    return subprocess.run([TOOLS[args[0]], *args[1:]], env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+
+
+def value(pattern):
+    line = sys.stdin.buffer.read(200).decode('ascii', 'replace')
+    line = line[:-1] if line.endswith('\n') else line
+    if not re.fullmatch(pattern, line):
+        refuse('INVALID', 'That value is not allowed.')
+    syslog.syslog('%s %s' % (sys.argv[1], line.replace('\n', ' ')))
+    return line
+
+
+def logs(unit):
+    out = run('journalctl', '--unit=' + unit, '--lines=400', '--no-pager', '--quiet', '--output=short-iso', '--no-hostname')
+    text = out.stdout
+    if len(text) > 262144:  # from a whole line on: half a line could be half a secret without its name
+        text = text[-262144:].partition('\n')[2]
+    sys.stdout.write(text)
+    sys.exit(0 if out.returncode == 0 else 2)
+
+
+def plan(name):
+    """What apt would do. Refuses unless every step is a new package from Ubuntu and `name` itself is one of them."""
+    sim = run('apt-get', '--simulate', '-y', '--no-install-recommends', 'install', '--', name)
+    if sim.returncode != 0:
+        refuse('NOT_AVAILABLE', 'apt cannot install this package.', output=sim.stdout[-1500:])
+    new = []
+    for line in sim.stdout.splitlines():
+        if line.startswith(('Remv ', 'Purg ')):
+            refuse('WOULD_REMOVE', 'Installing it would remove a package.', output=line[:300])
+        if not line.startswith('Inst '):
+            continue
+        # Inst <name> [<installed version>] (<new version> <source label>, <source label> [<arch>])
+        step = re.match(r'Inst (\S+) (\[[^\]]*\] )?\((\S+) (.+) \[[a-z0-9-]+\]\)', line)
+        if not step:
+            refuse('UNCLEAR', 'The simulation has a line that cannot be checked.', output=line[:300])
+        if step[2]:
+            refuse('WOULD_CHANGE_INSTALLED', 'Installing it would upgrade or downgrade an installed package.', output=line[:300])
+        if not all(source.startswith('Ubuntu:') for source in step[4].split(', ')):
+            refuse('NOT_UBUNTU', 'It would come from a source other than Ubuntu.', output=line[:300])
+        new.append({'name': step[1], 'version': step[3]})
+    if new and name not in [item['name'] for item in new]:
+        refuse('NOT_EXACT', 'This is not the exact name of a package.')
+    return new
+
+
+def unit_files():
+    listed = run('systemctl', 'list-unit-files', '--type=service,socket,timer', '--no-legend', '--no-pager', '--plain')
+    return {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+
+
+def start_install(name, record):
+    # Its own unit, and nothing connects it to this process or the runner (no --pipe, no --wait): stopping either one must
+    # not cut dpkg off. The fixed unit name allows one install at a time.
+    started = run('systemd-run', '--unit=cchan-server-package', '--collect', '--quiet', '--', SELF, 'package-unit', name, record)
+    if started.returncode != 0:
+        refuse('NOT_STARTED', 'The install could not be started.', output=started.stdout[-1500:])
+    finish(True, state='started')
+
+
+def install(name):
+    new = plan(name)
+    if not new:
+        finish(True, package=name, state='already_installed', installed=[], newUnits=[])
+    before = unit_files()
+    done = run('apt-get', '-y', '--no-remove', '--no-install-recommends', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', name)
+    fields = {'package': name, 'installed': new, 'newUnits': sorted(unit_files() - before)}
+    if done.returncode != 0:
+        refuse('INSTALL_FAILED', 'apt-get failed; the server may hold part of this install.', output=done.stdout[-1500:], **fields)
+    finish(True, state='installed', **fields)
+
+
+def add_repo(name):
+    out = run('cchan-sandbox-run', '--max-seconds', '60', '--', SANDBOX_NODE, APPLY, 'add-repo', name)
+    sys.stdout.write(out.stdout[-4000:])
+    sys.exit(0 if out.returncode == 0 else 2)
+
+
+def change(*args):
+    started = run('systemd-run', '--unit=cchan-server-change', '--collect', '--no-block', '--quiet', '--uid=ubuntu', '--gid=ubuntu',
+                  '--working-directory=/home/ubuntu', '--property=RuntimeMaxSec=900', '--setenv=HOME=/home/ubuntu',
+                  '--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin', NODE, APPLY, *args)
+    if started.returncode != 0:
+        refuse('NOT_STARTED', 'The change could not be started.', output=started.stdout[-1500:])
+    finish(True, state='started')
+
+
+syslog.openlog('cchan-server-action')
+verb = sys.argv[1] if len(sys.argv) == 2 else ''
+unit = len(sys.argv) == 4 and sys.argv[1] == 'package-unit' and re.fullmatch(PACKAGE, sys.argv[2]) and re.fullmatch(JOB, sys.argv[3])
+if unit:
+    os.umask(0o022)
+    job = sys.argv[3]
+if os.path.lexists(OFF):
+    refuse('OFF', 'Server actions are switched off on this server.')
+elif unit:
+    install(sys.argv[2])
+elif verb in UNITS:
+    logs(UNITS[verb])
+elif verb == 'install-package':
+    start_install(*value(PACKAGE + r'\n' + JOB).split('\n'))
+elif verb == 'add-repo':
+    add_repo(value(REPO))
+elif verb == 'add-project':
+    change('add-project', value(PROJECT))
+elif verb == 'restart-runner':
+    change('restart')
+else:
+    refuse('UNKNOWN', 'Unknown action.')

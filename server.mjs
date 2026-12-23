@@ -29,7 +29,8 @@ import { createSchedulerHttp, schedulerOperation } from './src/scheduler-http.mj
 import { Calendar } from './src/calendar.mjs';
 import { Room } from './src/room.mjs';
 import { GitHub } from './src/github.mjs';
-import { AgentRunnerClient, AgentEvents } from './src/agent-runner-client.mjs';
+import { AgentRunnerClient, AgentEvents, serverActionOperation } from './src/agent-runner-client.mjs';
+import { SERVER_TOOLS } from './src/server-actions-mcp.mjs';
 import { Mail } from './src/mail.mjs';
 import { Studio, createStudioHttp } from './src/studio.mjs';
 import { StudioCalendar } from './src/studio-calendar.mjs';
@@ -154,6 +155,8 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   let activeClients = null, pushHold = null, minecraft = null;
   const fileTurns = new Map();
   const contactTurns = new Map();
+  // #121: the turns that may ask for a server action, by a token that ends with the turn (serverTools below).
+  const serverActionTurns = new Map();
   // #94: each companion has two scheduler tokens: one for owner chats (and Board wakes), one for its own wakes
   // (unattended), so the agent tools know which kind of turn is calling.
   const schedulerTokens = new Map(), schedulerOwnerTokens = new Map(), unattendedTokens = new Set();
@@ -194,6 +197,15 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         const parsed=await readJsonBody(req,32768); if(parsed.failure) return send(parsed.failure.status,parsed.failure.body);
         try { return send(200,contacts.send(turn.companionId,parsed.value,turn)); }
         catch(error) { const known=error instanceof ContactError?error:new ContactError(); return fail(known.status,known.code,known.message); }
+      }
+      if (path === '/internal/server-actions' && mode === 'account') {
+        if (req.method !== 'POST') return fail(405, 'METHOD_NOT_ALLOWED', 'POST is required.');
+        const token = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization ?? '')?.[1], turn = token && serverActionTurns.get(token);
+        if (!turn?.current() || !agents?.allowed(turn.companionId)) return fail(401, 'SERVER_ACTION_TURN_ENDED', 'This turn may not use server actions.');
+        if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
+        const parsed = await readJsonBody(req, 4096); if (parsed.failure) return send(parsed.failure.status, parsed.failure.body);
+        const result = await serverActionOperation(agents.client, turn, parsed.value);
+        return send(result.status, result.body);
       }
       if (path === '/internal/files' && mode === 'account') {
         if (req.method !== 'POST') return fail(405, 'METHOD_NOT_ALLOWED', 'POST is required.');
@@ -419,6 +431,17 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
       const { asr: _asr, asrDir: _asrDir, ...storeOptions } = fileOptions;
       files = new FileStore({ store, dataDir, workspaceFor, asr, ...storeOptions });
       fileHttp = createFileHttp({ access, files });
+      // #121 (docs/SERVER-ACTIONS.md): the server action tools exist only in the turns this is called for: a chat turn of an
+      // agent owner, and that companion's own check-in and follow-up wakes. Group chats, Minecraft, Board, mail and contact
+      // wakes and other companions never get the tools or a token.
+      const serverTools = (companionId, current, unattended) => {
+        if (!agents?.allowed(companionId)) return null;
+        const token = randomBytes(32).toString('hex');
+        serverActionTurns.set(token, { companionId, current, unattended });
+        return { server: { name: 'server', command: process.execPath, args: [join(ROOT, 'src', 'server-actions-mcp.mjs')],
+          env: { COMPANION_SERVER_ACTIONS_URL: `http://127.0.0.1:${server.address().port}/internal/server-actions`, COMPANION_SERVER_ACTIONS_TOKEN: token },
+          allowedTools: [...SERVER_TOOLS] }, dispose: () => serverActionTurns.delete(token) };
+      };
       const fileToolsForTurn = (companionId, context) => {
         let available=[];
         try { if(context.ownerText?.trim()) available=contacts.forTurn(companionId); }
@@ -437,11 +460,19 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
             COMPANION_CONTACT_DIRECTORY:JSON.stringify(available.map(({id,name,ownerLabel})=>({id,name,ownerLabel})))
           },allowedTools:['message_companion']});
         }
-        return {servers,dispose:()=>{fileTurns.delete(token);if(contactToken)contactTurns.delete(contactToken);}};
+        // Only the owner's own words, from the app or their Discord DM; not the chat-only token API (#118).
+        const actions = context.ownerText?.trim() && context.tokenApi === false ? serverTools(companionId, context.current, false) : null;
+        if (actions) servers.push(actions.server);
+        return {servers,dispose:()=>{fileTurns.delete(token);if(contactToken)contactTurns.delete(contactToken);actions?.dispose();}};
       };
       // #58: the companion's own wakes and contact wakes get the companion-contact tool (enabled contacts only), without
       // an owner turn. Each own wake is a fresh loop-safety exchange; a contact wake continues the exchange it answers.
       const wakeTools = (companionId, context) => {
+        const contact = contactWakeTools(companionId, context), actions = ['proactive', 'followup'].includes(context.kind) ? serverTools(companionId, context.current, true) : null;
+        if (!contact || !actions) return contact ?? (actions && { servers: [actions.server], dispose: actions.dispose });
+        return { servers: [...contact.servers, actions.server], dispose: () => { contact.dispose(); actions.dispose(); } };
+      };
+      const contactWakeTools = (companionId, context) => {
         const available = contacts.forTurn(companionId);
         if (!available.length) return null;
         const exchangeId = context.kind === 'contact' ? schedulerStore.contactExchange(companionId, context.wakeId) : 'wake-' + context.wakeId;

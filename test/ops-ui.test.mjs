@@ -53,6 +53,14 @@ test('an unavailable runner shows a retry note, and clear() drops everything', a
   fail = false; await f.ui.load(); assert.match(f.home.textContent, /coder-ops/);
   f.ui.clear(); assert.equal(f.home.textContent.includes('coder-ops'), false);
 });
+test('Ops shows the server actions with time, input and result as plain text (#121)', async () => {
+  const f = fixture(() => ({ ...DATA, serverActions: { state: 'off', actions: [
+    { at: 1_760_000_000_000, action: 'installPackage', input: { name: 'jq' }, state: 'done', message: null, from: 'wake', result: { installed: ['jq 1.6', 'libjq1 1.6'], newUnits: ['x.service'] } },
+    { at: 1_760_000_000_000, action: 'unknown', input: { refused: '<b>sh</b>' }, state: 'refused', message: 'No.', from: 'chat', result: null }] } }));
+  await f.ui.show();
+  for (const part of ['Actions serveur', 'Désactivées par Blackout', 'Installation d\'un paquet · jq · fait', 'jq 1.6, libjq1 1.6', 'nouveaux services : x.service', 'de sa propre initiative', '<b>sh</b> · refusée · No.']) assert.ok(f.home.textContent.includes(part), part);
+  assert.equal(f.all().some(node => node.tag === 'b'), false);
+});
 test('Ops is a Studio app tile and durations read well', () => {
   assert.ok(APPS.some(app => app.id === 'ops')); assert.equal(duration(30), '30 s'); assert.equal(duration(600), '10 min');
 });

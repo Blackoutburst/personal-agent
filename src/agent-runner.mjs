@@ -167,7 +167,7 @@ export function reviewPrompt(run, ticket) {
 }
 
 export class AgentRunner extends EventEmitter {
-  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
+  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
   // file: JSON state file. ops: sandbox operations (see SandboxOps). reporter: Board hooks (see BoardReporter).
   // roster: C-chan's agent roster (#73); with it, every launch must name an active roster agent and follows its policy.
@@ -455,8 +455,13 @@ export class AgentRunner extends EventEmitter {
 
   #runningCount() { return this.#state.runs.filter(run => ['preparing', 'running', 'stopping'].includes(run.state)).length; }
 
+  // For a restart asked for as a server action (#121): is anything running that it would cut off (a run, its wrap-up with
+  // a release or a deploy, the deploy guard)? Queued runs do not count: they stay queued across the restart.
+  busy() { return this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
+  hold(on) { this.#actionHold = on === true; if (!on) this.#pump(); }
+
   #pump() {
-    if (this.#pumping || this.#deployHold) return; // a runner restart for a deploy is coming: queued runs wait for it
+    if (this.#pumping || this.#deployHold || this.#actionHold) return; // a runner restart is coming: queued runs wait for it
     this.#pumping = true;
     try {
       while (this.#runningCount() < this.#limits.maxConcurrent) {
@@ -588,6 +593,11 @@ export class AgentRunner extends EventEmitter {
 
   // Cleanup is confirmed only when the unit is gone and the worktree removed; the Board is told which.
   async #finish(run, outcome) {
+    this.#finishing += 1;
+    try { return await this.#wrapUp(run, outcome); } finally { this.#finishing -= 1; }
+  }
+
+  async #wrapUp(run, outcome) {
     let unitGone = false, worktreeRemoved = run.worktree === null;
     if (run.mode === 'merge') unitGone = true; // no unit and no worktree: the merge works in a throw-away clone
     else try { unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }

@@ -144,6 +144,8 @@ the run fails with `POLICY`, whatever the agent reported.
 (an explicit `base` on a work launch still wins); `main` is not touched when another branch is configured. The server
 deploy and the desktop release after a merge only ever run for `personal-agent`.
 
+C-chan can add a project id, or a repo to `repos.json` (step 1 below), herself: [SERVER-ACTIONS.md](SERVER-ACTIONS.md).
+
 **Add a repo (example: uhcos, UnholyC OS, on branch `network`).** The owner runs these once; agents never get GitHub credentials.
 
 1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)). As root, write `/var/lib/cchan-agents/repos.json`
@@ -309,6 +311,8 @@ C-chan is never woken on a timer for this:
 | `POST /roster/agents/<name>/archive` | archive it (`expectedVersion`) |
 | `POST /roster/teams` | create or update a team (`expectedVersion` to update) |
 | `POST /roster/teams/<name>/archive` | archive it (`expectedVersion`, `archiveMembers`) |
+| `POST /server-actions` | one of the fixed server actions (#121, [SERVER-ACTIONS.md](SERVER-ACTIONS.md)) |
+| `GET /server-actions/<requestId>` | its record |
 | `GET /manager` | manager mode (#76): approvals, weekly budget, attention findings, recent decisions |
 | `POST /manager/approvals` | a standing approval `{ projectId, direction, requestId }` (owner chat only) |
 | `POST /manager/approvals/<project>/revoke` | withdraw it |
