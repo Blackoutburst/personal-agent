@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
@@ -430,4 +430,53 @@ test('Board watch restarts since when the blocked reason changes (t109)', async 
   assert.equal(watch.tickets()[0].since, 1000);
   at = 3000; reason = 'new question'; await watch.poll();
   assert.equal(watch.tickets()[0].since, 3000);
+});
+
+// 200 finished runs in the state file. scrambled: newest first, the order the old #save() left behind.
+function storedRuns(dir, { scrambled = false } = {}) {
+  const runs = Array.from({ length: 200 }, (_, i) => ({ id: `old-${i}`, agent: 'coder-9', ticketId: `ticket-old-${i}`, repo: 'personal-agent',
+    mode: 'work', state: 'succeeded', createdAt: 1000 + i * 10, endedAt: i === 7 ? null : 1005 + i * 10 }));
+  const file = join(dir, 'stored.json');
+  writeFileSync(file, JSON.stringify({ runs: scrambled ? runs.reverse() : runs, events: [], seq: 0, approvals: [] }));
+  return file;
+}
+const finishRun = child => { child.say({ type: 'result', is_error: false, result: 'OUTCOME: done\nEVIDENCE: ok', session_id: 's' }); child.exit(0); };
+
+for (const scrambled of [false, true]) {
+  test(`with 200 finished runs stored, a run that ends is kept and the oldest one goes (${scrambled ? 'scrambled' : 'ordered'} file, #123)`, async t => {
+    const { r: unused, dir, ...f } = runner(t);
+    const file = storedRuns(dir, { scrambled }), options = { file, ops: f.ops, reporter: f.reporter };
+    const r = new AgentRunner(options); t.after(() => r.close());
+    const run = launch(r);
+    await until(() => f.children.length === 1); await until(() => r.get(run.id).state === 'running');
+    assert.equal(r.list().length, 201, 'an active run does not push a finished one out');
+    finishRun(f.children[0]);
+    await until(() => r.get(run.id)?.state === 'succeeded');
+    assert.equal(r.list().length, 200);
+    assert.equal(r.get('old-0'), null); assert.ok(r.get('old-1')); assert.ok(r.get('old-7'), 'no end time: its creation time counts');
+    assert.equal(r.list().at(-1).id, run.id, 'newest last');
+    await until(() => f.board.some(item => item[0] === 'finish'));
+    const reloaded = new AgentRunner(options); t.after(() => reloaded.close());
+    assert.equal(reloaded.get(run.id).state, 'succeeded'); assert.equal(reloaded.list().length, 200);
+  });
+}
+
+test('several active runs at the limit: each stays when it ends, also one that started first and ended last, and after a reload (#123)', async t => {
+  const { r: unused, dir, ...f } = runner(t);
+  const file = storedRuns(dir), options = { file, ops: f.ops, reporter: f.reporter, limits: { maxConcurrent: 3 } };
+  const r = new AgentRunner(options); t.after(() => r.close());
+  const runs = ['a', 'b', 'c'].map(name => launch(r, { agent: `coder-${name}`, ticketId: `ticket-${name}` }));
+  await until(() => f.children.length === 3); await until(() => runs.every(run => r.get(run.id).state === 'running'));
+  const childOf = run => f.children.find(child => child.unit === r.get(run.id).unit);
+  for (const [index, run] of [runs[2], runs[1], runs[0]].entries()) {
+    finishRun(childOf(run));
+    await until(() => r.get(run.id)?.state === 'succeeded');
+    for (const each of runs) assert.ok(r.get(each.id), `${each.id} is still stored`);
+    assert.equal(r.list().length, 203 - (index + 1));
+    assert.equal(r.get(`old-${index}`), null); assert.ok(r.get(`old-${index + 1}`));
+  }
+  await until(() => f.board.filter(item => item[0] === 'finish').length === 3);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).runs.slice(-3).map(run => run.id), runs.map(run => run.id));
+  const reloaded = new AgentRunner(options); t.after(() => reloaded.close());
+  for (const run of runs) assert.equal(reloaded.get(run.id).state, 'succeeded');
 });
