@@ -23,6 +23,7 @@ JOB = '0f8fad5b-d9cb-469f-a165-70867728950%s'
 
 machine = None
 real_write = guard.write_file
+real_take_space = guard.take_space
 
 
 def write_file(path, *args):
@@ -207,7 +208,16 @@ def main():
             elif step['do'] == 'restore':
                 watched.may_restore(step.get('old', False))
                 watched = guard.Guard(conf, machine)
-                watched.restore()
+                if step.get('interrupt'):  # Ctrl-C or a closed terminal while the space is tried out
+                    def interrupted(files):
+                        raise KeyboardInterrupt()
+                    guard.take_space = interrupted
+                try:
+                    watched.restore()
+                except KeyboardInterrupt:
+                    result['interrupted'] = True
+                finally:
+                    guard.take_space = real_take_space
             elif step['do'] == 'deploy':  # another release, started by the release tool or by hand
                 link = os.path.join(conf.release_root, 'current')
                 os.unlink(link)

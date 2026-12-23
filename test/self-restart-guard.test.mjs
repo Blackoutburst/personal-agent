@@ -293,6 +293,26 @@ test('restore by hand on a full disk, no restart in progress: it works, or nothi
   assert.ok(seen.indexOf('rolled_back') > 4, 'the space check refuses, not only the lock');
 });
 
+test('restore by hand interrupted during the space check: nothing is changed and no release lock is left', t => {
+  const m = machine(t);
+  m.run(arm({ at: [confirm()] }));
+  const [r, again] = m.run({ do: 'restore', old: true, interrupt: true, edit: { [m.p.owners]: BAD } }, { do: 'restore', old: true });
+  assert.deepEqual([r.interrupted, r.state, r.restarts, r.config], [true, 'confirmed', 0, BAD]); assert.ok(!existsSync(m.p.lock), 'no lock is left');
+  assert.deepEqual([again.refused, again.state, again.config], [undefined, 'rolled_back', GOOD], 'the next try is not answered with RELEASE_RUNNING');
+  // During a countdown the lock is the countdown's own: the interrupt leaves it, and the countdown goes on to its end.
+  const c = machine(t), [, , cut, end] = c.run(...broken(c.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', interrupt: true }, { do: 'drive' });
+  assert.deepEqual([cut.interrupted, cut.state, cut.restarts], [true, 'waiting', 0]);
+  assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD]); assert.ok(!existsSync(c.p.lock));
+});
+
+test('restore by hand while the state is armed: the saved state comes back, one restart, no lock left', t => {
+  const m = machine(t), busy = join(m.p.data, 'companion-activity.json'); // a running turn keeps the restart waiting
+  const [, armed, done] = m.run(arm({ at: [confirm()] }), arm({ at: [{ do: 'kill_guard', after: 0, run: 2 }], stays_stopped: true }, { later: 11 * MINUTE, edit: { [m.p.owners]: BAD, [busy]: JSON.stringify({ busy: 1, pid: process.pid }) } }), { do: 'restore' });
+  assert.deepEqual([armed.state, armed.config, armed.restarts], ['armed', BAD, 0]);
+  assert.deepEqual([done.refused, done.state, done.reason, done.restarts, done.config], [undefined, 'rolled_back', 'BY_HAND', 1, GOOD]);
+  assert.ok(!existsSync(m.p.lock)); assert.equal(readlinkSync(join(m.p.release, 'current')), `releases/${A}`); assert.equal(readFileSync(join(m.p.state, 'failed', '1'), 'utf8'), BAD, 'the edit is kept aside');
+});
+
 test('restore by hand on a full disk during a countdown: the countdown ends, and the restore goes on by itself or with the same command', t => {
   for (const next of [{ do: 'drive', fault: null }, { do: 'restore', fault: null }]) {
     const m = machine(t), r = m.run(...broken(m.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', fault: 'disk' }, next);
