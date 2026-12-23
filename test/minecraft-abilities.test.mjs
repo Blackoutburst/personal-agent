@@ -387,7 +387,9 @@ test('#70: smelt uses the nearest furnace (or places one), adds fuel, waits and 
 // ---------- Items ----------
 
 test('#70: equip (armor goes to its slot), unequip, toss, give, use_item and eat', async () => {
-  const { bot, body } = spawned();
+  // The player's pickup is announced 5 ms after the toss, on a timer; give waits for it as a condition (it ends as soon as it comes),
+  // so a long limit costs nothing here, and a busy machine cannot make the 30 ms one run out first.
+  const { bot, body } = spawned({ pace: { hit: 1, poll: 1, settle: 1, inventory: 1500, sync: 10, collect: 1500, look: 1 } });
   bot.add('iron_helmet', 1); bot.add('shield', 1); bot.add('bread', 2); bot.add('dirt', 10); bot.add('bow', 1);
   assert.equal((await body.act({ type: 'equip', item: 'iron_helmet' })).detail, 'equipped iron_helmet (head)');
   assert.equal((await body.act({ type: 'equip', item: 'shield', slot: 'offhand' })).detail, 'equipped shield (off-hand)');
