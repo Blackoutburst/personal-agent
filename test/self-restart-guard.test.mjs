@@ -149,6 +149,11 @@ const unitFile = readFileSync(join(HERE, '..', 'ops', 'server-actions', 'cchan-c
 test('the unit: no start limit may end the countdown', () => {
   assert.match(unitFile, /^\[Unit\][^[]*^StartLimitIntervalSec=0$/m); assert.doesNotMatch(unitFile, /^StartLimitBurst=/m); assert.match(unitFile, /^Restart=on-failure$/m);
 });
+test('the unit: a signal does not end the countdown, a deliberate stop does', () => {
+  const forced = /^RestartForceExitStatus=(.*)$/m.exec(unitFile)[1].split(' ');
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGPIPE']) assert.ok(forced.includes(signal), signal); // Restart=on-failure takes these four for a clean end
+  assert.doesNotMatch(unitFile, /^(RestartPreventExitStatus|SuccessExitStatus|ExecStop|RefuseManualStop)=/m); assert.match(unitFile, /^RestartSec=3$/m);
+});
 
 test('a rollback that fails stops there: not healthy, not startable, or a damaged copy', t => {
   const sick = machine(t), r = sick.run(...broken(sick.p, { never_healthy: true })).at(-1);

@@ -77,7 +77,7 @@ the code into the prompt, so it holds it for a moment; this protects against a b
 | Usage limit or provider outage | **Rollback too**, but the message says so and that the new setup was not proven wrong |
 | Reboot before the confirmation | The boot counts as the restart, and one full new countdown starts. A second reboot: rollback |
 | Reboot during a rollback | The rollback is finished |
-| The guard itself is killed | systemd starts it again; same deadline |
+| The guard itself is killed, by any signal, or crashes | systemd starts it again after 3 s, as often as needed; same deadline. Only `systemctl stop` ends it (until the next boot) |
 | Rollback fails (files cannot be restored, or not healthy within 60 s) | It stops there: one restart, no further try. `rollback_failed` |
 
 **Rollback** is: copy what is there to `failed/`, restore `saved/`, `daemon-reload`, one restart, health check (`/api/status`).

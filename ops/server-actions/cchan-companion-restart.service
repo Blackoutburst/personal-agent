@@ -9,6 +9,8 @@ StartLimitIntervalSec=0
 Type=exec
 ExecStart=/usr/local/sbin/cchan-companion-restart drive
 Restart=on-failure
+# on-failure leaves these out. `systemctl stop` still stops it: systemd never restarts after its own stop job.
+RestartForceExitStatus=SIGTERM SIGINT SIGHUP SIGPIPE
 RestartSec=3
 UMask=0077
 PrivateTmp=true
