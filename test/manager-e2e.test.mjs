@@ -65,8 +65,7 @@ function fakeSandbox(script) {
   const heads = new Map(), branchOf = new Map(), attempts = new Map(), active = new Set(), log = [];
   let commit = 0;
   const ops = {
-    async createWorktree({ agent, ticket }) { const path = `/w/${agent}-t${ticket}`, branch = `agent/${agent}/t${ticket}`; branchOf.set(path, branch); return { path, branch }; },
-    async checkout({ worktree, ref }) { heads.set(branchOf.get(worktree), heads.get(ref)); return { head: heads.get(ref) }; },
+    async createWorktree({ agent, ticket, reviewBranch }) { const path = `/w/${agent}-t${ticket}`, branch = `agent/${agent}/t${ticket}`; branchOf.set(path, branch); if (reviewBranch) heads.set(branch, heads.get(reviewBranch)); return { path, branch, head: heads.get(branch) ?? null }; },
     async removeWorktree() { return { removed: true }; },
     async unitActive(unit) { return active.has(unit); },
     async stopUnit(unit) { active.delete(unit); },
