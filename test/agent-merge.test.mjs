@@ -130,7 +130,7 @@ test('merge: a failed prepare step is an error, not a test failure, and nothing 
   assert.equal(r.mainOf(), before);
 });
 
-test('merge: the test and prepare steps go through the sandbox wrapper, git does not (#85)', async t => {
+test('merge: the test and prepare steps go through the sandbox wrapper; of git only the bundle of the sandbox clone does (#85, #128)', async t => {
   const r = repos(t);
   const head = r.onBranch(BRANCH, { 'feature.txt': 'feature\n' });
   const seen = [];
@@ -140,9 +140,9 @@ test('merge: the test and prepare steps go through the sandbox wrapper, git does
   assert.equal(result.status, 'merged', result.output);
   // The sandbox makes its own copy (from a bundle on stdin), prepare and test run in it, and the sandbox removes it.
   assert.deepEqual(seen.map(s => s.command[0] === 'sh' ? ['sh', s.command.at(-2), s.command.at(-1)] : s.command[1] === '-e' && /process.version/.test(s.command[2]) ? 'node-check' : s.command),
-    [['sh', sandboxDir, result.mergeCommit], 'node-check', ['node', '-e', '0'], ['node', '--test'], ['rm', '-rf', '--', seen[2].cwd.replace(/\/repo$/, '')]]);
+    [['git', '--git-dir', r.sandbox, 'bundle', 'create', '--quiet', '-', `refs/heads/${BRANCH}`], ['sh', sandboxDir, result.mergeCommit], 'node-check', ['node', '-e', '0'], ['node', '--test'], ['rm', '-rf', '--', seen[3].cwd.replace(/\/repo$/, '')]]);
   assert.equal(seen[0].cwd, join(r.root, 'sbroot'));
-  assert.ok(seen.slice(2, 4).every(s => s.cwd.startsWith(`${sandboxDir}/cchan-merge-test-`) && s.cwd.endsWith('/repo') && s.timeoutMs === 90_000));
+  assert.ok(seen.slice(3, 5).every(s => s.cwd.startsWith(`${sandboxDir}/cchan-merge-test-`) && s.cwd.endsWith('/repo') && s.timeoutMs === 90_000));
   assert.deepEqual(execFileSync('ls', [sandboxDir]).toString().trim(), '', 'the sandbox removed its copy');
 });
 
@@ -226,6 +226,7 @@ test('SandboxOps.merge pushes to config.merge.origin and wraps the sandbox steps
   assert.equal(r.mainOf(), result.mergeCommit); assert.notEqual(result.mergeCommit, before);
   assert.equal(git(evil, 'for-each-ref'), '', 'nothing went to the clone\'s remote');
   const calls = readFileSync(log, 'utf8').trim().split('\n');
+  assert.match(calls.shift(), / -- git --git-dir \S+\/repos\/demo\.git bundle create /, 'the agents\' clone is read by the sandbox user (#128)');
   assert.equal(calls.length, 5, 'make the copy, check node, prepare, test, remove the copy');
   assert.ok(calls[0].startsWith(`-n ${WRAPPER} --cwd ${sbroot} --max-seconds `) && / -- sh -c /.test(calls[0]), calls[0]);
   assert.ok(calls[0].endsWith(` sh ${join(sbroot, 'merge')} ${result.mergeCommit}`), calls[0]);

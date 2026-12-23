@@ -123,7 +123,7 @@ mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 if (existsSync(socket)) rmSync(socket);
 server.listen(socket, async () => {
   chmodSync(socket, 0o600);
-  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}`);
+  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}; merge check ${config.merge?.isolated === true ? 'isolated' : 'NOT isolated (config.merge.isolated, #128)'}`);
   serverActions.recover(); // before the runner starts queued runs: a restart may still be on probation
   await runner.recover();
   await poll();
