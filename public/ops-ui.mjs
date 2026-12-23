@@ -11,7 +11,7 @@ const KINDS = { launch: 'Lancement', escalate: 'Escalade', return: 'Retour', res
   decided_split: 'Découpage', decided_escalate_model: 'Modèle supérieur', decided_accept: 'Acceptée (revue)', decided_return: 'Renvoyée (revue)',
   decided_escalate_owner: 'Question à Blackout', decided_answer: 'Réponse', decided_pause: 'Pause', decided_approval: 'Accord de Blackout',
   decided_approval_revoked: 'Accord retiré' };
-const SERVER_STATE = { on: 'Activées', off: 'Désactivées par Blackout', not_installed: 'Pas installées sur le serveur' };
+const SERVER_STATE = { on: 'Activées', off: 'Désactivées par Blackout', not_installed: 'Pas installées sur le serveur', log_unreadable: 'Arrêtées : le journal des actions est illisible' };
 const SERVER_ACTIONS = { logs: 'Lecture des journaux', addProject: 'Ajout d\'un projet', addRepo: 'Ajout d\'un dépôt', installPackage: 'Installation d\'un paquet',
   restartRunner: 'Redémarrage du runner', unknown: 'Action inconnue' };
 const SERVER_RESULT = { running: 'en cours', done: 'fait', refused: 'refusée', failed: 'échec' };

@@ -97,7 +97,7 @@ export async function changeRunner({ config: configFile, changeFile, socket, pro
     return shown.ActiveState === 'active' ? Number(shown.MainPID) || 0 : 0;
   };
   // Up again: a new process that answers, and is still the same one after the settle time. For a new project also: it is
-  // loaded, and the Board still answers (one unreadable project stops the runner's whole Board watch).
+  // loaded, the Board still answers, and the runner can read this project there.
   const restart = async ready => {
     const old = await mainPid(), asked = await run(sudo, ['-n', deployCli, 'restart-runner']);
     if (!asked.ok) return { restarted: false, healthy: false, output: asked.output };
@@ -129,13 +129,13 @@ export async function changeRunner({ config: configFile, changeFile, socket, pro
     const next = withProject(text, project), saved = backup(file, text);
     replace(file, next, mode);
     undo = () => { if (readFileSync(file, 'utf8') === next) replace(file, text, mode); };
-    const result = await restart(up => up.projects?.includes(project) && (before.board?.ok !== true || up.board?.ok === true));
+    const result = await restart(up => up.projects?.includes(project) && (before.board?.ok !== true || (up.board?.ok === true && !(up.board.unreadableProjects ?? []).some(item => item.projectId === project))));
     if (result.healthy) return end('done', { runner: 'healthy', backup: saved });
     if (readFileSync(file, 'utf8') !== next) return end('restore_failed', { code: 'CHANGED', message: 'The runner is not healthy and config.json was changed by someone else meanwhile, so the backup was not restored.', backup: saved });
     replace(file, text, mode);
     if (!result.restarted) return end('failed', { code: 'RESTART_FAILED', message: 'The runner could not be restarted, so the configuration was put back.', output: result.output, backup: saved });
     const again = await restart(() => true);
-    return again.healthy ? end('restored', { code: 'RESTORED', message: 'The runner or its Board connection was not healthy with the new project, so the old configuration is back.', runner: 'healthy', backup: saved })
+    return again.healthy ? end('restored', { code: 'RESTORED', message: 'The runner was not healthy with the new project or could not read it on the Board, so the old configuration is back.', runner: 'healthy', backup: saved })
       : end('restore_failed', { code: 'UNHEALTHY', message: 'The old configuration is back, but the runner is not healthy.', backup: saved });
   } catch (error) {
     try { undo(); } catch { /* the message below says what failed; the backup is in backups/ */ }

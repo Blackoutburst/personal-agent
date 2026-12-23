@@ -44,27 +44,43 @@ hidden from them.
 
 ## Each action
 
-**Logs.** Up to 200 lines and 48,000 characters. `redact()` removes authorization and cookie lines, values next to names like
-token, secret, password or key, known token shapes, key blocks, logins in URLs, and every run of 32 or more letters and
-digits. So commit, project and session ids disappear too. It works on patterns: a password in plain prose
-("the password is x") is not recognised. The text is marked as untrusted. The log text itself is not stored.
+**Logs.** Up to 200 lines and 48,000 characters. `redact()` removes too much rather than too little:
+
+- After a name like token, secret, password, api key, authorization, cookie, credential or bearer, the **rest of the line** goes,
+  with or without `=` or `:`. After words that are also ordinary (key, session, auth, signature, pass, pin, hash) it goes when a
+  separator follows. So "Board token expired" is shown as "Board token [removed]".
+- A value that goes on over the next lines goes too: an open quote or bracket (at most 20 lines), a value that starts on the
+  next line, and single words right after a removed value.
+- Without a name: known token shapes, key blocks, logins in URLs, values in a URL's query, UUIDs, runs of 32 or more letters and digits
+  (20 if they mix both), and long mixed runs, also when the end of a line cuts one in two. Commit, project and session ids
+  disappear with them.
+
+It works on patterns. A secret in plain words that neither names it nor looks like one ("I use hunter2") is not recognised, nor
+is a value with spaces that is wrapped onto the next line without a quote. The text is marked as untrusted. The log text itself is
+not stored.
 
 **Add a project.** Refused while an agent, merge, release or deploy is running. The runner starts nothing new meanwhile;
 queued runs wait and survive. `apply.mjs` checks again (no `cchan-agent-*` unit, no deploy guard), writes a backup to
 `~/.config/cchan-agent-runner/backups/`, checks that the new file equals the old one plus this id, and replaces it by rename.
 Then it restarts the runner. Healthy means: a new process that answers on its socket with the project loaded, a working Board
-connection if there was one before (one unreadable project stops the whole Board watch), and the same process 10 seconds
+connection if there was one before, on which the runner can read the new project, and the same process 10 seconds
 later. Otherwise the backup is restored and the runner restarted once more. If someone edited `config.json` in between, their
 version stays and the result says so. Adding a project does not approve it. The file is rewritten with 2-space indentation.
 
 **Add a repo.** Backup in `/var/lib/cchan-agents/backups/`, same check, same rename. The sandbox reads `repos.json` on every
 use, so there is no restart and nothing to restore. Without a `repos.json`, the built-in list is written along.
 
-**Install a package.** The helper runs `apt-get --simulate` first and refuses if any step removes, upgrades or downgrades
+**Install a package.** The helper starts the unit `cchan-server-package` and returns. In that unit the helper
+(as `package-unit`, which sudoers does not allow anyone to call) runs `apt-get --simulate` first and refuses if any step removes, upgrades or downgrades
 something, comes from a source that is not labelled `Ubuntu`, cannot be read, or if the exact name is not among the new
 packages (virtual names and patterns make apt install something else). Then it installs with `--no-remove`, without recommended
-packages, in the unit `cchan-server-package`. It does not run `apt-get update`. If a dependency needs a newer version of an
+packages. It does not run `apt-get update`. If a dependency needs a newer version of an
 installed package, it is refused; the owner does that one.
+
+Nothing connects the unit to the runner, so an install goes on when the runner stops or restarts. The unit writes its result to
+`/var/lib/cchan-server-actions/package.json` (root-owned, the last install only) with the id of the runner's record; the runner,
+or the one started after it, reads it from there. While the unit runs, every other change is refused with `BUSY`. If the unit is gone
+without a result (a reboot, for example), the action ends as `INTERRUPTED`.
 
 The result lists every added package and every new service, socket or timer. What to know:
 
@@ -85,9 +101,15 @@ commit and rolls releases back.
 
 ## Log and off switch
 
-Every action and every refusal by the runner is kept (last 500) in `~/personal-agent-data/agent-runner/server-actions.json` with
-time, input, origin (chat or own wake), ticket and result. The Ops app shows the last 50 under "Actions serveur" (web; the
-Android tab does not show them yet). `agents_status` shows C-chan the last five. The helper also writes to syslog on its own:
+Two files in `~/personal-agent-data/agent-runner/`, both with time, input, origin (chat or own wake), ticket and result:
+
+- `server-actions.json`: every change that reached the helper. Nothing is ever dropped from it, because it is also what makes a
+  `requestId` run only once and what says that an action is still running. If it is damaged, all tools answer `LOG_UNREADABLE` until
+  the owner has looked at it. Removing it makes every old `requestId` usable again.
+- `server-actions-reads.json`: log reads and refusals by the runner, the last 500.
+
+The Ops app shows the last 50 of each in one list by time, under "Actions serveur" (web; the Android tab does not show them
+yet). `agents_status` shows C-chan the last five of each. The helper also writes to syslog on its own:
 `journalctl -t cchan-server-action`.
 
 Off, at once and for all five tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
@@ -109,15 +131,22 @@ sudo -n /usr/local/sbin/cchan-server-action logs-runner | tail -3
 Then release this version (companion and runner). Before the install the tools answer `NOT_INSTALLED`. Run the installer again
 after a merge that changes `ops/server-actions/`; the deploy does not do or announce that.
 
+## Check on the server (needs root, not covered by the tests)
+
+The tests use fake `systemd-run`, `apt-get` and `systemctl`. After the install, once: ask C-chan for a small package that is not
+installed yet, run `sudo systemctl restart cchan-agent-runner` while it installs, and check that Ops shows the install as done and
+`dpkg --audit` prints nothing.
+
 ## Remove
 
 ```sh
 sudo rm /etc/sudoers.d/cchan-server-action /usr/local/sbin/cchan-server-action
 sudo rm -r /usr/local/lib/cchan-server-actions
+sudo rm -rf /var/lib/cchan-server-actions             # the last install's result
 sudo rm -f /etc/cchan-server-actions.off
 ```
 
-The tools then answer `NOT_INSTALLED`. Backups, the log and installed packages stay.
+Not while an install runs (`systemctl is-active cchan-server-package`). The tools then answer `NOT_INSTALLED`. Backups, the log and installed packages stay.
 
 ## Known limits
 

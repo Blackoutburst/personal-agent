@@ -10,7 +10,8 @@ import { dirname } from 'node:path';
 
 export const HELPER = '/usr/local/sbin/cchan-server-action';
 export const OFF_FILE = '/etc/cchan-server-actions.off';
-const MAX_KEPT = 500, LOG_LINES = 200, LOG_CHARS = 48_000;
+export const PACKAGE_RESULT = '/var/lib/cchan-server-actions/package.json'; // written by the helper's install unit
+const MAX_READS = 500, LOG_LINES = 200, LOG_CHARS = 48_000;
 const matches = pattern => value => typeof value === 'string' && pattern.exec(value)?.[0] === value;
 const requestId = matches(/^[A-Za-z0-9._-]{1,80}$/);
 
@@ -34,68 +35,141 @@ export class ServerActionError extends Error {
   constructor(code, message) { super(message); this.name = 'ServerActionError'; this.code = code; }
 }
 
-// Takes secrets out of log text. It would rather remove too much: every long run of letters and digits goes (so commit ids
-// go too), every value next to a secret-looking name, and whole key blocks.
-const GONE = '[removed]';
+// Takes secrets out of log text. It removes too much rather than too little: after a secret-looking name the rest of the line
+// goes, whatever it is, and so does a value that continues on the next lines. Known limit: a secret in a line that neither
+// names it nor looks like one (docs/SERVER-ACTIONS.md).
+const GONE = '[removed]', OPEN_LINES = 20;
 // Repeats are bounded: a long hostile log line must not make these slow.
-const SECRET_NAME = '(?:token|secret|passw(?:or)?d|passwd|pwd|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|credential|cookie|session|authorization|signature|bearer)[\\w.-]{0,40}';
-const clean = text => String(text).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, ' ');
+const NAMED = new RegExp('(?:'
+  // These names are enough on their own ("password is x", "--token x").
+  + '(?:token|secret|passw(?:or)?d|passwd|passwort|pwd|pass[ _-]?(?:phrase|code)|mot de passe|\\bmdp\\b|(?:api|private|access|signing|encryption)[ _-]?key|credential|cookie|authori[sz]ation|bearer|jwt|[cx]srf|sess(?:ion)?[_-]?id)'
+  // These are ordinary words too, so they need a separator after them.
+  + '|(?:key|session|signature|auth|\\bsig|\\bsid|\\bpass|\\bpw|\\bpin|\\botp|\\bnonce|\\bsalt|\\bhash)(?=[\\w.-]{0,40}["\'`\\\\\\]]{0,4}\\s{0,20}(?:[:=]|%3[ad]))'
+  + ')(.*)$', 'i');
+// Nothing but the end of the name, quotes, brackets and separators after the name: the value is on the next line.
+const NO_VALUE = /^[a-z_]{0,20}[\s"'`\\:=|>,([{-]*$/i;
+const KNOWN = /\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|npm|xox[a-z]|AIza|ya29|AKIA|eyJ)[-_.]?[A-Za-z0-9_.-]{8,}/g;
+const looksSecret = run => /^[A-Za-z0-9]{32,}$/.test(run) || (/^[A-Za-z0-9]{20,}$/.test(run) && /[0-9]/.test(run) && /[A-Za-z]/.test(run))
+  || (run.length >= 24 && /[0-9]/.test(run) && /[a-z]/.test(run) && /[A-Z]/.test(run));
+// Without the time and "name[pid]:" that journalctl and the runner put in front.
+const bodyOf = line => line.replace(/^(?:\d{4}-\d\d-\d\dT\S{1,40}\s+)?(?:\S{1,60}\[\d+\]:\s?)?(?:\d{4}-\d\d-\d\dT\S{1,40}\s+)?/, '').trim();
+const clean = text => String(text).normalize('NFKC').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\p{Cf}/gu, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+// How a value after a name goes on: a RegExp for the line that ends it, or null.
+function opened(rest) {
+  if (NO_VALUE.test(rest) && !/[[({]\s*$/.test(rest)) return /\S/;
+  if (/[[({]\s*$/.test(rest)) return /^[\])}]/;
+  const quote = /^[\w.-]{0,40}["'`\\\]]{0,4}(?:\s{0,20}(?:[:=]|=>|%3[ad])\s{0,20}|\s{1,20})(\\?)("""|'''|["'`])/i.exec(rest);
+  if (quote) {
+    const value = rest.slice(quote[0].length), closed = quote[1] ? value : value.replace(/\\./g, '');
+    if (!closed.includes(quote[2])) return new RegExp(quote[2]);
+  }
+  return /\\\s*$/.test(rest) ? /\S/ : null;
+}
 export function redact(text) {
-  let inKey = false;
-  return clean(text).split('\n').map(line => {
-    const starts = /-----BEGIN [A-Z0-9 ]+-----/.test(line), ends = /-----END [A-Z0-9 ]+-----/.test(line);
-    if (inKey || starts) { inKey = !ends; return `${GONE} (key block)`; }
-    return line
-      .replace(/\b((?:set-)?cookie|(?:proxy-)?authorization)(["']?\s*[:=]\s*).*/gi, `$1$2${GONE}`)
-      .replace(/\b(bearer|basic)\s+[^\s"',;]+/gi, `$1 ${GONE}`)
-      .replace(/([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@]+@/gi, `$1${GONE}@`)
-      .replace(new RegExp(`(${SECRET_NAME}["']?\\s*[:=]\\s*)(?:"(?:[^"\\\\]|\\\\.)*"?|'(?:[^'\\\\]|\\\\.)*'?|[^\\s"',;&]+)`, 'gi'), `$1${GONE}`)
-      .replace(/\b(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|npm|xox[a-z]|AIza|ya29|AKIA|eyJ)[-_.]?[A-Za-z0-9_.-]{12,}/g, GONE)
-      .replace(/[A-Za-z0-9]{32,}/g, GONE)
-      .replace(/[A-Za-z0-9+/=_.-]{24,}/g, run => /[0-9]/.test(run) && /[a-z]/.test(run) && /[A-Z]/.test(run) && !run.includes('://') ? GONE : run);
-  }).join('\n');
+  // key: inside a key block. open: inside a value of several lines. cut: the line before ended in something removed.
+  let key = false, open = null, left = 0, cut = false;
+  const lines = clean(text).split('\n'), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const starts = /-----BEGIN [A-Z0-9 ]+-----/.test(line), ends = /-----END [A-Z0-9 ]+-----/.test(line), body = bodyOf(line);
+    if (key || starts) { key = !ends; open = null; cut = false; out.push(`${GONE} (key block)`); continue; }
+    if (open && left > 0) {
+      left--;
+      if (open.test(body)) { const name = NAMED.exec(body); open = name ? opened(name[1]) : null; left = OPEN_LINES; cut = true; }
+      out.push(GONE); continue;
+    }
+    // One word on its own right after a removed value is the rest of that value.
+    if (cut && body && !/\s/.test(body)) { out.push(GONE); continue; }
+    open = null; cut = false;
+    // A secret without a name, split over two lines: both parts together look like one.
+    const head = /[A-Za-z0-9+/=_.-]{3,200}$/.exec(line.slice(-200).trimEnd())?.[0], tail = head && /^[A-Za-z0-9+/=_.-]{3,200}/.exec(bodyOf(lines[i + 1] ?? ''))?.[0];
+    if (tail && (looksSecret(head + tail) || (head + tail).search(KNOWN) === 0)) {
+      line = line.trimEnd().slice(0, -head.length) + GONE;
+      const next = lines[i + 1].trimEnd(), at = next.length - bodyOf(next).length;
+      lines[i + 1] = next.slice(0, at) + GONE + next.slice(at + tail.length);
+    }
+    const name = NAMED.exec(line);
+    if (name) {
+      const rest = name[1];
+      line = line.slice(0, line.length - rest.length);
+      if (rest.trim()) line += (/^["']?\s{0,20}[:=]\s{0,20}/.exec(rest)?.[0] ?? ' ') + GONE;
+      open = opened(rest); left = OPEN_LINES; cut = true;
+    }
+    out.push(line
+      .replace(/\b(basic|digest)\s+[^\s"',;]+/gi, `$1 ${GONE}`)
+      .replace(/([a-z][a-z0-9+.-]{0,20}:\/\/)\S{0,500}@/gi, `$1${GONE}@`)
+      .replace(/[^\s:/@]{1,100}:[^\s@]{1,200}@/g, `${GONE}@`)
+      .replace(/([?&][\w.%-]{1,60}=)[^\s&"'#]+/g, `$1${GONE}`)
+      .replace(KNOWN, GONE)
+      .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, GONE)
+      .replace(/[A-Za-z0-9]{20,}/g, run => looksSecret(run) ? GONE : run)
+      .replace(/[A-Za-z0-9+/=_.-]{24,}/g, run => looksSecret(run) ? GONE : run));
+  }
+  return out.join('\n');
 }
 
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 const clip = (value, max) => clean(typeof value === 'string' ? value : '').slice(0, max);
 
-// Starts the helper: sudo -n <helper> <verb>, the value on stdin. Never a shell. An install is not killed half way.
+// Starts the helper: sudo -n <helper> <verb>, the value on stdin. Never a shell. An install and a restart go on in their own
+// systemd unit, so this returns soon and stopping it (or the runner) does not stop them.
 export const startHelper = (verb, value, { sudo = '/usr/bin/sudo', helper = HELPER } = {}) => new Promise(done => {
-  const child = execFile(sudo, ['-n', helper, verb], { encoding: 'utf8', maxBuffer: 1 << 20, timeout: verb === 'install-package' ? 0 : 120_000 },
+  const child = execFile(sudo, ['-n', helper, verb], { encoding: 'utf8', maxBuffer: 1 << 20, timeout: 120_000 },
     (error, stdout) => done({ ok: !error, stdout: String(stdout ?? '') }));
   child.stdin.on('error', () => {});
   child.stdin.end(value === null ? '' : value + '\n');
 });
 
+// Whether the install unit still runs. No clear answer counts as yes: an install is not given up while it may be running.
+export const installRuns = ({ systemctl = '/usr/bin/systemctl' } = {}) => new Promise(done => {
+  execFile(systemctl, ['is-active', 'cchan-server-package.service'], { encoding: 'utf8', timeout: 10_000 },
+    (error, stdout) => done(!['inactive', 'failed', 'unknown'].includes(String(stdout ?? '').trim())));
+});
+
+// Two lists. Changes (everything that got as far as the helper with a requestId) are never dropped: they answer "did this
+// requestId run" and "is something running". Log reads and refusals change nothing; they have their own, bounded list.
 export class ServerActions {
-  #runner; #file; #changeFile; #helper; #offFile; #start; #log; #now; #pollMs; #changeMs; #records; #timer = null;
-  // runner: the AgentRunner (busy(), hold(on)). file: the action log. changeFile: shared with apply.mjs (one restart).
-  constructor({ runner, file, changeFile, helper = HELPER, offFile = OFF_FILE, start = startHelper, log = () => {}, now = Date.now, pollMs = 1000, changeMs = 10 * 60_000 }) {
-    this.#runner = runner; this.#file = file; this.#changeFile = changeFile; this.#helper = helper; this.#offFile = offFile;
+  #runner; #file; #readsFile; #changeFile; #packageFile; #installRuns; #helper; #offFile; #start; #log; #now; #pollMs; #changeMs;
+  #changes = []; #reads; #unreadable = false; #timer = null; #closed = false;
+  // runner: the AgentRunner (busy(), hold(on)). file: the changes; reads and refusals go next to it. changeFile: shared with
+  // apply.mjs (one restart). packageFile: the last install's result.
+  constructor({ runner, file, readsFile = file.replace(/(\.json)?$/, '-reads.json'), changeFile, packageFile = PACKAGE_RESULT, installActive = installRuns, helper = HELPER, offFile = OFF_FILE, start = startHelper, log = () => {}, now = Date.now, pollMs = 1000, changeMs = 10 * 60_000 }) {
+    this.#runner = runner; this.#file = file; this.#readsFile = readsFile; this.#changeFile = changeFile; this.#packageFile = packageFile; this.#installRuns = installActive; this.#helper = helper; this.#offFile = offFile;
     this.#start = start; this.#log = log; this.#now = now; this.#pollMs = pollMs; this.#changeMs = changeMs;
-    const stored = readJson(file);
-    this.#records = Array.isArray(stored) ? stored : [];
+    const reads = readJson(readsFile);
+    this.#reads = (Array.isArray(reads) ? reads : []).map(item => item.state === 'running' ? { ...item, state: 'failed', code: 'INTERRUPTED', message: 'The runner stopped during this action.' } : item);
+    // A damaged list of changes no longer says which requestIds ran, so nothing runs until the owner has looked at it.
+    if (existsSync(file)) {
+      const stored = readJson(file);
+      if (Array.isArray(stored)) this.#changes = stored; else { this.#unreadable = true; log(`server actions are stopped: ${file} cannot be read`); }
+    }
   }
 
-  get state() { return !existsSync(this.#helper) ? 'not_installed' : existsSync(this.#offFile) ? 'off' : 'on'; }
-  view(limit = 20) { return { state: this.state, actions: this.#records.slice(-limit).reverse() }; }
-  get(id) { return this.#records.find(item => item.requestId === id) ?? null; }
+  get state() { return !existsSync(this.#helper) ? 'not_installed' : existsSync(this.#offFile) ? 'off' : this.#unreadable ? 'log_unreadable' : 'on'; }
+  // The newest `limit` changes, and as many reads and refusals, in one list by time: reads never take a change's place.
+  view(limit = 20) { return { state: this.state, actions: [...this.#changes.slice(-limit).reverse(), ...this.#reads.slice(-limit).reverse()].sort((a, b) => b.at - a.at) }; }
+  get(id) { return this.#changes.find(item => item.requestId === id) ?? null; }
 
   #write(file, value) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    writeFileSync(file + '.tmp', JSON.stringify(value), { mode: 0o600 });
+    writeFileSync(file + '.tmp', JSON.stringify(value), { mode: 0o600, flush: true });
     renameSync(file + '.tmp', file);
   }
-  #save() { this.#records = this.#records.slice(-MAX_KEPT); this.#write(this.#file, this.#records); }
+  #save(record) {
+    if (record.requestId !== null) return this.#write(this.#file, this.#changes);
+    this.#reads = this.#reads.slice(-MAX_READS); this.#write(this.#readsFile, this.#reads);
+  }
   #add(action, input, from, fields) {
     const record = { id: randomUUID(), requestId: null, at: this.#now(), endedAt: null, action, input, from: from.wake ? 'wake' : 'chat', ticketId: from.ticketId ?? null,
       state: 'running', code: null, message: null, result: null, ...fields };
-    this.#records.push(record); this.#save();
+    const list = record.requestId === null ? this.#reads : this.#changes;
+    list.push(record);
+    try { this.#save(record); } catch (error) { list.splice(list.indexOf(record), 1); throw error; } // not on disk: it does not start
     this.#log(`server action ${action} ${JSON.stringify(input)} from ${record.from}: ${record.state}${record.code ? ` (${record.code})` : ''}`);
     return record;
   }
   #end(record, state, { code = null, message = null, result = null } = {}) {
-    Object.assign(record, { state, code, message, result, endedAt: this.#now() }); this.#save();
+    Object.assign(record, { state, code, message, result, endedAt: this.#now() }); this.#save(record);
     this.#log(`server action ${record.action} ended: ${state}${code ? ` (${code})` : ''}`);
   }
 
@@ -119,8 +193,9 @@ export class ServerActions {
     }
     if (this.state === 'not_installed') no('NOT_INSTALLED', 'Server actions are not installed on this server. Your owner installs them once (docs/SERVER-ACTIONS.md).');
     if (this.state === 'off') no('OFF', 'Your owner switched server actions off.');
+    if (this.state === 'log_unreadable') no('LOG_UNREADABLE', 'The log of earlier server actions cannot be read, so nothing runs. Your owner looks at server-actions.json.');
     if (action === 'logs') return this.#logs(input, from);
-    if (this.#records.some(item => item.state === 'running')) no('BUSY', 'Another server action is still running.');
+    if (this.#changes.some(item => item.state === 'running')) no('BUSY', 'Another server action is still running.');
     if (spec.restarts && this.#runner.busy()) no('AGENTS_RUNNING', 'Agents, a merge or a deploy are running. Wait until they are finished or stop them first (agents_list, agents_stop).');
     // No await between the busy check and the hold: no agent can start in between.
     if (spec.restarts) this.#runner.hold(true);
@@ -129,7 +204,11 @@ export class ServerActions {
     try {
       record = this.#add(action, shown, from, { requestId: key });
       if (spec.restarts) this.#write(this.#changeFile, { id: record.id, status: 'pending' });
-    } catch (error) { if (spec.restarts) this.#runner.hold(false); throw error; }
+    } catch (error) {
+      if (spec.restarts) this.#runner.hold(false);
+      if (record) this.#end(record, 'failed', { code: 'FAILED', message: 'The server action could not be started.' });
+      throw error;
+    }
     void this.#work(record, spec, spec.value ? input[spec.value] : null);
     return { record };
   }
@@ -150,12 +229,16 @@ export class ServerActions {
 
   async #work(record, spec, value) {
     try {
-      const answer = await this.#start(spec.verb, value);
+      const install = record.action === 'installPackage';
+      // The record's id goes along, so the result that the install's own unit leaves behind can be matched to it.
+      const answer = await this.#start(spec.verb, install ? `${value}\n${record.id}` : value);
       let said = null;
       try { said = JSON.parse(answer.stdout.trim().split('\n').at(-1)); } catch { /* no answer */ }
+      // Only a clear "no" ends an install here: a helper that was stopped may have started the unit already.
+      if (install && said?.ok !== false) return await this.#followInstall(record);
       if (!answer.ok || said?.ok !== true) {
         if (spec.restarts) this.#runner.hold(false);
-        return this.#end(record, said?.code && said.code !== 'INSTALL_FAILED' ? 'refused' : 'failed', { code: clip(said?.code, 40) || 'HELPER_FAILED',
+        return this.#end(record, said?.code ? 'refused' : 'failed', { code: clip(said?.code, 40) || 'HELPER_FAILED',
           message: clip(said?.message, 300) || 'The server helper did not run.', result: this.#result(said) });
       }
       if (spec.restarts) return this.#follow(record);
@@ -194,15 +277,29 @@ export class ServerActions {
     }, this.#pollMs);
   }
 
-  // On startup, before the runner starts anything: pick up the restart this process is part of; an install that was cut
-  // off from us may have finished on its own.
-  recover() {
-    for (const record of this.#records.filter(item => item.state === 'running')) {
-      if (ACTIONS[record.action]?.restarts) this.#follow(record);
-      else this.#end(record, 'failed', { code: 'INTERRUPTED', message: record.action === 'installPackage'
-        ? 'The runner stopped during this install, so its result is unknown. Your owner checks journalctl -u cchan-server-package.' : 'The runner stopped during this action.' });
+  // Wait for the result of the install's unit, in this process or a later one. Without a time limit: while it runs, nothing
+  // else may start. The unit writes its result before it ends, so "ended" (asked first) and no result means there is none.
+  async #followInstall(record) {
+    for (let gone = 0; ;) {
+      const runs = await this.#installRuns(), said = readJson(this.#packageFile);
+      if (this.#closed) return;
+      if (said?.id === record.id) return this.#end(record, said.ok === true ? 'done' : said.code === 'INSTALL_FAILED' ? 'failed' : 'refused',
+        { code: said.ok === true ? null : clip(said.code, 40) || 'FAILED', message: clip(said.message, 300) || null, result: this.#result(said) });
+      gone = runs ? 0 : gone + 1;
+      if (gone >= 3) return this.#end(record, 'failed', { code: 'INTERRUPTED', message: 'The install left no result: it did not start or was cut off. Your owner checks journalctl -u cchan-server-package.' });
+      await new Promise(next => setTimeout(next, this.#pollMs));
     }
   }
 
-  close() { clearInterval(this.#timer); }
+  // On startup, before the runner starts anything: pick up the restart this process is part of, or an install that went on
+  // without us.
+  recover() {
+    for (const record of this.#changes.filter(item => item.state === 'running')) {
+      if (ACTIONS[record.action]?.restarts) this.#follow(record);
+      else if (record.action === 'installPackage') this.#followInstall(record).catch(error => this.#log(`server action installPackage: ${error.message}`));
+      else this.#end(record, 'failed', { code: 'INTERRUPTED', message: 'The runner stopped during this action.' });
+    }
+  }
+
+  close() { this.#closed = true; clearInterval(this.#timer); }
 }
