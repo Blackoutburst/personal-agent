@@ -114,7 +114,7 @@ test('helper: hostile values and arguments start nothing at all', t => {
     const r = run([verb], value + '\n' + (verb === 'install-package' ? JOB + '\n' : ''));
     assert.equal(r.status, 2, `${verb} ${JSON.stringify(value)}`); assert.equal(r.json.code, 'INVALID'); assert.deepEqual(r.calls, []);
   }
-  for (const args of [[], ['install-package', 'curl'], ['logs-runner', '-f'], ['logs-ssh'], ['restart-companion'], ['--help'], ['install-package;id'],
+  for (const args of [[], ['install-package', 'curl'], ['logs-runner', '-f'], ['logs-ssh'], ['restart-companion', '180'], ['stop-companion'], ['--help'], ['install-package;id'],
     ['package-unit'], ['package-unit', 'jq'], ['package-unit', '-y', JOB], ['package-unit', 'jq', '../x'], ['package-unit', 'jq', JOB, 'x'], ['package-unit', 'jq\n', JOB]]) {
     const r = run(args, 'curl\n'); assert.equal(r.json.code, 'UNKNOWN', JSON.stringify(args)); assert.deepEqual(r.calls, []);
   }

@@ -6,6 +6,7 @@ loader = importlib.machinery.SourceFileLoader('guard', os.path.join(os.path.dirn
 sys.dont_write_bytecode = True
 guard = importlib.util.module_from_spec(importlib.util.spec_from_loader('guard', loader))
 loader.exec_module(guard)
+guard.as_owner = lambda conf, work, *args: work(*args)  # no process per look; the command line tests use the real one
 guard.os.fsync = lambda fd: None  # the tests cut power only in the story
 JOB = '0f8fad5b-d9cb-469f-a165-70867728950%s'
 
@@ -55,6 +56,10 @@ class Fake:
                 self.plan['restart_fails'] -= 1
                 return False, ''
             self.boot_companion()
+            if self.plan.pop('lose_folder', None):
+                shared = os.path.join(self.conf.data, 'self-restart')
+                os.rename(shared, shared + '-lost')
+                open(shared, 'w').close()
             if self.plan.get('cut_after_restart') == self.calls.count(self.calls[-1]):
                 raise Cut()
         return self.plan.get('guard_starts', True) or args[0] != 'start', ''

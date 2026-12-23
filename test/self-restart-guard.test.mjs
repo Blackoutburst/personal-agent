@@ -80,6 +80,11 @@ test('never starts, and a crash loop: both end in the rollback', t => {
   assert.equal(r.reason, 'RESTART_FAILED'); assert.equal(r.state, 'rolled_back'); assert.equal(r.config, GOOD);
 });
 
+test('the countdown does not need the companion\'s folder: unusable after arming, it still ends in the rollback', t => {
+  const m = machine(t), r = m.run(arm({ at: [confirm()] }), arm({ lose_folder: true }, { later: 11 * MINUTE, edit: { [m.p.owners]: BAD } })).at(-1);
+  assert.deepEqual([r.state, r.reason, r.config, r.restarts, r.cuts], ['rolled_back', 'NO_ANSWER', GOOD, 2, undefined]);
+});
+
 test('a wrong code, the code of an earlier restart, or another id does not confirm; the right one still can', t => {
   for (const wrong of [{ code: 'f'.repeat(32) }, { code: '' }, { code: 7 }, { code: null }, { id: 'x' }]) {
     const m = machine(t), r = m.run(arm({ at: [confirm(20, { with: wrong })] }))[0];

@@ -252,6 +252,14 @@ class Guard:
     def share(self, name, value):
         return self.owner(share, self.folder, name, value)
 
+    def attempt(self, work, *args):
+        """For steps the countdown must not depend on: None when it fails."""
+        try:
+            return work(*args)
+        except (Refused, OSError) as error:
+            say('%s: %s' % (getattr(work, '__name__', 'step'), error if isinstance(error, Refused) else type(error).__name__))
+            return None
+
     def load(self):
         try:
             with open(self.path('state.json')) as source:
@@ -263,10 +271,7 @@ class Guard:
         state.update(changes)
         write_file(self.path('state.json'), base64.b64encode(json.dumps(state).encode()).decode(), 0o600)
         shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'downSince', 'attempt')}
-        try:
-            self.share('status.json', {**shown, 'at': self.system.wall()})
-        except Refused as error:  # the countdown does not depend on the companion's folder
-            say('status not shared: %s' % error)
+        self.attempt(self.share, 'status.json', {**shown, 'at': self.system.wall()})
         if 'state' in changes:
             say('%s: %s%s' % (state['id'], state['state'], ' (%s)' % state['reason'] if state.get('reason') else ''))
 
@@ -406,11 +411,8 @@ class Guard:
 
     def end(self, state, result, reason=None):
         # Everything is tidied before the final state is written: a crash in between runs this again.
-        for step in (lambda: self.share('wake.json', None), lambda: self.owner(drop_lock, self.conf.release_root)):
-            try:
-                step()
-            except Refused as error:
-                say('tidying up: %s' % error)
+        self.attempt(self.share, 'wake.json', None)
+        self.attempt(self.owner, drop_lock, self.conf.release_root)
         shutil.rmtree(self.path('next'), ignore_errors=True)
         self.save(state, state=result, reason=reason, endedAt=self.system.wall())
         return result
@@ -436,7 +438,7 @@ class Guard:
                 self.save(state, boot=boot, state='rolling_back', reason='REBOOTED')
             else:
                 if state['state'] == 'armed':
-                    self.keep('next', self.current(), None)
+                    self.attempt(lambda: self.keep('next', self.current(), None))
                 self.save(state, boot=boot, rebooted=True, state='waiting', deadline=self.system.now() + state['seconds'],
                           downSince=state.get('downSince') or self.system.wall())
         elif state['state'] == 'checking':  # the saved state was in place before the reboot, and the boot started it
@@ -445,7 +447,7 @@ class Guard:
             self.save(state, boot=boot)
 
     def wait_idle(self, state):
-        while not self.owner(is_idle, self.conf.data):
+        while not self.attempt(self.owner, is_idle, self.conf.data):
             if self.system.now() >= state['idleUntil']:
                 return self.end(state, 'refused', 'TURN_RUNNING')
             self.system.sleep(self.conf.poll)
@@ -466,14 +468,14 @@ class Guard:
 
     def restart(self, state):
         if self.start_again(state):
-            self.share('confirm.json', None)  # nothing from before the restart counts; the companion confirms only in 'waiting'
+            self.attempt(self.share, 'confirm.json', None)  # nothing from before the restart counts; the companion confirms only in 'waiting'
             self.save(state, state='waiting', deadline=self.system.now() + state['seconds'])
         else:
             self.save(state, state='rolling_back', reason='RESTART_FAILED')
 
     def wait_code(self, state):
         while self.system.now() < state['deadline']:
-            given = self.owner(read_json, os.path.join(self.folder, 'confirm.json'))
+            given = self.attempt(self.owner, read_json, os.path.join(self.folder, 'confirm.json'))
             attempt = given.get('attempt') if isinstance(given, dict) else None
             if isinstance(attempt, str) and len(attempt) <= 64 and attempt != (state.get('attempt') or {}).get('id'):
                 code = given.get('code')
@@ -484,7 +486,7 @@ class Guard:
                     return self.save(state, state='confirming')
                 self.save(state)
             self.system.sleep(self.conf.poll)
-        report = self.owner(read_json, os.path.join(self.folder, 'report.json'))
+        report = self.attempt(self.owner, read_json, os.path.join(self.folder, 'report.json'))
         known = isinstance(report, dict) and report.get('id') == state['id'] and report.get('code') in REPORTS
         self.save(state, state='rolling_back', reason=report['code'] if known else 'NO_ANSWER')
 
