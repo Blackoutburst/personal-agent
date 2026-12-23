@@ -55,7 +55,9 @@ export class SelfRestart {
   // At startup, before stored messages run.
   start() {
     const status = this.#read('status.json');
-    if (status && typeof status.id === 'string') { if (FINAL.includes(status.state)) this.#tell(status); else this.watch(status.id); }
+    if (typeof status?.id !== 'string') return;
+    if (!FINAL.includes(status.state)) this.watch(status.id);
+    else if (this.#tell(status)) this.#later(status); // it ended while no companion ran: the longest outage of all
   }
 
   // A restart was armed: from here on new messages wait.
@@ -84,18 +86,22 @@ export class SelfRestart {
     clearInterval(this.#timer); this.#timer = null; this.#id = null; this.#stop?.abort();
     this.#tell(status);
     this.#conversations.release();
-    Promise.resolve().then(() => this.#after(status)).catch(error => this.#log(`self-restart: ${error.message}`));
+    this.#later(status);
   }
 
+  #later(status) { Promise.resolve().then(() => this.#after(status)).catch(error => this.#log(`self-restart: ${error.message}`)); }
+
+  // False when it was already told, by this process or an earlier one.
   #tell(status) {
     const key = `${status.id}:${status.at}`;
     try {
-      if (this.#store.get('self-restart', 'told')?.key === key) return;
+      if (this.#store.get('self-restart', 'told')?.key === key) return false;
       const companionId = this.#owner();
-      if (!companionId) return;
+      if (!companionId) return true;
       this.#conversations.notice(companionId, endText(status));
       this.#store.put('self-restart', 'told', { key });
     } catch (error) { this.#log(`self-restart: the owner was not told yet: ${error.message}`); }
+    return true;
   }
 
   // Until the guard says it is over: a turn, and after a failure a report and another try.

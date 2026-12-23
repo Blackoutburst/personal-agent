@@ -50,6 +50,13 @@ test('the owner is told once, also over later starts; every ending has its own w
   assert.match(endText({ state: 'rolled_back', reason: 'constructor' }), /did not answer/); assert.match(endText({ state: 'rollback_failed', reason: 'NO_ANSWER' }), /journalctl/);
 });
 
+test('the end came while no companion ran: the next start also reads what was missed, once', async t => {
+  const after = [], { files, seen, make } = part(t, { after: status => { after.push(status.downSince); } });
+  files.put('status.json', { id: ID, state: 'rollback_failed', reason: 'NO_ANSWER', downSince: 77, at: 5 });
+  make().start(); assert.equal(seen.length, 1); assert.deepEqual(after, [], 'not before the rest of the start'); await new Promise(setImmediate); assert.deepEqual(after, [77]);
+  make().start(); await new Promise(setImmediate); assert.deepEqual(after, [77]); assert.equal(seen.length, 1);
+});
+
 test('a guard that is gone does not hold messages forever', t => {
   let clock = 0; const { files, seen, make } = part(t, { now: () => clock }), app = make();
   files.put('status.json', { id: ID, state: 'armed', at: 1 }); app.start(); clock = 14 * 60_000; app.tick(); assert.deepEqual(seen, ['hold']);
