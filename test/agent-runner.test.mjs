@@ -660,3 +660,38 @@ test('an owner answer over 1000 characters reaches C-chan whole; an answer too l
   const cut = await r.launchWithApproval({ ...input, requestId: 'req-huge' }).then(() => null, error => error);
   assert.ok(cut.message.length < 8000 && /answer shortened: first \d+ of 9003 characters/.test(cut.message));
 });
+
+test('BoardWatch (#127): one unreadable project does not stop the others; logged once, shown, resumes, no duplicate events', async () => {
+  const state = { A: [{ id: 'a1', number: 1, status: 'todo' }], B: 'refuse', C: [{ id: 'c1', number: 3, status: 'todo' }] };
+  const logs = [];
+  const client = { async call(_tool, { project_id }) {
+    if (state[project_id] === 'refuse') throw Object.assign(new Error('no access'), { code: 'BOARD_REFUSED' });
+    return { items: state[project_id] };
+  } };
+  const watch = new BoardWatch({ client, projects: ['A', 'B', 'C'], log: line => logs.push(line) });
+  assert.deepEqual(await watch.poll(), []);
+  state.A = [{ id: 'a1', number: 1, status: 'review' }];
+  state.C = [{ id: 'c1', number: 3, status: 'done' }];
+  assert.deepEqual((await watch.poll()).map(e => e.type + e.ticketNumber), ['board.review1', 'board.done3']);
+  assert.deepEqual((await watch.poll()), []);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /B.*BOARD_REFUSED.*no access/);
+  assert.deepEqual(watch.unreadable().map(u => [u.projectId, u.reason]), [['B', 'BOARD_REFUSED: no access']]);
+  assert.equal(watch.tickets().length, 2);
+  state.B = [{ id: 'b1', number: 2, status: 'todo' }];
+  await watch.poll();
+  assert.equal(logs.length, 2); assert.match(logs[1], /B can be read again/);
+  assert.deepEqual(watch.unreadable(), []);
+  state.B = [{ id: 'b1', number: 2, status: 'blocked' }];
+  assert.deepEqual((await watch.poll()).map(e => e.type), ['board.blocked']);
+});
+
+test('BoardWatch (#127): a lost connection, or every project failing, still fails the whole poll', async () => {
+  const down = new BoardWatch({ client: { async call() { throw Object.assign(new Error('closed'), { code: 'BOARD_UNAVAILABLE' }); } }, projects: ['A', 'B'] });
+  await assert.rejects(down.poll(), { code: 'BOARD_UNAVAILABLE' });
+  const refused = new BoardWatch({ client: { async call() { throw Object.assign(new Error('no'), { code: 'BOARD_REFUSED' }); } }, projects: ['A', 'B'] });
+  await assert.rejects(refused.poll(), { code: 'BOARD_REFUSED' });
+  let n = 0;
+  const mid = new BoardWatch({ client: { async call(_t, { project_id }) { if (project_id === 'B' && n++ === 0) throw Object.assign(new Error('x'), { code: 'BOARD_TIMEOUT' }); return { items: [] }; } }, projects: ['A', 'B'] });
+  await assert.rejects(mid.poll(), { code: 'BOARD_TIMEOUT' });
+});

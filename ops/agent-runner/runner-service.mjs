@@ -74,7 +74,7 @@ const runner = new AgentRunner({ file: stateFile, ops: new SandboxOps(), log, li
 runner.on('event', event => log(`event ${event.seq} ${event.type} ${event.runId ?? ''} #${event.ticketNumber ?? '?'} ${event.state ?? event.kind ?? ''}`));
 
 const opsBoard = new OpsBoard({ client: board, projects: config.projects });
-const watch = new BoardWatch({ client: board, projects: config.projects });
+const watch = new BoardWatch({ client: board, projects: config.projects, log });
 let boardState = { ok: null, at: null, error: null };
 async function poll() {
   try {
@@ -90,7 +90,7 @@ async function poll() {
 }
 const watchTimer = setInterval(poll, Math.max(10, config.watchSeconds ?? 20) * 1000);
 
-const api = createRunnerApi({ runner, roster, manager, opsBoard, projects: config.projects, boardState: () => boardState,
+const api = createRunnerApi({ runner, roster, manager, opsBoard, projects: config.projects, boardState: () => ({ ...boardState, unreadableProjects: watch.unreadable() }),
   tickets: () => watch.tickets(), log });
 
 async function body(request) {
