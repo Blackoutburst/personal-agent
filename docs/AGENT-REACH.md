@@ -177,29 +177,40 @@ run (the login relay, gap 4), because all runs now share one login file that the
 
 The CLI reads an `env` block from the shared `claude/.claude.json` and lets it override the environment it was started with. The runner
 therefore passes its own values with `--settings` (`pinnedEnv` in `src/agent-providers.mjs`), for work runs and reviews. They win over
-`.claude.json` and over the branch's `.claude/settings.json`. **This is a list of known variables, not a wall.**
+`.claude.json` and over the branch's `.claude/settings.json`.
+
+**A list of names cannot be complete, so this route stays open until #141.** In the worst case, an earlier run plants a variable that is
+not on the list, and a later run or review then sends its content and its login to another server, runs a planted program, or gives a
+verdict that somebody else wrote. The isolated merge check does not read this file.
 
 - **Pinned, each seen to work when planted and to fail with the pin:** `ANTHROPIC_BASE_URL` (the provider's address, or the login relay's);
   the proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, both spellings); `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_PROFILE`; the switches to Bedrock, Vertex, Foundry, Anthropic on AWS, Mantle and a gateway;
-  `CLAUDE_CODE_ENABLE_TELEMETRY`; `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_EXTRA_BODY`; `PATH`, `HOME`, `SHELL`, `CLAUDE_CODE_SHELL`,
+  `CLAUDE_CODE_ENABLE_TELEMETRY`; `ENABLE_BETA_TRACING_DETAILED` with `BETA_TRACING_ENDPOINT` (a copy of the run, with commands and
+  answers, to another server, relay on or off); `CLAUDE_SECURESTORAGE_CONFIG_DIR` (another login file, when the relay is off);
+  `BUN_CONFIG_VERBOSE_FETCH` (prints the login on stderr); `CLAUDE_CODE_CLIENT_DATA_URL` (contacts another server and stops the run);
+  `ANTHROPIC_IDENTITY_TOKEN`, `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_ORGANIZATION_ID` (together they make runs fail);
+  `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_EXTRA_BODY`; `PATH`, `HOME`, `SHELL`, `CLAUDE_CODE_SHELL`,
   `CLAUDE_CODE_SHELL_PREFIX`, `BASH_ENV`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_PLUGIN_DIRS`, `NODE_OPTIONS`, `GIT_CONFIG_COUNT`,
   `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. `LD_PRELOAD` was tried by hand with a real library; the test only checks its value.
 - **Pinned as a precaution:** only checked that the planted value does not arrive. `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
-  `LD_AUDIT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PYTHONPATH`, `PERL5OPT`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH` and the rest of the list in the code.
+  `LD_AUDIT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PYTHONPATH`, `PERL5OPT`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, the eight `OTEL_LOG_*`
+  variables (what a copy of the run contains) and the rest of the list in the code.
 - **A variable cannot be unset this way.** An empty value stays an empty variable and `null` becomes the text "null". "Not set" is
   therefore an empty value. The CLI ignores an empty `ANTHROPIC_CONFIG_DIR`, so that one points to `/nonexistent`, which only root can make.
+  With an empty `CLAUDE_SECURESTORAGE_CONFIG_DIR` it gives no answer, so that one has the same value as `CLAUDE_CONFIG_DIR`.
 - **Not pinned, because an empty value breaks normal git:** `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
   `GIT_COMMON_DIR`, `GIT_EXTERNAL_DIFF`, `GIT_SSL_CAINFO`. Tried: a planted `GIT_DIR` shows a review the history of another repo.
 - **Not pinned, because the names are endless:** exported shell functions. Tried: a planted `BASH_FUNC_git%%` replaces `git` in every
   shell command of a work run and of a review, also with all pins. The same works for any command name.
-- **Not pinned, because it gives nothing new:** `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`. Agents can write `home/.gitconfig` anyway.
-- **Every other variable** still reaches later runs, also ones a newer CLI adds.
+- **Not pinned, because it gives nothing new:** `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` (git reads `git/config`
+  there). Agents can write `home/.gitconfig` anyway.
+- **Every other variable** (not on the list) still reaches later runs, also ones a newer CLI adds.
 - **No login is in these arguments**, because other processes can see them. With the relay on they hold its address and the public
   placeholder. A login given to the CLI as a variable would be emptied by the pin; runs use the login file or the relay.
 
-So a planted `env` can no longer send a run, its login or its verdict elsewhere by a way tried here, but it can still falsify what the
-run's shell commands show.
+So the ways tried here no longer send a run, its login or its verdict elsewhere. A planted `env` can still falsify what the run's shell
+commands show, and a name nobody has tried yet can still do more.
 
 ### Checked, and not checked (#130)
 

@@ -192,7 +192,7 @@ async function runCli(t, { env, model = 'haiku', prepare = () => {} }) {
   for (const path of [config, home, cwd]) mkdirSync(path);
   prepare(config);
   // The runner's pins (#130) win over the environment, so the test's own places and address go there too; a login does not.
-  const places = { PATH: `${dirname(CLI)}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const places = { PATH: `${dirname(CLI)}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_SECURESTORAGE_CONFIG_DIR: config };
   const pinned = { ...places, ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL, ...(env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: undefined } : {}) };
   const spec = claude.command({ model: claude.models[model], maxTurns: 4, loginRelay: true, pinned });
   assert.ok(!/api\.anthropic\.com|\/var\/lib\/cchan-agents\/claude/.test(spec.args.join(' ')), 'never the real provider or login from a test');
