@@ -6,6 +6,7 @@ import { ConversationError } from './conversations.mjs';
 import { outfitFor } from './wardrobe.mjs';
 import { DiscordError } from './discord.mjs';
 import { ConnectorError } from './connectors.mjs';
+import { ChatTokenError } from './chat-tokens.mjs';
 import { GitHubError } from './github.mjs';
 import { XError } from './x-posts.mjs';
 import { createHash } from 'node:crypto';
@@ -203,6 +204,15 @@ export function createCompanionHttp({ access, profiles, workspaceFor, runtimeSta
           x.unlinkKey(companionId);
           return { status: 200, body: connectors.list(companionId) };
         }
+        // Chat client tokens (#118): created once (shown once), listed in the Connectors list, revoked at once.
+        case 'chatTokenCreate': {
+          if (!only(['action', 'label']) || !connectors) break;
+          return { status: 200, body: connectors.chatTokenCreate(companionId, payload.label) };
+        }
+        case 'chatTokenRevoke': {
+          if (!only(['action', 'id']) || !connectors) break;
+          return { status: 200, body: connectors.chatTokenRevoke(companionId, payload.id) };
+        }
         case 'discordUnlink': {
           if (!only(['action']) || !discord) break;
           return { status: 200, body: { discord: discord.unlink(companionId) } };
@@ -222,6 +232,7 @@ export function createCompanionHttp({ access, profiles, workspaceFor, runtimeSta
           : 'Your saved notes could not be read or changed. Reload and try again.';
         return fail(error.status, error.code, message);
       }
+      if (error instanceof ChatTokenError) return fail(error.status, error.code, error.code === 'TOKEN_LIMIT' ? 'You already have five chat tokens. Revoke one first.' : 'Invalid request.');
       if (error instanceof ConnectorError) return fail(error.status, error.code, error.code === 'CONNECTOR_UNAVAILABLE' ? 'This connector is not set up for you.' : 'Invalid request.');
       if (error instanceof GitHubError) return fail(error.code === 'INVALID_TOKEN' ? 400 : error.status, error.code,
         error.code === 'INVALID_TOKEN' ? 'GitHub did not accept that token.' : 'GitHub could not be reached. Try again later.');

@@ -17,6 +17,8 @@ import { activityWriter } from './src/server-deploy.mjs';
 import { Conversations } from './src/conversations.mjs';
 import { WebBudget } from './src/web-budget.mjs';
 import { Connectors } from './src/connectors.mjs';
+import { ChatTokens } from './src/chat-tokens.mjs';
+import { createChatApi } from './src/chat-api.mjs';
 import { Profiles, ensureWorkspace, instructions, groupInstructions } from './src/companion.mjs';
 import { outfitFor } from './src/wardrobe.mjs';
 import { GroupChat, createGroupHttp } from './src/group-chat.mjs';
@@ -144,7 +146,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   let ownerProfileHttp, desktopHttp;
   let schedulerHttp, schedulerService, schedulerStore, calendar = null, studioCalendar = null, github = null, mail = null, x = null, video = null, discord = null;
   let groupChat = null, groupHttp = null;
-  let asr = null, files = null, fileHttp, contacts = null, weather = null, boardCompanion = null, agents = null, agentEvents = null, agentOwners = [], pushDevices = null, pushNotifier = null, webPush = null, webPushNotifier = null, connectors = null;
+  let asr = null, files = null, fileHttp, contacts = null, weather = null, boardCompanion = null, agents = null, agentEvents = null, agentOwners = [], pushDevices = null, pushNotifier = null, webPush = null, webPushNotifier = null, connectors = null, chatApi = null;
   let activeClients = null, pushHold = null, minecraft = null;
   const fileTurns = new Map();
   const contactTurns = new Map();
@@ -229,6 +231,15 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
       }
       const desktopPath = path.split('?')[0];   // query string ignored (#89)
       if ((desktopPath === '/api/desktop' || desktopPath === '/api/desktop/download' || desktopPath.startsWith('/api/desktop/update/')) && mode === 'account') return desktopHttp(req, res, headers);
+      // Chat client API (#118, docs/CHAT-API.md): a chat-only token, never a cookie; nothing else is reachable with it.
+      if (path.split('?')[0].startsWith('/api/chat/') && mode === 'account') {
+        if (!chatApi) return fail(503, 'CHAT_UNAVAILABLE', 'The chat API is not available.');
+        const result = await chatApi(req);
+        if (result.close) res.setHeader('connection', 'close');
+        if (result.retryAfter) res.setHeader('retry-after', String(result.retryAfter));
+        res.setHeader('content-length', String(Buffer.byteLength(result.text)));   // plain clients: a length, not chunks
+        return send(result.status, result.text, 'text/plain; charset=utf-8');
+      }
       if ((path === '/api/files' || path.startsWith('/api/files/')) && mode === 'account') return fileHttp(req, res, headers);
       // Group chat (#53, docs/GROUP-CHAT.md): JSON actions, and the group's own attachments.
       if ((path === '/api/groups' || path.startsWith('/api/groups/')) && mode === 'account') return groupHttp(req, res, headers);
@@ -473,7 +484,8 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         nameFor: (companionId, kind) => kind === 'human' ? ownerProfiles.publicProfile(companionId).displayName : profiles.get(companionId)?.name ?? null,
         ...(schedulerOptions.now ? { now: schedulerOptions.now } : {}) });
       studioHttp = createStudioHttp({ access, calendar: studioCalendar, ops: () => agents?.client ?? null, studio: new Studio({ store, owners, ...(mailOptions.now ? { now: mailOptions.now } : {}) }) });
-      connectors = new Connectors({ store, discord: () => discord, github: () => github, x: () => x, mail: () => mail, minecraft: () => minecraft,
+      const chatTokens = new ChatTokens({ store });
+      connectors = new Connectors({ store, chatTokens, discord: () => discord, github: () => github, x: () => x, mail: () => mail, minecraft: () => minecraft,
         studioMember: companionId => studioCalendar.member(companionId), boardConfigured: companionId => Boolean(boardCompanion?.configuredFor(companionId)) });
       // Board inbox (#55, docs/BOARD-INBOX.md): one sub-conversation per Board thread or ticket, out of the main chat.
       // #59 (docs/PUSH.md): while the owner actively uses a client, a finished message waits a short while before it is
@@ -510,6 +522,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
           catch { console.error('Personality history observation unavailable.'); }
         },
         ...conversationOptions });
+      chatApi = createChatApi({ tokens: chatTokens, conversations });
       // A native resumed session keeps its old instructions. Refresh only after binding the socket,
       // before recovery can start a queued turn; a competing process must not reset live sessions.
       refreshWorkspaceInstructions = () => {

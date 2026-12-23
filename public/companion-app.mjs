@@ -128,7 +128,7 @@ const lookShown = () => view === 'look' || (view === 'me' && meSection === 'comp
 const connectorsShown = () => view === 'me' && meSection === 'connectors';
 function show(next) {
   view = next;
-  if (!connectorsShown()) { clearTimeout(discordTimer); discordTimer = null; clearTimeout(minecraftTimer); minecraftTimer = null; }
+  if (!connectorsShown()) { chatNewToken = null; clearTimeout(discordTimer); discordTimer = null; clearTimeout(minecraftTimer); minecraftTimer = null; }
   $('app').dataset.view = next;
   for (const name of ['loading', 'gate', 'chat', 'calendar', 'studio', 'board', 'group']) $(`view-${name}`).hidden = name !== next;
   $('group-list-panel').hidden = Boolean(groupThread); $('group-chat-panel').hidden = !groupThread;
@@ -509,7 +509,7 @@ function resetShell(denied) {
   $('stage-name').textContent = ''; $('stage-mood').textContent = '';
   for (const id of ['pick-character', 'pick-color', 'pick-outfit']) $(id).replaceChildren();
   for (const id of ['discord-pick', 'android-pick', 'desktop-pick']) $(id).hidden = true;
-  connectors = null; connectorsBusy = false; githubForm = false; xForm = false; connectorsRequest++; connectorsError = ''; $('connector-list').replaceChildren(); $('connectors-note').textContent = '';
+  connectors = null; connectorsBusy = false; githubForm = false; xForm = false; chatNewToken = null; connectorsRequest++; connectorsError = ''; $('connector-list').replaceChildren(); $('connectors-note').textContent = '';
   kept.hidden = true; keptText.textContent = ''; reconnect.hidden = true;
   selectedBoard = null; boardReadMarked = null; boardUI.clear(); groupUI.clear(); unreadMark.clear();
   memoryUI.clear(); personalityUI.clear(); contactUI.clear(); ownerProfileUI.clear(); weatherUI.clear(); remindersUI.clear(); calendarUI.clear(); studioUI.clear(); client.clear(); clearUploads(); clearFullImage();
@@ -921,7 +921,7 @@ let connectors = null, connectorsBusy = false, connectorsRequest = 0, connectors
 const CONNECTOR_STATES = { connected: 'Connected', pending: 'Waiting for pairing', error: 'Needs attention', not_connected: 'Not connected', paused: 'Switched off', unavailable: 'Not available', expiring: 'Expires soon' };
 const GITHUB_ERRORS = { INVALID_TOKEN: 'GitHub didn’t accept that token. Check it starts with github_pat_ and hasn’t expired.',
   X_INVALID_KEY: 'That doesn’t look like an X API bearer token.', X_KEY_REJECTED: 'X didn’t accept that key. Check it is the app’s bearer token and the app has credits.' };
-let githubForm = false, xForm = false, minecraftTimer = null;
+let githubForm = false, xForm = false, minecraftTimer = null, chatNewToken = null;
 async function loadConnectors() {
   if (connectorsBusy || sessionDenied) return;
   const owner = ownerEpoch, token = ++connectorsRequest;
@@ -964,6 +964,8 @@ function renderConnectors() {
       card.append(githubControls(item, owner));
     } else if (item.id === 'x') {
       card.append(xControls(item, owner));
+    } else if (item.id === 'chat') {
+      card.append(chatControls(item, owner));
     } else if (item.id === 'minecraft') {
       card.append(minecraftControls(item, owner));
     } else if (item.id === 'board' && item.state === 'unavailable') {
@@ -1049,6 +1051,33 @@ function githubControls(item, owner) {
   }
   return box;
 }
+// Chat client (#118): chat-only tokens for small native clients. A new token is shown once, here, until the page changes.
+function chatControls(item, owner) {
+  const box = el('div', { className: 'github-link' });
+  if (chatNewToken) {
+    const field = el('input', { type: 'text', className: 'secret', readOnly: true, value: chatNewToken, spellcheck: false });
+    field.setAttribute('aria-label', 'New chat token');
+    field.addEventListener('focus', () => field.select());
+    const done = el('button', { type: 'button', className: 'button', textContent: 'I saved it' });
+    done.addEventListener('click', () => { chatNewToken = null; renderConnectors(); });
+    box.append(el('p', { className: 'connector-detail', textContent: 'Copy this token now into your client. It is shown only once; only a fingerprint is kept here.' }), field, el('div', { className: 'actions' }, done));
+  }
+  const day = time => new Date(time).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+  if (item.tokens?.length) box.append(el('ul', { className: 'chat-tokens' }, ...item.tokens.map(token => {
+    const revoke = el('button', { type: 'button', className: 'button', disabled: connectorsBusy, textContent: 'Revoke' });
+    revoke.addEventListener('click', () => {
+      if (owner !== ownerEpoch || !confirm(`Revoke “${token.label}”? That client stops working at once.`)) return;
+      void githubAction({ action: 'chatTokenRevoke', id: token.id }, 'Token revoked.');
+    });
+    return el('li', {}, el('span', { textContent: `${token.label} · created ${day(token.createdAt)} · ${token.lastUsedAt ? `last used ${day(token.lastUsedAt)}` : 'never used'} ` }), revoke);
+  })));
+  const label = el('input', { type: 'text', maxLength: 40, autocomplete: 'off', placeholder: 'Name, for example UnholyC OS', required: true });
+  label.setAttribute('aria-label', 'Name of the client');
+  const form = el('form', { className: 'actions' }, label, el('button', { className: 'button primary', type: 'submit', disabled: connectorsBusy, textContent: 'Create token' }));
+  form.addEventListener('submit', event => { event.preventDefault(); if (owner === ownerEpoch && label.value.trim()) void githubAction({ action: 'chatTokenCreate', label: label.value.trim() }, 'Token created.'); });
+  box.append(form);
+  return box;
+}
 // X / Twitter (#46): works without a key through FxTwitter; an owner may add their own X API bearer token as a backup.
 function xControls(item, owner) {
   const box = el('div', { className: 'github-link' });
@@ -1086,11 +1115,11 @@ function xControls(item, owner) {
 async function githubAction(body, done) {
   if (connectorsBusy || sessionDenied) return;
   const owner = ownerEpoch, token = ++connectorsRequest; connectorsBusy = true; connectorsError = ''; renderConnectors();
-  try { const result = await api(body); if (owner !== ownerEpoch || token !== connectorsRequest) return; connectors = result.connectors; githubForm = false; xForm = false; $('announce').textContent = done; }
+  try { const result = await api(body); if (owner !== ownerEpoch || token !== connectorsRequest) return; connectors = result.connectors; githubForm = false; xForm = false; if (body.action === 'chatTokenCreate') chatNewToken = result.created?.token ?? null; $('announce').textContent = done; }
   catch (error) {
     if (owner !== ownerEpoch || token !== connectorsRequest) return;
     if (error.status === 401 || error.status === 403) { fileAccessDenied(); return; }
-    connectorsError = GITHUB_ERRORS[error.message] ?? (body.action.startsWith('minecraft') ? 'The sign-out could not be finished. Try again in a moment.' : body.action.startsWith('x') ? 'X could not be reached. Try again in a moment.' : 'GitHub could not be reached. Try again in a moment.');
+    connectorsError = GITHUB_ERRORS[error.message] ?? (body.action.startsWith('minecraft') ? 'The sign-out could not be finished. Try again in a moment.' : body.action.startsWith('x') ? 'X could not be reached. Try again in a moment.' : body.action.startsWith('chat') ? (error.message === 'TOKEN_LIMIT' ? 'You already have five chat tokens. Revoke one first.' : 'The token change could not be saved. Try again in a moment.') : 'GitHub could not be reached. Try again in a moment.');
   } finally { if (owner === ownerEpoch && token === connectorsRequest) { connectorsBusy = false; renderConnectors(); } }
 }
 

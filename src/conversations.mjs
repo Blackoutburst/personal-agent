@@ -533,6 +533,43 @@ export class Conversations {
     return this.#write(companionId, op);
   }
 
+  // #118: the chat-only client surface (src/chat-api.mjs). Both calls are bound to the owner's main (ongoing) conversation;
+  // there is no thread argument. The retry key becomes the request id ("cl-" keeps it apart from the apps' own ids), so
+  // sending the same key and text again returns the first result and posts nothing.
+  clientSend(companionId, key, text) {
+    const threadId = this.ongoingThread(companionId);
+    const op = parseRequest({ action: 'submit', requestId: 'cl-' + key, threadId, text });
+    const duplicate = Boolean(this.#db.prepare('SELECT 1 FROM conv_requests WHERE companion_id=? AND request_id=?').get(companionId, op.requestId));
+    const { accepted } = this.#write(companionId, op);
+    const row = this.#db.prepare('SELECT rowid AS r FROM conv_messages WHERE id=?').get(accepted.messageId);
+    return { id: row?.r ?? 0, duplicate };
+  }
+  // Messages of the main conversation after `after` (a number, as returned before; 'now' = only report the cursor).
+  // Only the owner's and the companion's own messages: no peer cards, no Board notes. Feeling tags are removed.
+  // At most `maxMessages` and about `maxBytes` of text per call; `more` says another call is needed right away.
+  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000 } = {}) {
+    const threadId = this.ongoingThread(companionId);
+    return this.#tx(() => {
+      const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
+      if (after === 'now' || after > latest) return { cursor: latest, more: false, messages: [] };
+      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
+        .all(threadId, after, maxMessages * 3 + 1);
+      const messages = []; let used = 0, cursor = after, more = false;
+      for (const [index, row] of rows.entries()) {
+        const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
+        const text = clientText(full, LIMITS.assistantChars, messageBytes);
+        const cut = text.length < clientText(full, LIMITS.assistantChars, LIMITS.assistantBytes).length;
+        const body = text.trim() ? text : '';
+        if (body && messages.length && (messages.length >= maxMessages || used + Buffer.byteLength(body) > maxBytes)) { more = true; break; }
+        if (index === rows.length - 1 && rows.length > maxMessages * 3) { more = true; break; }
+        cursor = row.r;
+        if (body) { messages.push({ id: row.r, sender: row.role === 'user' ? 'you' : 'companion', at: Math.floor(row.created_at / 1000), text: body, cut }); used += Buffer.byteLength(body); }
+      }
+      if (!more) cursor = latest;
+      return { cursor, more, messages };
+    });
+  }
+
   #board(companionId, op) {
     if (!this.#boardInbox) {
       if (op.action === 'boardInbox') return { version: 1, synthetic: false, threads: [], unread: 0, any: false };
