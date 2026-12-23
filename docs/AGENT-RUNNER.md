@@ -146,15 +146,21 @@ deploy and the desktop release after a merge only ever run for `personal-agent`.
 
 **Add a repo (example: uhcos, UnholyC OS, on branch `network`).** The owner runs these once; agents never get GitHub credentials.
 
-1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)): add `"uhcos": "https://github.com/Blackoutburst/uhcos.git"` to
-   `/var/lib/cchan-agents/repos.json` (create it if it does not exist yet), then
-   The file may not exist yet. When it exists it replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`
-   returns only its entries), so it must hold ALL repos, including `personal-agent` and `agent-board`; with only `uhcos` in it
-   the other two are no longer allowed. Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
+1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)). As root, write `/var/lib/cchan-agents/repos.json`
+   with ALL repos, because a `repos.json` that exists replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`),
+   so an entry left out is no longer allowed:
+   ```json
+   {
+     "personal-agent": "https://github.com/Blackoutburst/personal-agent.git",
+     "agent-board": "https://github.com/Blackoutburst/agent-board.git",
+     "uhcos": "https://github.com/Blackoutburst/uhcos.git"
+   }
+   ```
+   Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
 2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/network` from a clone of uhcos,
    then fetch it into the sandbox clone (`sudo -u cchan-agents git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`).
-3. Install what its build and tests need for the sandbox user, system-wide, as root (it has no sudo and no writable
-   system), from what the `network` branch uses (`GNUmakefile`, `kernel/get-deps`, `sdk/unholy-cc`):
+3. As root, install what its build and tests need, system-wide (the sandbox user has no sudo and no writable system).
+   The list comes from what the `network` branch uses (`GNUmakefile`, `kernel/get-deps`, `sdk/unholy-cc`):
    `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
    `build-essential`/`make`: GNU make and the host C compiler (`HOST_CC := cc`, builds `limine`); nasm is not needed (the `network` branch has no `.asm` files). `clang` and `lld`: `sdk/unholy-cc` (`CC=clang`, `LD=ld.lld`); `xorriso`: the ISO; `mtools`: `mformat`/`mcopy`
    for the disk images; `gdisk`: `sgdisk` for the `.hdd`; `curl`: downloads of limine and the OVMF firmware; `git`:
