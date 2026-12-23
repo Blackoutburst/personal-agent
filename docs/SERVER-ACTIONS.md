@@ -162,8 +162,8 @@ dpkg -s <package> | grep Status                       # "install ok installed" w
   again with a new `requestId`; the old one only shows `INTERRUPTED`. The new services of a cut-off install were not reported:
   look at `systemctl list-unit-files` and `ss -tlnp` yourself.
 
-**The tools answer `LOG_UNREADABLE`.** `server-actions.json` exists but cannot be read, or is not a JSON list. Nothing runs, not
-even `server_logs`. The runner reads the file only when it starts, so a repair counts after a restart.
+**The tools answer `LOG_UNREADABLE`.** `server-actions.json` exists but cannot be read, is not a JSON list, or has an
+entry in it that is not an action's record. Nothing runs, not even `server_logs`. The runner reads the file only when it starts, so a repair counts after a restart.
 
 ```sh
 cd ~/personal-agent-data/agent-runner
@@ -173,7 +173,8 @@ python3 -m json.tool server-actions.json > /dev/null  # says where the JSON is d
 ```
 
 1. Wrong owner or mode: `sudo chown ubuntu: server-actions.json && chmod 600 server-actions.json`.
-2. Damaged: copy it, then repair the original by hand into a valid list (`[...]`). This keeps every `requestId`.
+2. Damaged: copy it, then repair the original by hand into a valid list (`[...]`). If `json.tool` finds nothing, look for an entry
+   without `id`, `requestId`, `at`, `action`, `input` or `state`. This keeps every `requestId`.
 3. Beyond repair: `mv server-actions.json server-actions.json.damaged`. The log then starts empty and every old `requestId` can
    run again, so tell C-chan to check what is already done before she repeats an action.
 4. When no agent is running (a restart interrupts them): `sudo systemctl restart cchan-agent-runner`. Ops then shows the actions

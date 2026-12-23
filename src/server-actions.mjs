@@ -111,6 +111,10 @@ export function redact(text) {
 }
 
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+// A stored list counts only when every entry is a record: one wrong entry makes the whole list unreadable.
+const isRecord = item => item !== null && typeof item === 'object' && ['id', 'action', 'state'].every(key => typeof item[key] === 'string')
+  && Number.isFinite(item.at) && item.input !== null && typeof item.input === 'object';
+const readList = (file, valid) => { const list = readJson(file); return Array.isArray(list) && list.every(valid) ? list : null; };
 const clip = (value, max) => clean(typeof value === 'string' ? value : '').slice(0, max);
 
 // Starts the helper: sudo -n <helper> <verb>, the value on stdin. Never a shell. An install and a restart go on in their own
@@ -138,12 +142,11 @@ export class ServerActions {
   constructor({ runner, file, readsFile = file.replace(/(\.json)?$/, '-reads.json'), changeFile, packageFile = PACKAGE_RESULT, installActive = installRuns, helper = HELPER, offFile = OFF_FILE, start = startHelper, log = () => {}, now = Date.now, pollMs = 1000, changeMs = 10 * 60_000 }) {
     this.#runner = runner; this.#file = file; this.#readsFile = readsFile; this.#changeFile = changeFile; this.#packageFile = packageFile; this.#installRuns = installActive; this.#helper = helper; this.#offFile = offFile;
     this.#start = start; this.#log = log; this.#now = now; this.#pollMs = pollMs; this.#changeMs = changeMs;
-    const reads = readJson(readsFile);
-    this.#reads = (Array.isArray(reads) ? reads : []).map(item => item.state === 'running' ? { ...item, state: 'failed', code: 'INTERRUPTED', message: 'The runner stopped during this action.' } : item);
+    this.#reads = (readList(readsFile, isRecord) ?? []).map(item => item.state === 'running' ? { ...item, state: 'failed', code: 'INTERRUPTED', message: 'The runner stopped during this action.' } : item);
     // A damaged list of changes no longer says which requestIds ran, so nothing runs until the owner has looked at it.
     if (existsSync(file)) {
-      const stored = readJson(file);
-      if (Array.isArray(stored)) this.#changes = stored; else { this.#unreadable = true; log(`server actions are stopped: ${file} cannot be read`); }
+      const stored = readList(file, item => isRecord(item) && typeof item.requestId === 'string');
+      if (stored) this.#changes = stored; else { this.#unreadable = true; log(`server actions are stopped: ${file} cannot be read`); }
     }
   }
 

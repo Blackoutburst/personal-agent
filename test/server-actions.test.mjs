@@ -500,10 +500,15 @@ test('log: more than 500 changes keep every requestId; a damaged or unwritable l
   writeFileSync(log, JSON.stringify(Array.from({ length: 600 }, (_, i) => ({ id: `${i}`, requestId: `r${i}`, at: i, action: 'addRepo', input: { repo: 'uhcos' }, state: 'done' }))));
   const old = f.make(); await old.run('addRepo', { requestId: 'new', repo: 'uhcos' }); await until(() => old.get('new').state === 'done');
   assert.equal((await f.make().run('addRepo', { requestId: 'r0', repo: 'uhcos' })).record.id, '0'); assert.equal(f.started.length, 1);
-  for (const text of ['{"half', '{}', '']) {
-    writeFileSync(log, text); const broken = f.make(); assert.equal(broken.state, 'log_unreadable');
+  // Also a valid list with one wrong entry: it must not throw at startup either (the service would restart for ever).
+  const good = { id: '0', requestId: 'r0', at: 0, action: 'addRepo', input: { repo: 'uhcos' }, state: 'running' };
+  const lists = [null, 7, 'x', [], {}, { ...good, input: null }, { ...good, requestId: null }, { ...good, state: undefined }, { ...good, at: 'x' }].map(wrong => JSON.stringify([good, wrong]));
+  for (const text of ['{"half', '{}', '', '[null]', ...lists]) {
+    writeFileSync(log, text); const broken = f.make(); assert.equal(broken.state, 'log_unreadable', text); broken.recover(); assert.equal(broken.get('r0'), null);
     await assert.rejects(broken.run('addRepo', { requestId: 'r0', repo: 'uhcos' }), { code: 'LOG_UNREADABLE' }); assert.equal(readFileSync(log, 'utf8'), text, 'left for the owner');
   }
+  const reads = actions(t); writeFileSync(join(reads.dir, 'log-reads.json'), '[null]');
+  const again = reads.make(); assert.equal(again.state, 'on'); assert.deepEqual(again.view().actions, [], 'the list of reads starts again, as when it is damaged');
   const full = actions(t); mkdirSync(join(full.dir, 'log.json.tmp'));
   await assert.rejects(full.service.run('restartRunner', { requestId: 'r' })); assert.deepEqual(full.started, []); assert.equal(full.held.at(-1), false);
   rmSync(join(full.dir, 'log.json.tmp'), { recursive: true }); await full.service.run('addRepo', { requestId: 'r', repo: 'uhcos' });
