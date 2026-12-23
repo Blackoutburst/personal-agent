@@ -43,8 +43,8 @@ if os.geteuid() != 0:
     if not fake:
         sys.exit('run through sudo')
     TOOLS = {name: os.path.join(fake, name) for name in TOOLS}
-    OFF = os.path.join(fake, 'off')
-    NO_PACKAGES = os.path.join(fake, 'no-packages')
+    OFF = os.path.join(fake, 'off-switch', 'off')
+    NO_PACKAGES = os.path.join(fake, 'packages', 'no-packages')  # each switch in its own folder, so a test can make one of them unreadable
     SELF = os.path.abspath(__file__)
     RESULT = os.path.join(fake, 'result', 'package.json')
 
@@ -66,6 +66,24 @@ def finish(ok, **fields):
 
 def refuse(code, message, **fields):
     finish(False, code=code, message=message, **fields)
+
+
+def switched(path):
+    # Only "not found" means the switch is not set. Any other error (no access, a loop, a path that is not a folder) is not an answer.
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        refuse('SWITCH_UNREADABLE', 'A switch of this helper cannot be looked up, so nothing is done.')
+
+
+def check_switches(packages):
+    if switched(OFF):
+        refuse('OFF', 'Server actions are switched off on this server.')
+    if packages and switched(NO_PACKAGES):
+        refuse('NO_PACKAGES', 'Package installs are switched off on this server. The owner decided that; ask them for the package.')
 
 
 def run(*args):
@@ -134,6 +152,7 @@ def install(name):
     new = plan(name)
     if not new:
         finish(True, package=name, state='already_installed', installed=[], newUnits=[])
+    check_switches(True)  # a switch set during the simulation counts too
     before = unit_files()
     done = run('apt-get', '-y', '--no-remove', '--no-install-recommends', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', name)
     fields = {'package': name, 'installed': new, 'newUnits': sorted(unit_files() - before)}
@@ -174,11 +193,8 @@ unit = len(sys.argv) == 4 and sys.argv[1] == 'package-unit' and re.fullmatch(PAC
 if unit:
     os.umask(0o022)
     job = sys.argv[3]
-if os.path.lexists(OFF):
-    refuse('OFF', 'Server actions are switched off on this server.')
-elif (unit or verb == 'install-package') and os.path.lexists(NO_PACKAGES):
-    refuse('NO_PACKAGES', 'Package installs are switched off on this server. The owner decided that; ask them for the package.')
-elif unit:
+check_switches(bool(unit) or verb == 'install-package')
+if unit:
     install(sys.argv[2])
 elif verb in UNITS:
     logs(UNITS[verb])
