@@ -124,11 +124,16 @@ sudo cchan-companion-restart status                                # {"restart":
    configuration files, the data folder, the port. They are fixed in the script; another path there means it saves the wrong file.
 6. First real try, at a quiet moment with a terminal open: ask C-chan to restart herself, and watch `journalctl -fu cchan-companion-restart`.
    Expected: `armed`, `restarting`, `waiting`, `confirming`, `confirmed`, and her message.
-7. The rollback: put a model name that does not exist in `owners.json`, ask her to restart, and wait. Expected after about 3 minutes:
+7. The rollback, at least 10 minutes after step 6: put a model name that does not exist in `owners.json`, ask her to restart, and wait. Expected after about 3 minutes:
    the old `owners.json` is back and she says why. Do this within the same run of the service as step 6, or it is refused with `NO_WORKING_STATE`.
 8. The reboot: only if a reboot is planned anyway, during step 6.
 
 Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progress still finishes. Remove: [SERVER-ACTIONS.md](SERVER-ACTIONS.md#remove).
+
+## Known limits
+
+- With a full disk the guard cannot store its steps and may stop; then use the command above.
+- On her own wakes the tool needs a ticket in an approved project, like the other server actions.
 
 ## Not covered by the tests
 
