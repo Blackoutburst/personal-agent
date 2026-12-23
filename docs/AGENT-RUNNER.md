@@ -139,7 +139,7 @@ the run fails with `POLICY`, whatever the agent reported.
 `main`) is the settings of `personal-agent` and works unchanged. Every other repo needs its own entry,
 `config.merge.repos.<repo>`: `origin` (required), `testCommand` (required; no `node --test` default for another repo),
 `branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity`, `nodePath` and `isolated` are shared from
-`config.merge`. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
+`config.merge`; an `isolated` in a repo's own entry is refused. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
 `personal-agent` origin. The merge, the push and the `base` of its work and review launches use that repo's target branch
 (an explicit `base` on a work launch still wins); `main` is not touched when another branch is configured. The server
 deploy and the desktop release after a merge only ever run for `personal-agent`.
@@ -158,7 +158,7 @@ deploy and the desktop release after a merge only ever run for `personal-agent`.
    ```
    Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
 2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/network` from a clone of uhcos,
-   then fetch it into the sandbox clone (`sudo -u cchan-agents git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`).
+   then fetch it into the sandbox clone (`sudo cchan-sandbox-run -- git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`; never git outside the sandbox there, not even as `cchan-agents`: a fetch can run commands named in that clone's config).
 3. As root, install what its build and tests need, system-wide (the sandbox user has no sudo and no writable system).
    The list comes from what the `network` branch uses (`GNUmakefile`, `kernel/get-deps`, `sdk/unholy-cc`):
    `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`

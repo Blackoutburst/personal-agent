@@ -63,20 +63,29 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    folder in its place, so an agent could swap the `claude` or `node` of later runs. Read from the permissions, not tried.
    With the relay on, a swapped CLI still finds no login, but it can falsify other runs. A fix would make the root folder
    root-owned.
+   **The same ownership made `setup.sh` dangerous (fixed in #128).** It ran `install -d -o cchan-agents` as root on `home`, `repos`,
+   `worktrees`, `claude` and `logs`, so an agent that put a link to a system folder there would have been given that folder; and root
+   wrote `node` and `claude` through `bin`. **Now** it refuses, before it changes anything, if `/var/lib/cchan-agents` or one of these
+   entries is a symbolic link. For a link that appears after that look: the five folders are made as `cchan-agents`, and root enters
+   `bin`, checks where it really is, and then works only inside the folder it entered. If it says `refused: ...`, find out who made
+   the link before you remove it. Tested without root (`test/sandbox-setup.test.mjs`); a run as root was not tried.
 7. **Agents could influence the check that decides a merge (found in #120, built in #128, closed once the owner turns it on).**
    See [The merge check](#the-merge-check-128) below.
 8. **A queued launch re-checks the waiver at start (#128).** A work or review launch that skipped the word check (#120) is
    asked again right before it starts: the Board must still say the ticket is in that project and the manager must still hold
    the approval. If not, or if the Board cannot be read, today's check applies: an owner's "yes" on the ticket admits the run and is
-   spent; otherwise it fails with `HARD_LIMIT` and a Needs-you is raised. No owner step.
+   spent; otherwise it fails with `HARD_LIMIT` and a Needs-you is raised. The error says which of the two it was, and whether the
+   Needs-you could be raised. No owner step.
 9. **Git ran as the owner inside the agents' clone (found and fixed in #128).** The runner read branch heads with `git rev-list`
    in `repos/<repo>.git` as the owner account. Agents can write that clone's `config`, and git runs commands named there: with
    the server's git 2.34.1, a "promisor remote" with a missing commit made that `rev-list` run a command of the agent's choice.
    Tried on throw-away repositories, not on the server's. The owner account holds the push credentials. **Now** these reads run
    as the sandbox user, and the reviewed branch reaches the merge as a bundle that user makes; the owner's git only reads the
    bundle, and the reviewed commit's hash decides whether the content is right. No owner step. By hand: do not run git as
-   yourself in `/var/lib/cchan-agents/repos/` or in a worktree. The `Review: git fetch ...` line on the tickets still names that
-   clone; git refuses the attack above for a fetch, but `sudo -u cchan-agents` plus a bundle is the safe way.
+   yourself in `/var/lib/cchan-agents/repos/` or in a worktree, and not as `cchan-agents` outside the sandbox either: a fetch can run commands
+   named in that clone's config. Use `sudo cchan-sandbox-run -- git -C /var/lib/cchan-agents/repos/<repo>.git ...`. The
+   `Review: git fetch ...` line on the tickets still names that clone; to get a branch out safely, let
+   `sudo cchan-sandbox-run -- git -C ... bundle create - <branch> > <file>` write a bundle and fetch from that file.
 10. **The desktop release build still runs as the agents' user (seen in #128, not changed).** `src/desktop-release.mjs` builds the
    installer in `/var/lib/cchan-agents/release` with the agents' HOME and npm cache, so gap 7's routes exist there too. It is off
    by default (`config.release.desktop`). Suggested follow-up: the same kind of unit.
@@ -113,16 +122,19 @@ Until #128 it did that as `cchan-agents`, in the agents' folders.
 
 **Off (the state until the steps are done):** merges work as before, and the merge result, the ticket thread and the runner log say
 `CHECK NOT ISOLATED`. **On:** if the unit, the user, the script or the profile is missing or broken, the merge is refused
-(`MERGE_ERROR`, "Refused: the isolated merge check could not run") and the ticket stays in review. It never falls back.
+(`MERGE_ERROR`, "Check refused: ..." and "Refused: the isolated merge check could not run" with the reason) and the ticket stays in
+review. `Check isolated` appears only after the script confirmed its isolation and came to a result. It never falls back.
 
 **What stays open with isolation on:**
 
 - The network is shared, because npm needs it. An agent can listen on a loopback port, so a test that talks to a *fixed* local port
   could meet an agent's server. It can also occupy the CPU and memory both share (one slice), which can fail a check, not pass it.
+- The unit also shares abstract Unix sockets (names without a file) with the agents, because it shares their network. A test that
+  connects to a *fixed* abstract name could meet an agent's server. Sockets that are files are not visible.
 - The tests are the branch's own. A branch whose tests always pass gets past any check; that is what the review is for.
 
-**Time added per merge: about 4.7 s** (three runs, idle server, empty npm cache, 4.66 to 4.69 s for copy and install together; the
-copy alone is 0.4 s and linking the old cache was under 0.1 s).
+**Time added per merge: about 5 s, more under load.** Measured with an empty npm cache: 4.6 to 5.7 s for the install, and once 10 s
+under light load. Linking the old cache took under 0.1 s.
 
 ## The login relay (#129)
 
@@ -353,7 +365,7 @@ As `ubuntu` on the server, when no agent is running, after this is merged and de
    sudo journalctl -u cchan-agent-runner --since -1min -o cat | grep -o 'merge check.*'
    ```
    You see `config ok` and `merge check isolated`. `NOT isolated`: the setting is not inside `"merge"`.
-6. **Check the first merge.** Its ticket thread says `Check isolated: ...`. If it says `Refused: ...`, nothing was merged; send the
+6. **Check the first merge.** Its ticket thread says `Check isolated: ...`. If it says `Check refused: ...`, nothing was merged; send the
    text to C-chan or undo. The switch covers every repo, so look at the first `uhcos` merge as well: its `make all` was not
    tried in this unit.
 
