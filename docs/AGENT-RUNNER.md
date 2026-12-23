@@ -228,6 +228,14 @@ C-chan manages Blackout's approved projects on her own: see [MANAGER.md](MANAGER
 - a sweep after every Board poll that raises `manager.attention` wake events (ready and idle, needs a review, verdict
   ready, failing, quota reset, stuck) and `manager.unbacked` (done with no backed accept).
 
+## Hard-limit words on launches (#120)
+
+A work or review launch on a ticket in a project the owner approved in manager mode skips the word check on its
+instructions. The runner reads the ticket's project from the Board itself (`BoardReporter.projectOf`) and asks the manager
+for the owner's recorded approval; neither comes from the launch input. Unapproved, withdrawn or unreadable: the check
+(and the Needs-you) stays. The skipped launches are logged and carry `waivedLimit`. Every prompt still carries the hard
+limits and `BLOCKED` still raises a Needs-you. See [ESCALATION.md](ESCALATION.md) and [AGENT-REACH.md](AGENT-REACH.md).
+
 ## Limits
 
 Set in the runner config (`limits`) and capped in code:

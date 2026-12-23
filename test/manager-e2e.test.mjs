@@ -132,6 +132,8 @@ function scriptedCchan({ agents, board, companionId = 'cchan' }) {
         assert.equal(saved.status, 201, JSON.stringify(saved.body));
       }
       const launched = await tool({ op: 'launch', launch: { requestId: `review-${n}-${event.key.split(':').slice(2).join('-')}`, agent: 'rev-1', ticketId: ticket.id, repo: 'personal-agent', mode: 'review' } });
+      // The standing reviewer takes one review at a time: a second ticket waiting for review (#120: the deploy ticket now runs too) waits its turn.
+      if (launched.body?.error?.code === 'BUSY') return;
       assert.equal(launched.status, 202, JSON.stringify(launched.body));
     } else if (event.kind === 'review_ready') {
       // First she tries to accept on the author's word alone: refused. Then she follows the reviewer's verdict.
@@ -217,12 +219,11 @@ test('an idea from Blackout becomes tickets, gets built, reviewed and accepted w
   // Built, reviewed and accepted.
   assert.equal(board.tickets.get(api1.id).status, 'done');
   assert.equal(board.tickets.get(ui.id).status, 'done');
-  // The only human step: the hard limit on the deploy ticket, raised by the runner as a Needs-you for Blackout.
-  assert.deepEqual(board.requests.map(request => [request.ticket_id, request.owner_id, /deployment is a hard limit/.test(request.question)]),
-    [[deploy.id, 'blackoutburst', true]]);
-  assert.equal(cchan.refused.filter(error => error.code === 'HARD_LIMIT').length >= 1, true);
-  // The Needs-you holds the deploy ticket on the owner: blocked, nobody's claim.
-  assert.deepEqual([board.tickets.get(deploy.id).status, board.tickets.get(deploy.id).claimedBy], ['blocked', null]);
+  // #120: the deploy ticket is in the approved project, so its words are not a hard limit any more: no Needs-you, no refusal.
+  // (The deploy itself stays the runner's: no agent here has a way to deploy. See docs/AGENT-REACH.md.)
+  assert.deepEqual(board.requests, []);
+  assert.equal(cchan.refused.filter(error => error.code === 'HARD_LIMIT').length, 0);
+  assert.ok(runner.list().some(run => run.ticketId === deploy.id && run.waivedLimit?.id === 'deployment' && run.waivedLimit.projectId === PROJECT));
   // Every review decision is backed by an independent reviewer's report; "done" alone was refused.
   const accepts = cchan.decisions.filter(item => item.kind === 'accept'), returns = cchan.decisions.filter(item => item.kind === 'return');
   assert.equal(accepts.length, 2); assert.equal(returns.length, 1);

@@ -8,7 +8,21 @@ accept or return a review. Only what truly needs the owner reaches them.
 Deployments, spending, deleting things, credentials, security. `src/escalation.mjs` (`hardLimit(text)`) is a deliberately
 broad keyword check: a false positive costs one short question, a false negative lets an agent act alone.
 
-- **Launches.** `AgentRunner.launch` refuses instructions that ask for a hard-limit action (`HARD_LIMIT`, HTTP 403). The
+- **Approved projects (#120).** A **work or review** launch on a ticket in a project the owner approved in manager mode does
+  **not** go through `hardLimit()`: it starts whatever words its instructions contain and raises no Needs-you. The words in
+  tickets here (tokens, releases, limits, security docs) kept tripping the list; the gate belongs on the actions only the
+  runner does (merge, push, deploy, desktop release), not on the words describing the work. What counts:
+  - the ticket's project is read by the runner from the Board (`BoardReporter.projectOf`, which also requires one of the
+    runner's own projects); nothing in the launch input, the ticket text or an agent is read for it;
+  - the approval is the manager's own record (`Manager.approved`, created only from an owner chat) and is asked again inside
+    `launch()`, so a withdrawal between the read and the start counts;
+  - if the project is not approved, the approval was withdrawn, there is no manager, or the Board cannot be read, the check
+    below applies as before (including the owner's "yes" path).
+  Each launch the check would have refused is logged by the runner (`hard-limit word check skipped for ... would have hit
+  <limit>`) and the run keeps `waivedLimit: { id, projectId }`, so the owner can audit them. Merge launches, the roster check
+  on an agent's standing instructions and skills, the marking of Needs-you requests, and the rule that C-chan never answers
+  a hard-limit request are unchanged. What an agent can really reach, and what stops each limit now: [AGENT-REACH.md](AGENT-REACH.md).
+- **Launches.** Outside that case, `AgentRunner.launch` refuses instructions that ask for a hard-limit action (`HARD_LIMIT`, HTTP 403). The
   run is never queued. The runner's Board reporter raises a **Needs-you** on the ticket, with `choices` "yes, go ahead" and
   "no, do not" (the Board's own custom reply covers "something else"), once per `requestId`. The card's summary is one line
   ("Let coder-2 work on #118? (flagged: deployment)"); the question says what was flagged and shows the instructions, cut at
