@@ -140,7 +140,7 @@ test('#125: an item\'s box follows its shapes, scale and rotation, and its targe
   assert.deepEqual(box([{ type: 'path', d: 'm-10 -10 l20 20 l5 0' }]), [-20, -20, 50, 40]);
   assert.deepEqual(box([{ type: 'rect', x: 0, y: 0, w: 20, h: 10, rotation: 90 }]), [10, -10, 20, 40]);
   const arc = itemBounds(cleanRoom(room([item({ drawing: [{ type: 'path', d: 'M-10 0 A10 10 0 0 1 10 0' }] })])).items[0]); assert.ok(arc.y <= 190 && arc.w >= 20, 'an arc is never cut');
-  for (const [x, y, drawing] of [[0, 0, [{ type: 'circle', cx: -150, cy: -150, r: 3 }]], [400, 300, [{ type: 'rect', x: -200, y: -200, w: 400, h: 400 }]], [200, 150, [{ type: 'circle', cx: 0, cy: 0, r: 0 }]], [10, 10, []]]) {
+  for (const [x, y, drawing] of [[0, 0, [{ type: 'circle', cx: -150, cy: -150, r: 3 }]], [400, 300, [{ type: 'rect', x: -200, y: -200, w: 400, h: 400 }]], [200, 150, [{ type: 'circle', cx: 0, cy: 0, r: 0 }]]]) {
     const b = hitBox(cleanRoom(room([item({ x, y, drawing })])).items[0]);
     assert.ok(b.w >= 30 && b.h >= 30 && b.x >= 0 && b.y >= 0 && b.x + b.w <= 400.001 && b.y + b.h <= 300.001, JSON.stringify(b));
   }
@@ -153,4 +153,36 @@ test('#125: rain and snow use transform only, rest with the page (#60) and out o
   assert.match(css, /:root:not\(\[data-motion="awake"\]\) \.room-sheet, \.room-scene:not\(\[data-moving\]\) \.room-sheet \{ animation-play-state: paused; \}/);
   assert.match(css, /prefers-reduced-motion: reduce\) \{ \*, \*::before, \*::after \{ animation: none !important/);
   assert.equal([...css.matchAll(/animation:\s*room-/g)].length, 1, 'nothing else in the room moves');
+});
+
+test('#125: a malformed item is left out and the others are drawn; odd looks fall back; an unusable room is null', () => {
+  const awkward = { toString: 1, valueOf: 1 }, without = key => { const { [key]: _, ...rest } = item({ id: 'bad' }); return rest; };
+  const skipped = { 'null item': null, 'number item': 5, 'text item': 'desk', 'list item': [],
+    'no drawing': without('drawing'), 'drawing is text': item({ drawing: 'M0 0' }), 'drawing is an object': item({ drawing: { 0: {} } }), 'drawing is null': item({ drawing: null }), 'empty drawing': item({ drawing: [] }),
+    'only null shapes': item({ drawing: [null, null] }), 'only broken shapes': item({ drawing: [{ type: 'rect', x: '1', y: 0, w: 1, h: 1 }, { type: awkward }] }), 'endless number in a path': item({ drawing: [{ type: 'path', d: `M${'9'.repeat(600)} 1 L 2 2` }] }),
+    'x is text': item({ x: '100' }), 'y is null': item({ y: null }), 'x is NaN': item({ x: NaN }) };
+  for (const key of ['name', 'because', 'addedAt']) { skipped[`no ${key}`] = without(key); for (const value of [null, 7, '', awkward, ['x']]) skipped[`${key} is ${JSON.stringify(value)}`] = item({ [key]: value }); }
+  for (const [what, bad] of Object.entries(skipped)) {
+    const stored = room([item({ id: 'first' }), bad, item({ id: 'last' })]);
+    assert.deepEqual(cleanRoom(stored)?.items.map(entry => entry.id), ['first', 'last'], what);
+    assert.equal(cls(paint(stored).front, 'room-item').length, 2, what);
+    assert.equal(cleanRoom(room([bad])), null, `${what}: nothing usable is not a room`);
+  }
+  // A null shape between good ones costs only itself.
+  assert.equal(cleanRoom(room([item({ drawing: [null, ...item().drawing, 3] })])).items[0].drawing.length, 1);
+  // Odd looks and ids keep the item.
+  const odd = room([item({ id: awkward, scale: 'big', light: 'yes', drawing: [{ ...item().drawing[0], fill: awkward, stroke: 12, strokeWidth: null, opacity: 'half', rotation: {}, rx: [] }] }), item({ id: 'same' }), item({ id: 'same' }), item({ id: undefined })], { wall: awkward, floor: 5, lamp: awkward, updatedAt: awkward });
+  const clean = cleanRoom(odd); assert.equal(clean.items.length, 4); assert.equal(new Set(clean.items.map(entry => entry.id)).size, 4, 'every item can be picked on its own');
+  assert.deepEqual([clean.wall, clean.floor, clean.lamp, clean.items[0].scale, clean.items[0].light, clean.items[0].drawing[0].fill], ['#e8dcc8', '#b08968', 'auto', 1, false, '#000000']);
+  for (const phase of ['day', 'night']) for (const node of within(paint(odd, { phase, look: 'rain' }).front)) for (const value of node.attributes.values()) assert.doesNotMatch(value, /NaN|Infinity|undefined|object/);
+  for (const items of [null, undefined, 'desk', 5, { 0: item() }]) assert.equal(cleanRoom(room([], { items })), null);
+  assert.deepEqual(cleanRoom(room([])).items, [], 'an empty room is a room');
+  assert.equal(outside({ current: { code: 0 }, fetchedAtISO: awkward }, at('2026-12-23T12:00:00Z'), PARIS).look, null);
+});
+
+test('#125: what stands on furniture is drawn on its surface, with a contact shadow; the rest stays where it is', () => {
+  const desk = item({ id: 'desk', x: 100, y: 250, drawing: [{ type: 'rect', x: -70, y: -40, w: 140, h: 72 }] }), lamp = item({ id: 'lamp', x: 130, y: 210 });
+  const contacts = stored => cls(paint(stored).front, 'room-item').map(node => cls(node, 'room-contact').length);
+  assert.deepEqual(contacts(room([desk, lamp])), [0, 1]);
+  assert.deepEqual(contacts(room([desk, item({ ...lamp, y: 190 }), item({ ...lamp, x: 300 })])), [0, 0, 0], 'on the wall, or beside it');
 });

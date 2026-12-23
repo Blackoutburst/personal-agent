@@ -103,8 +103,6 @@ main { flex: 1; min-height: 0; display: flex; }
   .studio-layout[data-detail=false] .studio-detail, .studio-layout[data-detail=true] .studio-contacts { display: none; }
   .studio-controls { flex-wrap: wrap; }
   .studio-controls input { flex-basis: 100%; }
-  .topbar:has(#nav-studio:not([hidden])) .who-text { display: none; }
-  .topbar:has(#nav-studio:not([hidden])) .nav a { padding: 8px 10px; }
 }
 
 /* Loading and gate */
@@ -658,14 +656,6 @@ legend { font-weight: 700; margin-bottom: 10px; }
 .group-suggest li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
 .group-suggest li.active, .group-suggest li:hover { background: var(--bg2); }
 .group-suggest small { color: var(--soft); }
-/* The Group tab makes the top bar fuller on phones: drop the name, tighten the tabs, and let a full bar scroll. */
-@media (max-width: 640px) {
-  .topbar:has(#nav-group:not([hidden])) .who-text { display: none; }
-  .topbar:has(#nav-group:not([hidden])) .nav a { padding: 8px 9px; white-space: nowrap; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .nav { flex-shrink: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .nav a { padding: 7px 8px; font-size: 12.5px; }
-}
-
 /* Studio > Ops (#75) */
 .ops-section { margin: 18px 0; }
 .ops-agents, .ops-decisions, .ops-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
@@ -696,8 +686,9 @@ legend { font-weight: 700; margin-bottom: 10px; }
 .room-tie { fill: var(--shade); }
 .chat-view[data-room="ready"] .stage-scene, .room-large { position: relative; width: 100%; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 26px; isolation: isolate;
   box-shadow: 0 0 0 5px var(--card), 0 10px 30px rgba(120,80,90,.2); }
-.chat-view[data-room="ready"] .stage-character, .room-character { position: absolute; left: 50%; bottom: -1%; transform: translateX(-50%); width: 47%; height: auto; aspect-ratio: 1; pointer-events: none; }
-.chat-view[data-room="ready"] .stage-character:has(.char:not(.char-portrait)), .room-character:has(.char:not(.char-portrait)) { width: 36%; bottom: 3%; }
+/* A little right of the middle, so the desk of a new room (x 30 to 170) is not hidden behind her. */
+.chat-view[data-room="ready"] .stage-character, .room-character { position: absolute; left: 55%; bottom: -1%; transform: translateX(-50%); width: 47%; height: auto; aspect-ratio: 1; pointer-events: none; }
+.chat-view[data-room="ready"] .stage-character:has(.char:not(.char-portrait)), .room-character:has(.char:not(.char-portrait)) { width: 32.5%; bottom: 3%; }
 .room-character { width: 42%; }
 .chat-view[data-room="ready"] .stage-name { margin-top: 18px; }
 .stage-link[href] { cursor: pointer; border-radius: 26px; }
@@ -718,7 +709,7 @@ legend { font-weight: 700; margin-bottom: 10px; }
 
 .room-page { max-width: 1000px; }
 .room-page h1, .room-now { text-align: center; }
-.room-now { margin-bottom: 16px; }
+.room-now { margin-bottom: 16px; text-wrap: balance; }
 .room-now:empty { display: none; }
 .room-body { width: min(100%, max(320px, calc((100dvh - 285px) * 4 / 3))); margin: 0 auto; padding: 5px; }
 .room-items { list-style: none; margin: 0; padding: 0; }
@@ -739,15 +730,17 @@ legend { font-weight: 700; margin-bottom: 10px; }
   .room-spot { border-width: 2px; border-radius: 12px; }
   .room-card { margin-top: 14px; }
 }
-/* The Room tab makes the bar fuller: on small phones it needs the space of the name, and a full bar gets tighter tabs. */
+/* The top bar on phones: every tab stays in view from 360 px up (test/nav-width.test.mjs measures it). With Group or Studio
+   there are five or six tabs, so the name makes room, the count sits on the corner of its tab instead of widening it, and the
+   space inside the tabs grows with the screen. Scrolling is only the last resort, for very large text or a smaller screen. */
 @media (max-width: 430px) { .topbar .who-text { display: none; } }
-@media (max-width: 400px) {
-  .topbar { gap: 6px; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) { padding-inline: 6px; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .who { padding: 2px; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .mini-avatar { width: 34px; height: 34px; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .nav { gap: 1px; padding: 3px; }
-  .topbar:has(#nav-group:not([hidden])):has(:is(#nav-board, #nav-studio):not([hidden])) .nav a { padding: 9px 4px; font-size: 12px; letter-spacing: -.015em; }
-  .nav a { position: relative; }
+@media (max-width: 640px) {
+  .nav a { position: relative; white-space: nowrap; }
   .nav .nav-badge { position: absolute; top: 0; right: -2px; min-width: 14px; margin: 0; padding: 0 3px; font-size: 9px; line-height: 13px; letter-spacing: 0; }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) { gap: 6px; padding-inline: clamp(6px, calc(6px + (100vw - 400px) * .06), 12px); }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) .who-text { display: none; }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) .who { flex-shrink: 0; padding: 2px; }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) .mini-avatar { width: clamp(34px, calc(34px + (100vw - 400px) * .1), 50px); height: auto; aspect-ratio: 1; }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) .nav { flex-shrink: 1; min-width: 0; gap: 1px; padding: 3px; overflow-x: auto; scrollbar-width: none; }
+  .topbar:has(:is(#nav-group, #nav-studio):not([hidden])) .nav a { padding: 9px clamp(4px, calc(4px + (100vw - 360px) * .045), 11px); font-size: clamp(12px, calc(12px + (100vw - 400px) * .01), 13px); letter-spacing: -.015em; }
 }

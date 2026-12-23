@@ -108,7 +108,12 @@ export function createRoomUI({ document, api, activity, shown, timezone, name, o
     setText($('room-card-date'), item ? noteOf(item)[1] ?? '' : '');
   }
 
+  // The drawing must never leave a half-made scene behind or stop its caller (chat calls this too): whatever goes wrong in
+  // it is a room that could not be loaded.
   function render() {
+    try { paint(); } catch { room = null; failed = true; itemsKey = ''; paint(); }
+  }
+  function paint() {
     const ready = Boolean(room), where = shown();
     // While the first read runs the stage keeps the room's space, so the chat beside it does not jump.
     const state = ready ? 'ready' : failed ? 'none' : 'loading';

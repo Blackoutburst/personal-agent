@@ -119,3 +119,38 @@ test('#125: Room is a tab like the others', () => {
   assert.match(nav, /<a id="nav-room" href="#room" data-view="room">Room<\/a>/);
   assert.match(app, /hash === 'room' \? 'room'/); assert.match(app, /'studio', 'room', 'board', 'group'\]\) \$\(`view-/);
 });
+
+test('#125: malformed stored data never leaves the stage or the tab half drawn', async () => {
+  const good = stored().items[0], awkward = { toString: 1, valueOf: 1 };
+  for (const shown of ['stage', 'room']) {
+    const f = fixture({ shown });
+    const load = async answer => { f.ui.clear(); f.answers.room = () => answer; f.ui.show(); await flush(); };
+    // One bad item: the others are there.
+    for (const bad of [null, { ...good, id: 'x', drawing: 'M0 0' }, { ...good, id: 'x', drawing: [null] }, { ...good, id: 'x', name: awkward }, { ...good, id: 'x', because: undefined }, { ...good, id: 'x', addedAt: awkward }]) {
+      await load(stored(1, [bad, good]));
+      assert.equal(f.$('view-chat').dataset.room, 'ready'); assert.equal(f.$(`${shown}-scene`).art.children.length, 3);
+      if (shown === 'room') assert.deepEqual(f.buttons().map(button => button.attributes.get('aria-label')), ['Cocoa mug']);
+    }
+    // An id that cannot even be turned into text (it used to stop the drawing half way) and two with the same id: each still opens its own note.
+    await load(stored(1, [{ ...good, id: awkward, name: 'Odd one' }, good, { ...good, name: 'Twin' }]));
+    assert.equal(f.$('view-chat').dataset.room, 'ready');
+    if (shown === 'room') for (const [i, name] of ['Odd one', 'Cocoa mug', 'Twin'].entries()) { f.buttons()[i].fire('click'); assert.equal(f.$('room-card-name').textContent, name); assert.equal(f.buttons().filter(button => /current/.test(button.className)).length, 1); }
+    // An unusable room is a failed load.
+    for (const broken of [null, [], 'room', { ...stored(), items: {} }, { ...stored(), items: null }, stored(1, [null, 5]), { ...stored(), version: awkward }]) {
+      await load(broken);
+      assert.equal(f.$('view-chat').dataset.room, 'none'); assert.equal(f.$('room-body').hidden, true); assert.equal(f.$('room-retry').hidden, false);
+      assert.match(f.$('room-problem-text').textContent, /could not be loaded/); assert.equal(f.$('stage-link').attributes.has('href'), false);
+    }
+    await load(stored()); assert.equal(f.$('view-chat').dataset.room, 'ready', 'and it comes back');
+  }
+});
+
+test('#125: an error while drawing is a failed load, not an exception for whoever asked', async () => {
+  const f = fixture({ shown: 'stage' }); f.ui.show(); await flush();
+  assert.equal(f.$('view-chat').dataset.room, 'ready');
+  const art = f.$('stage-scene').art, replace = art.replaceChildren; let broken = true;
+  art.replaceChildren = function (...nodes) { if (broken && nodes.length) throw new Error('drawing failed'); replace.apply(this, nodes); };
+  f.answers.room = () => stored(2); await f.wait(ROOM_READ_MS);
+  assert.equal(f.$('view-chat').dataset.room, 'none'); assert.equal(art.children.length, 0); assert.doesNotThrow(() => f.ui.render());
+  broken = false; f.$('room-retry').fire('click'); await flush(); assert.equal(f.$('view-chat').dataset.room, 'ready');
+});

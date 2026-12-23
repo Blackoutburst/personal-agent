@@ -54,7 +54,7 @@ export function weatherLook(code) {
 
 // snapshot: the answer of the "weather" action (src/weather.mjs). look is null when the weather is not known: only sky then.
 export function outside(snapshot, at, timeZone) {
-  const current = snapshot?.current, fetched = Date.parse(snapshot?.fetchedAtISO ?? ''), age = at - fetched;
+  const current = snapshot?.current, fetched = typeof snapshot?.fetchedAtISO === 'string' ? Date.parse(snapshot.fetchedAtISO) : NaN, age = at - fetched;
   const known = current && typeof current === 'object' && Number.isFinite(age) && age <= WEATHER_MAX_AGE;
   const look = known ? weatherLook(current.code) : null;
   return { phase: skyPhase(at, timeZone, known && age <= DAYLIGHT_MAX_AGE ? current : null), look };
@@ -71,7 +71,7 @@ export function describeScene({ phase, look }, lit) {
 
 // ---------- Checking what is drawn ----------
 
-const COLOUR = /^#[0-9a-f]{6}$/i, PATH = /^M[MLHVCSQTAZ0-9.,+\- ]{0,999}$/i;
+const ID = /^[a-z0-9-]{1,40}$/, COLOUR = /^#[0-9a-f]{6}$/i, PATH = /^M[MLHVCSQTAZ0-9.,+\- ]{0,999}$/i;
 const num = (value, min, max) => typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : null;
 const colour = (value, fallback) => typeof value === 'string' && COLOUR.test(value) ? value : fallback;
 const paint = (value, fallback) => value === 'none' ? 'none' : colour(value, fallback);
@@ -89,7 +89,7 @@ export function cleanShape(shape) {
     if (out[key] === null) return null;
   }
   if (shape.type === 'rect') out.rx = num(shape.rx, 0, 200) ?? 0;
-  if (shape.type === 'path') { if (typeof shape.d !== 'string' || !PATH.test(shape.d)) return null; out.d = shape.d; }
+  if (shape.type === 'path') { if (typeof shape.d !== 'string' || !PATH.test(shape.d) || (shape.d.match(/\d+(?:\.\d*)?/g) ?? []).some(value => Number(value) > 400)) return null; out.d = shape.d; }
   if (shape.type === 'text') { out.text = words(shape.text, 40); out.size = num(shape.size, 4, 60) ?? 12; if (!out.text) return null; }
   out.fill = shape.type === 'line' ? 'none' : paint(shape.fill, '#000000');
   out.stroke = paint(shape.stroke, 'none');
@@ -98,16 +98,25 @@ export function cleanShape(shape) {
   out.rotation = num(shape.rotation, -360, 360) ?? 0;
   return out;
 }
-// A checked copy of the room, or null when it is not one (the app then says it could not be loaded).
+// A checked copy of one item, or null when something it cannot do without is missing or of the wrong type: its place, name,
+// "because" line, date, or at least one shape that can be drawn. Looks only (scale, colours, line width) fall back instead.
+// index: its place in the stored list, for an id of its own when the stored one is unusable or taken (ids are never shown).
+function cleanItem(item, index, taken) {
+  if (!item || typeof item !== 'object' || !Array.isArray(item.drawing)) return null;
+  const x = num(item.x, 0, ROOM.width), y = num(item.y, 0, ROOM.height), name = words(item.name, 40), because = words(item.because, 120);
+  if (x === null || y === null || !name || !because || typeof item.addedAt !== 'string' || Number.isNaN(Date.parse(item.addedAt))) return null;
+  const drawing = item.drawing.slice(0, 60).map(cleanShape).filter(Boolean);
+  if (!drawing.length) return null;
+  const id = typeof item.id === 'string' && ID.test(item.id) && !taken.has(item.id) ? item.id : `#${index}`;
+  taken.add(id);
+  return { id, name, because, addedAt: item.addedAt, x, y, scale: num(item.scale, .2, 4) ?? 1, light: item.light === true, drawing };
+}
+// A checked copy of the room, or null when it is not one (the app then says it could not be loaded). A bad item is left out
+// and the others stay; a room that lists items of which none can be used is not a room either.
 export function cleanRoom(room) {
   if (!room || typeof room !== 'object' || !Number.isSafeInteger(room.version) || !Array.isArray(room.items)) return null;
-  const items = [];
-  for (const item of room.items.slice(0, 40)) {
-    const x = num(item?.x, 0, ROOM.width), y = num(item?.y, 0, ROOM.height);
-    if (x === null || y === null || !Array.isArray(item.drawing)) continue;
-    items.push({ id: words(String(item.id ?? ''), 40), name: words(item.name, 40) || 'Something', because: words(item.because, 120), addedAt: item.addedAt, x, y,
-      scale: num(item.scale, .2, 4) ?? 1, light: item.light === true, drawing: item.drawing.slice(0, 60).map(cleanShape).filter(Boolean) });
-  }
+  const taken = new Set(), items = room.items.slice(0, 40).map((item, index) => cleanItem(item, index, taken)).filter(Boolean);
+  if (room.items.length && !items.length) return null;
   return { version: room.version, wall: colour(room.wall, '#e8dcc8'), floor: colour(room.floor, '#b08968'), lamp: ['on', 'off'].includes(room.lamp) ? room.lamp : 'auto', items };
 }
 
@@ -368,11 +377,12 @@ export function createRoomPainter(document) {
       glow(id + 'moon', [[0, '#fff3cf', .7], [.45, '#fff0c4', .22], [1, '#fff0c4', 0]]), n('clipPath', { id: id + 'pane' }, n('rect', { x, y, width: w, height: h }))),
     wallAndFloor(id, room, scene), n('g', { 'clip-path': `url(#${id}pane)`, class: 'room-view' }, view(id, scene)));
     const items = room.items.map((item, i) => {
-      const b = boxes[i], bottom = b.y + b.h;
+      const b = boxes[i], bottom = b.y + b.h, resting = restsOn(b, boxes.slice(0, i));
       // Things on the floor get a soft shadow; what hangs, stands on furniture or lies flat (a rug) does not.
       return n('g', { class: 'room-item' },
         bottom > ROOM.floorY + 8 && b.w > 4 && b.w < b.h * 3 && n('ellipse', { cx: b.x + b.w / 2 + 2, cy: Math.min(ROOM.height - 2, bottom - .5), rx: b.w * .54 + 3, ry: Math.min(8, 2.6 + b.w * .035), fill: '#3a1d20', opacity: .2 }),
-        n('g', { filter: `url(#${id}shade${i})` }, n('g', { transform: `translate(${item.x} ${item.y}) scale(${item.scale})` }, item.drawing.filter(outlined).map(s => shapeNode(s, .8 / item.scale)), item.drawing.map(s => shapeNode(s)))));
+        resting && n('ellipse', { class: 'room-contact', cx: b.x + b.w / 2 + 1.5, cy: bottom + SINK, rx: b.w * .42 + 2, ry: 2, fill: '#3a1d20', opacity: .3 }),
+        n('g', { filter: `url(#${id}shade${i})`, transform: resting ? `translate(0 ${SINK})` : null }, n('g', { transform: `translate(${item.x} ${item.y}) scale(${item.scale})` }, item.drawing.filter(outlined).map(s => shapeNode(s, .8 / item.scale)), item.drawing.map(s => shapeNode(s)))));
     });
     const front = layer('front', n('defs', {}, n('clipPath', { id: id + 'room' }, n('rect', { x: 0, y: 0, width: ROOM.width, height: ROOM.height })),
       boxes.map((b, i) => shadeFilter(`${id}shade${i}`, clip(b))), glow(id + 'warm', [[0, '#ffdf9c', .72], [.3, '#ffcb80', .34], [.65, '#ffb870', .11], [1, '#ffb070', 0]]),
@@ -386,6 +396,10 @@ export function createRoomPainter(document) {
   }
   return { paintRoom, shapeNode };
 }
+// Something that stands on the top edge of a wider thing drawn before it (the lamp on the desk) is drawn a little lower, on
+// the surface instead of behind it, with a small shadow where it touches. The stored place stays as it is.
+const SINK = 4;
+const restsOn = (b, others) => others.some(o => Math.abs(b.y + b.h - o.y) <= 3 && o.w > 24 && b.w <= o.w * .7 && b.x + b.w / 2 > o.x && b.x + b.w / 2 < o.x + o.w);
 // A filter never needs more than the room itself (a stored drawing may reach far outside it).
 function clip(b) {
   const x = Math.max(-10, Math.min(ROOM.width, b.x)), y = Math.max(-10, Math.min(ROOM.height, b.y));

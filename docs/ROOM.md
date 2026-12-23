@@ -148,12 +148,16 @@ the weather, places the scene twice and shows the notes. The Windows app shows t
 - **Stage** (chat, from 761 px wide): the room behind the companion, a link to `#room`. **Room tab** (`#room`, every size): the
   room large. Every item is a real button over its drawing (at least 30 room units, 24 px on a 360 px phone), in item order,
   named by the item and described by its `because` line and date; pointing, tapping or focusing it shows the same in the card
-  below. The companion is drawn in front, bust-length pictures standing at the room's lower edge.
+  below. The companion is drawn in front, a little right of the middle (around x 220) so the default desk stays in view, bust-length pictures standing at the room's lower edge.
 - **Safety:** the client checks every value again and builds elements with `createElementNS` from a fixed list of tags and
-  attributes. Words are only ever text. An unknown shape is skipped; path data a browser cannot finish is drawn as far as it
+  attributes. Words are only ever text. An unknown shape is skipped, and so is an item without
+  a usable place, name, `because` line, date or shape; the other items stay. Odd colours, widths and scales fall back to a default. A room
+  that is not a room, or whose listed items are all unusable, counts as not loaded, and so does anything that goes wrong while
+  drawing. Path data a browser cannot finish is drawn as far as it
   goes (Chrome also logs it) and touches nothing else. Everything is clipped to the room.
 - **Hand-drawn look:** rectangles get slightly uneven corners and sides (under one unit), each item a thin ink outline
-  and a soft shade on its lower right edge, and things on the floor a shadow. The wallpaper, skirting board, planks and curtains
+  and a soft shade on its lower right edge, and things on the floor a shadow. What stands on the top edge of
+  a wider item (the lamp on the desk) is drawn 4 units lower with a small contact shadow, so it is on it and not behind it. The wallpaper, skirting board, planks and curtains
   are fixed parts drawn from the wall and floor colours and the companion's own colour.
 - **Window:** the look comes from the weather code of the `weather` action (clear, cloudy, rain, snow, fog, storm). With no city,
   no reading, a reading older than 3 hours or an unknown code it is unknown, and the window shows only the sky of that hour.
