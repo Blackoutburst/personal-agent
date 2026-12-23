@@ -68,6 +68,9 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
 
 **State: built and tested with fake logins, off by default. #129 did not install it; the owner does (steps below).**
 
+**Decision (2026-12-23, #131): Blackout leaves it off for now. It is not installed, so gap 4 stays open by choice.** Do not install
+or switch it on without a new decision from Blackout.
+
 ```
 agent run (user cchan-agents)                    relay (its own systemd user)          provider
 claude + every command it starts   -- HTTP -->   127.0.0.1:879, holds the login  -->   https://api.anthropic.com
