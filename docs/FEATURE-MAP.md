@@ -10,6 +10,7 @@ Every feature is reached in the real app by its URL hash. `ready` is a selector 
 | --- | --- | --- | --- | --- |
 | `chat` | Chat with the companion | `#chat` | Default screen after onboarding; the Chat link in the top bar, or the companion avatar top left. | `#view-chat:not([hidden]) #input` |
 | `calendar` | Calendar | `#calendar` | Calendar link in the top bar. | `#view-calendar:not([hidden])` |
+| `room` | The companion's room | `#room` | Room link in the top bar, or click the companion on the stage beside the chat (desktop widths). | `#view-room:not([hidden]) #room-body:not([hidden]) .room-front` |
 | `me-profile` | Me > Your profile | `#me/profile` | Me link in the top bar, then the Your profile tab. | `#view-me:not([hidden]) #me-tabs a[data-section=profile][aria-current]` |
 | `me-memories` | Me > Memories | `#me` | Me link in the top bar (opens on Memories). | `#view-me:not([hidden]) #view-memories:not([hidden])` |
 | `me-companion` | Me > Companion (look, personality, weather) | `#me/companion` | Me > Companion tab. | `#view-look:not([hidden])` |

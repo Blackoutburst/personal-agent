@@ -90,6 +90,8 @@ const STATIC = new Map([
   // The character handbook zip (Look page; built by ops/build-character-kit.py from character-kit/).
   ['/character-kit.zip', ['character-kit.zip', 'application/zip']],
   ['/weather-ui.mjs', ['weather-ui.mjs', 'text/javascript; charset=utf-8']],
+  ['/room-ui.mjs', ['room-ui.mjs', 'text/javascript; charset=utf-8']],
+  ['/room-view.mjs', ['room-view.mjs', 'text/javascript; charset=utf-8']],
   ['/companion-character.mjs', ['companion-character.mjs', 'text/javascript; charset=utf-8']],
   ['/companion-theme.js', ['companion-theme.js', 'text/javascript; charset=utf-8']],
   ['/conversation-client.mjs', ['conversation-client.mjs', 'text/javascript; charset=utf-8']],

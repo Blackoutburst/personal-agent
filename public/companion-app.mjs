@@ -19,6 +19,7 @@ import { createGroupUI, renderMarkdown } from './group-ui.mjs';
 import { idleDelay, createActivity, createMotion } from './idle.mjs';
 import { createUnreadMark } from './unread-mark.mjs';
 import { showDesktopCard } from './desktop-card.mjs';
+import { createRoomUI } from './room-ui.mjs';
 
 const $ = id => document.getElementById(id);
 // Idle performance (#60): when the owner last used the page; reads back off while nothing happens.
@@ -36,7 +37,12 @@ const memoryUI = createMemoryUI({ document, api, onDenied: fileAccessDenied });
 const personalityUI = createPersonalityUI({ document, api, onDenied: fileAccessDenied });
 const contactUI = createContactUI({ document, api, onDenied: fileAccessDenied });
 const ownerProfileUI = createOwnerProfileUI({ document, onDenied: fileAccessDenied });
-const weatherUI = createWeatherUI({ document, api, onDenied: fileAccessDenied, onWearing: next => { wearing = next; renderAll(); } });
+const weatherUI = createWeatherUI({ document, api, onDenied: fileAccessDenied, onWearing: next => { wearing = next; renderAll(); void roomUI.refresh({ weatherToo: true }); } });
+// The companion's room (#125): behind her on the stage (hidden on phones) and large in the Room tab (#room).
+const roomUI = createRoomUI({ document, api, activity, onDenied: fileAccessDenied, timezone: () => profile?.timezone || timezone, name: () => companionName(),
+  shown: () => !profile ? null : view === 'room' ? 'room' : view === 'chat' && matchMedia('(min-width: 761px)').matches ? 'stage' : null });
+// The window became wide enough for the stage (or stopped being so).
+globalThis.matchMedia?.('(min-width: 761px)')?.addEventListener?.('change', () => roomUI.show());
 // Board tab (#55): one sub-conversation per Board ticket; opening one shows it in the chat view (#board/<thread>).
 const boardUI = createBoardUI({ document, inbox: client, onOpen: threadId => { location.hash = '#board/' + threadId; },
   onDenied: fileAccessDenied, onChange: () => { if (view === 'chat') renderAll(); } });
@@ -102,6 +108,8 @@ const unreadMark = createUnreadMark({ document, window, baseTitle: () => profile
     ? view === 'group' && groupThread === detail
     : view === 'chat' && state.opened && state.threadId === detail) });
 onDataArrived(event => unreadMark.arrived(event));
+// She may have changed her room in the turn that wrote this message (#125).
+onDataArrived(({ source }) => { if (source === 'chat') void roomUI.refresh(); });
 const providerName = () => ({ claude: 'Claude', codex: 'ChatGPT' })[runtime?.provider] ?? 'AI';
 function applyColors(look) {
   const colors = COLORS[look?.color] ?? COLORS.peach, root = document.documentElement.style;
@@ -130,7 +138,7 @@ function show(next) {
   view = next;
   if (!connectorsShown()) { chatNewToken = null; clearTimeout(discordTimer); discordTimer = null; clearTimeout(minecraftTimer); minecraftTimer = null; }
   $('app').dataset.view = next;
-  for (const name of ['loading', 'gate', 'chat', 'calendar', 'studio', 'board', 'group']) $(`view-${name}`).hidden = name !== next;
+  for (const name of ['loading', 'gate', 'chat', 'calendar', 'studio', 'room', 'board', 'group']) $(`view-${name}`).hidden = name !== next;
   $('group-list-panel').hidden = Boolean(groupThread); $('group-chat-panel').hidden = !groupThread;
   $('view-me').hidden = next !== 'me' && next !== 'look';
   $('me-tabs').hidden = next !== 'me';
@@ -158,6 +166,7 @@ function show(next) {
   if (lookShown()) startLook();
   if (next === 'me' && (meSection === 'watches' || meSection === 'settings')) void remindersUI.show();
   if (next === 'calendar') void calendarUI.show();
+  if (next === 'room' || next === 'chat') roomUI.show();
   if (next === 'studio') void studioUI.show(studioApp); else studioUI.hide();
   if (next === 'me' && meSection === 'settings') { $('theme-pick').hidden = false; renderThemePick(); void webPushUI.show();
     const epoch = ownerEpoch; void showDesktopCard({ card: $('desktop-pick'), button: $('desktop-download'), isCurrent: () => epoch === ownerEpoch && !sessionDenied }); }
@@ -186,7 +195,7 @@ function route() {
   groupThread = group ? group[1] : null;
   const studio = /^studio(?:\/([a-z]+))?$/.exec(hash);
   studioApp = studio?.[1] ?? null;
-  show(hash === 'group' || group ? 'group' : board ? 'chat' : studio ? 'studio' : hash === 'calendar' ? 'calendar' : me ? 'me' : 'chat');
+  show(hash === 'group' || group ? 'group' : board ? 'chat' : studio ? 'studio' : hash === 'calendar' ? 'calendar' : hash === 'room' ? 'room' : me ? 'me' : 'chat');
 }
 
 async function start() {
@@ -267,7 +276,7 @@ async function readChat() {
     lastRead = Date.now();
     if (state.connection === 'ready') { readFailures = 0; if (document.visibilityState !== 'hidden') { await remindersUI.refreshIfOpen(); await calendarUI.refreshIfOpen(); } }
     else readFailures++;
-    if (before?.state === 'streaming' && state.turn?.requestId === before.requestId && state.turn.state === 'complete') happyUntil = Date.now() + 5000;
+    if (before?.state === 'streaming' && state.turn?.requestId === before.requestId && state.turn.state === 'complete') { happyUntil = Date.now() + 5000; void roomUI.refresh(); }
   } catch { if (ticket.owner === ownerEpoch && readTicket === ticket) readFailures++; }
   finally {
     if (ticket.owner === ownerEpoch && readTicket === ticket) { readTicket = null; polling = false; renderAll(); schedulePoll(); }
@@ -505,14 +514,14 @@ function resetShell(denied) {
   discord = null; discordBusy = false; discordLoading = false; discordError = '';
   const tokenInput = $('discord-token'); if (tokenInput) tokenInput.value = '';
   $('discord-body').replaceChildren(); $('name').value = ''; $('input').value = ''; $('look-error').textContent = ''; $('look-error').hidden = true;
-  for (const id of ['look-preview', 'stage-character']) { $(id).replaceChildren(); $(id).dataset.markup = ''; }
+  for (const id of ['look-preview', 'stage-character', 'room-character']) { $(id).replaceChildren(); $(id).dataset.markup = ''; }
   $('stage-name').textContent = ''; $('stage-mood').textContent = '';
   for (const id of ['pick-character', 'pick-color', 'pick-outfit']) $(id).replaceChildren();
   for (const id of ['discord-pick', 'android-pick', 'desktop-pick']) $(id).hidden = true;
   connectors = null; connectorsBusy = false; githubForm = false; xForm = false; chatNewToken = null; connectorsRequest++; connectorsError = ''; $('connector-list').replaceChildren(); $('connectors-note').textContent = '';
   kept.hidden = true; keptText.textContent = ''; reconnect.hidden = true;
   selectedBoard = null; boardReadMarked = null; boardUI.clear(); groupUI.clear(); unreadMark.clear();
-  memoryUI.clear(); personalityUI.clear(); contactUI.clear(); ownerProfileUI.clear(); weatherUI.clear(); remindersUI.clear(); calendarUI.clear(); studioUI.clear(); client.clear(); clearUploads(); clearFullImage();
+  memoryUI.clear(); personalityUI.clear(); contactUI.clear(); ownerProfileUI.clear(); weatherUI.clear(); roomUI.clear(); remindersUI.clear(); calendarUI.clear(); studioUI.clear(); client.clear(); clearUploads(); clearFullImage();
 }
 function clearUploads() {
   uploadEpoch++;
@@ -714,6 +723,7 @@ function renderAll() {
     setText($('stage-mood'), MOOD_TEXT[current]);
     renderChat();
   }
+  if (view === 'room') draw($('room-character'), profile, current, feeling());
   if (lookShown()) renderLook();
 }
 
@@ -752,7 +762,7 @@ client.subscribe(next => {
   renderAll();
   if (!polling) schedulePoll();
 });
-setInterval(() => { if (view === 'chat' && document.visibilityState !== 'hidden' && moodKey() !== renderedMood) renderAll(); }, 1000);
+setInterval(() => { if ((view === 'chat' || view === 'room') && document.visibilityState !== 'hidden' && moodKey() !== renderedMood) renderAll(); }, 1000);
 
 // ---------- Voice messages ----------
 // Recording counts as typing, so a reply still waiting for more texts keeps waiting.

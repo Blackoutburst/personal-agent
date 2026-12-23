@@ -1,8 +1,8 @@
 # The companion's room (#124)
 
 The companion has a small illustrated room in the app. She furnishes and changes it herself, mostly on her own wakes; the
-owner visits it. This is the server half: the stored document, the companion's tools, and the read-only HTTP action.
-Drawing it is the next ticket.
+owner visits it. The server half is the stored document, the companion's tools and the read-only HTTP action (#124); the web
+client draws it on the chat stage and in the Room tab (#125, "Drawing it" below).
 
 ## Where it lives
 
@@ -139,3 +139,37 @@ All numbers are finite and in range. Limits: 40 items per room, 60 shapes per it
 ## Reading it in the app
 
 `POST /api/companion` with `{ "action": "room" }`, signed in, returns the room of that owner (read-only).
+
+## Drawing it (#125)
+
+`public/room-view.mjs` makes the choices (sky, weather, lamp) and the SVG elements; `public/room-ui.mjs` reads the room and
+the weather, places the scene twice and shows the notes. The Windows app shows the same page.
+
+- **Stage** (chat, from 761 px wide): the room behind the companion, a link to `#room`. **Room tab** (`#room`, every size): the
+  room large. Every item is a real button over its drawing (at least 30 room units, 24 px on a 360 px phone), in item order,
+  named by the item and described by its `because` line and date; pointing, tapping or focusing it shows the same in the card
+  below. The companion is drawn in front, a little right of the middle (around x 220) so the default desk stays in view, bust-length pictures standing at the room's lower edge.
+- **Safety:** the client checks every value again and builds elements with `createElementNS` from a fixed list of tags and
+  attributes. Words are only ever text. An unknown shape is skipped, and so is an item without
+  a usable place, name, `because` line, date or shape; the other items stay. Odd colours, widths and scales fall back to a default. A room
+  that is not a room, or whose listed items are all unusable, counts as not loaded, and so does anything that goes wrong while
+  drawing. Path data a browser cannot finish is drawn as far as it
+  goes (Chrome also logs it) and touches nothing else. Everything is clipped to the room.
+- **Hand-drawn look:** rectangles get slightly uneven corners and sides (under one unit), each item a thin ink outline
+  and a soft shade on its lower right edge, and things on the floor a shadow. What stands on the top edge of
+  a wider item (the lamp on the desk) is drawn 4 units lower with a small contact shadow, so it is on it and not behind it. The wallpaper, skirting board, planks and curtains
+  are fixed parts drawn from the wall and floor colours and the companion's own colour.
+- **Window:** the look comes from the weather code of the `weather` action (clear, cloudy, rain, snow, fog, storm). With no city,
+  no reading, a reading older than 3 hours or an unknown code it is unknown, and the window shows only the sky of that hour.
+  The hour is the owner's profile timezone: night, dawn, day or dusk from an estimated sunrise and sunset, because the snapshot
+  has none. The estimate uses the season (and the hemisphere, from when the zone has summer time) for a middle latitude, so it
+  can be an hour or more off far north or south; a reading younger than 75 minutes that says light or dark corrects it.
+- **Lamp:** `auto` is on at dusk and at night. Items with `light: true` then glow and light up what is around them.
+- **Reading:** when the stage or the tab opens, when a companion message arrives, after a reply, and every minute while the scene
+  is shown (every 3 minutes after 5 idle minutes, never in a hidden tab); the weather every 10 minutes. An unchanged
+  room redraws nothing. If the first read fails the stage looks as it did without a room, and the tab says so with Try again.
+- **Motion (#60):** only rain and snow move, as two sheets with `transform` in a layer of their own between the wall and the
+  furniture, so nothing else repaints. They play only while the page is awake (`data-motion`, 12 s after the owner does
+  something or a message arrives), the page is visible and the scene is on screen (`data-moving`); then they rest like the companion.
+  With reduced motion they are still. Measured in headless Chromium, rain on the stage: 60 frames a second while awake, 2 frames in 10
+  seconds at rest.

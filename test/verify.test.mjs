@@ -18,7 +18,7 @@ test('#78: the feature map lists real screens, files and routes', () => {
     // The view the entry waits for exists in the page.
     const view = /#(view-[a-z-]+)/.exec(f.ready)?.[1]; assert.ok(view && html.includes(`id="${view}"`), `${f.id}: ${view} is in index.html`);
     const top = f.hash.split('/')[0];
-    assert.ok(['chat', 'calendar', 'me', 'group', 'studio'].includes(top) && router.includes(top === 'me' ? "'me/" : top), `${f.id}: router knows #${f.hash}`);
+    assert.ok(['chat', 'calendar', 'room', 'me', 'group', 'studio'].includes(top) && router.includes(top === 'me' ? "'me/" : top), `${f.id}: router knows #${f.hash}`);
   }
   for (const s of map.setup.steps) assert.ok(s.do);
 });

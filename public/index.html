@@ -28,6 +28,7 @@
         <a id="nav-group" href="#group" data-view="group" hidden>Group<span id="nav-group-badge" class="nav-badge" hidden></span></a>
         <a href="#calendar" data-view="calendar">Calendar</a>
         <a id="nav-studio" href="#studio" data-view="studio" hidden>Studio</a>
+        <a id="nav-room" href="#room" data-view="room">Room</a>
         <a href="#me" data-view="me">Me</a>
       </nav>
     </header>
@@ -44,10 +45,15 @@
       </section>
 
       <section id="view-chat" class="view chat-view" hidden>
-        <div class="stage" aria-hidden="true">
-          <div id="stage-character" class="stage-character"></div>
-          <p id="stage-name" class="stage-name"></p>
-          <p id="stage-mood" class="stage-mood"></p>
+        <div class="stage">
+          <a id="stage-link" class="stage-link" aria-hidden="true">
+            <span id="stage-scene" class="stage-scene room-scene" aria-hidden="true">
+              <span class="room-art"></span>
+              <span id="stage-character" class="stage-character"></span>
+            </span>
+            <span id="stage-name" class="stage-name" aria-hidden="true"></span>
+            <span id="stage-mood" class="stage-mood" aria-hidden="true"></span>
+          </a>
         </div>
         <div class="chat">
           <div id="board-banner" class="board-banner" hidden>
@@ -154,6 +160,27 @@
         <h1>Calendar</h1>
         <p class="intro">Your appointments, birthdays and plans. Add, edit or delete events here, or just ask in chat.</p>
         <section id="calendar-home" class="calendar-block" aria-label="Calendar" hidden></section>
+      </section>
+
+      <section id="view-room" class="view page room-page" aria-labelledby="room-title" hidden>
+        <h1 id="room-title">The room</h1>
+        <p id="room-now" class="intro room-now"></p>
+        <div id="room-problem" class="room-problem" hidden>
+          <p id="room-problem-text" role="status"></p>
+          <button id="room-retry" class="button" type="button" hidden>Try again</button>
+        </div>
+        <div id="room-body" class="room-body" hidden>
+          <div id="room-scene" class="room-scene room-large">
+            <div class="room-art" aria-hidden="true"></div>
+            <div id="room-character" class="room-character" aria-hidden="true"></div>
+            <ul id="room-items" class="room-items" aria-label="Things in the room"></ul>
+          </div>
+          <div id="room-card" class="room-card" aria-hidden="true">
+            <strong id="room-card-name"></strong>
+            <span id="room-card-because"></span>
+            <small id="room-card-date"></small>
+          </div>
+        </div>
       </section>
 
       <section id="view-me" class="view page me-page" hidden>
