@@ -53,6 +53,10 @@ const TOOLS = [
       required: ['id', 'expectedVersion', 'event'], additionalProperties: false } },
   { name: 'delete_event', description: 'Delete an event after this owner asks. A repeating event is deleted for every occurrence.',
     inputSchema: schema({ id: string(36, 'Event ID') }) },
+  { name: 'room_get', description: 'Read your own room: its version, wall and floor colours, lamp, and every item (back to front) with its drawing. Do this before room_update.', inputSchema: schema({}) },
+  { name: 'room_update', description: 'Furnish or change your room (400 wide, 300 high; the window is fixed). Send expectedVersion from room_get and a list of changes, applied all together or not at all: {op:"add", item:{name, x, y, scale?, because, drawing}, layer?:"front"|"back"}, {op:"change", id, name?, because?, drawing?, scale?}, {op:"move", id, x, y, scale?}, {op:"remove", id}, {op:"set", wall?, floor?, lamp?}. Colours are #rrggbb (or "none" for a shape fill/stroke); lamp is on, off or auto. "because" is one short line: the real thing that made the item appear. A drawing is 1 to 60 shapes in the item\'s own space, centred on its x,y (-200 to 200): rect {x,y,w,h,rx?}, circle {cx,cy,r}, ellipse {cx,cy,rx,ry}, line {x1,y1,x2,y2}, path {d} (path data only, starting with M), text {x,y,text,size?}, each with optional fill, stroke, strokeWidth, opacity, rotation. At most 40 items, 64 KB, 30 changes per call. An old expectedVersion changes nothing and returns the current room. See docs/ROOM.md.',
+    inputSchema: { type: 'object', properties: { expectedVersion: { type: 'integer', minimum: 1 }, changes: { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } } },
+      required: ['expectedVersion', 'changes'], additionalProperties: false } },
   { name: 'github_list_repos', description: 'List the repositories this owner\'s GitHub token can see (only when GitHub is connected).', inputSchema: schema({}) },
   { name: 'github_repo', description: 'Read one repository: description, visibility, default branch and the last few commits.',
     inputSchema: schema({ repo: string(141, 'owner/name') }) },
@@ -233,6 +237,10 @@ export function toolInput(name, args) {
     && Number.isSafeInteger(args.expectedVersion) && args.expectedVersion > 0 && object(args.event)) {
     return { action: 'updateEvent', input: { id: args.id, expectedVersion: args.expectedVersion, event: { ...args.event } } };
   }
+  // The room (#124) is checked in full by src/room.mjs; only the envelope is checked here.
+  if (name === 'room_get' && exact(args, [])) return { action: 'roomGet' };
+  if (name === 'room_update' && exact(args, ['expectedVersion', 'changes']) && Number.isSafeInteger(args.expectedVersion) && args.expectedVersion > 0
+    && Array.isArray(args.changes)) return { action: 'roomUpdate', input: { expectedVersion: args.expectedVersion, changes: args.changes } };
   const github = { github_list_repos: 'listRepos', github_repo: 'repo', github_pulls: 'pulls', github_pull: 'pull', github_create_repo: 'createRepo' }[name];
   if (github && object(args) && !Object.hasOwn(args, 'op')) return { action: 'github', input: { op: github, ...args } };
   const mail = { mail_status: 'status', mail_inbox: 'inbox', mail_read: 'read', mail_send: 'send', mail_mark_handled: 'handled', mail_opt_out: 'optOut' }[name];

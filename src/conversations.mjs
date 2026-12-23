@@ -1,3 +1,4 @@
+import { ROOM_TOOLS } from './room.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { RunnerError } from './runner.mjs';
 import { splitFeeling, stripFeelingTags } from './wardrobe.mjs';
@@ -57,6 +58,8 @@ const baseWakeFilter = kind => name => !WEB_TOOLS.includes(name) && !['mcp__sche
   // withdraw one, so Board text can never grant C-chan autonomy.
   && !['mcp__scheduler__agents_approve_project', 'mcp__scheduler__agents_revoke_project'].includes(name)
   // Nor do they change the shared Studio calendar (#65); mail, connector and Board wakes may, like mail_send.
+  // The room (#124) is the companion's own: owner chats and its own wakes (check-in, follow-up, heartbeat) only.
+  && !(ROOM_TOOLS.includes(name) && !MANAGER_WAKES.includes(kind))
   && !(TALKING_WAKES.includes(kind) && name.startsWith('mcp__scheduler__studio_calendar_') && name !== 'mcp__scheduler__studio_calendar_list')
   && (!name.startsWith(BOARD_PREFIX) || kind === 'board' || READ_ONLY_BOARD_TOOLS.includes(name.slice(BOARD_PREFIX.length)));
 // Turns that arrive through the owner's Discord DM (requestId "discord-<message id>", src/discord.mjs).

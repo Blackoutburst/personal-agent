@@ -22,7 +22,7 @@ const EMPTY_MEMORY_REVISION = createHash('sha256').update('[]').digest('hex');
 // onForget(companionId): durable session reset BEFORE any memory bytes are replaced.
 // onLook(companionId): called when the name or look changed, so the agent's next session knows.
 // discord: the DiscordBridge (docs/DISCORD.md), or null when connections are unavailable.
-export function createCompanionHttp({ access, profiles, workspaceFor, runtimeStatus, assertMemoryIdle = () => {}, onForget = () => {}, onLook = () => {}, now = () => new Date(), discord = null, personality = null, contacts = null, weather = null, push = null, webPush = null, activeClients = null, connectors = null, github = null, x = null }) {
+export function createCompanionHttp({ access, profiles, workspaceFor, runtimeStatus, assertMemoryIdle = () => {}, onForget = () => {}, onLook = () => {}, now = () => new Date(), discord = null, personality = null, contacts = null, weather = null, room = null, push = null, webPush = null, activeClients = null, connectors = null, github = null, x = null }) {
   const weatherNow = companionId => weather?.current(companionId) ?? null;
   return async function companion(request) {
     const parsed = await access.read(request, PERSONALITY_LIMITS.requestBytes);
@@ -34,6 +34,11 @@ export function createCompanionHttp({ access, profiles, workspaceFor, runtimeSta
     const only = keys => Object.keys(payload).every(key => keys.includes(key));
     try {
       switch (payload.action) {
+        case 'room': {
+          // #124: the owner reads the companion's room; only the companion's own tools change it.
+          if (!only(['action']) || !room) break;
+          return { status: 200, body: room.get(companionId) };
+        }
         case 'weather': {
           if (!only(['action']) || !weather) break;
           return { status: 200, body: weather.snapshot(companionId) };

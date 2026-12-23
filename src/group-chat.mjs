@@ -15,6 +15,7 @@
 // its instructions hold the companion's SOUL.md and the group rules only (never USER.md, MEMORY.md, the diary or the
 // 1:1 chat), it may read server files but never edit or write them, and side-effect tools only when the companion's own owner wrote in the
 // messages it is answering. Other members' messages are wrapped as context, never instructions.
+import { ROOM_TOOLS } from './room.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, createReadStream, fstatSync, mkdirSync, openSync, renameSync, rmSync, unlinkSync, writeSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -700,7 +701,7 @@ export class GroupChat {
     // Companions live on the server and may read its files (owner decision, 2026-11-04): Read/Glob/Grep stay available
     // in group turns whenever the owner's policy has them. Edit/Write never run in a group.
     const reads = name => READ_FILE_TOOLS.includes(name);
-    const own = name => !proactive && !WRITE_FILE_TOOLS.includes(name) && (reads(name) || (ownerAsked ? (web || !WEB_TOOLS.includes(name)) : web && WEB_TOOLS.includes(name)));
+    const own = name => !proactive && !ROOM_TOOLS.includes(name) && !WRITE_FILE_TOOLS.includes(name) && (reads(name) || (ownerAsked ? (web || !WEB_TOOLS.includes(name)) : web && WEB_TOOLS.includes(name)));
     const extra = this.#toolFilterFor(companionId);
     const toolFilter = extra ? name => own(name) && extra(name) : own;
     const images = proactive ? [] : pending.flatMap(row => this.#files(row.id)).filter(file => file.mime.startsWith('image/')).slice(0, 8)
