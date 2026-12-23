@@ -23,6 +23,7 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 const OWNER_ANSWER = Symbol('ownerAnswer'); // the owner's answer that was not an approval, set only by launchWithApproval
 const OWNER_APPROVAL = Symbol('ownerApproval'); // set only by launchWithApproval, never from JSON input
+const PROJECT_APPROVAL = Symbol('projectApproval'); // #120: set only by launchWithApproval, from what the runner read itself
 const ACTIVE = new Set(['queued', 'preparing', 'running', 'stopping']);
 const MAX_FINISHED = 200;
 
@@ -261,6 +262,18 @@ export class AgentRunner extends EventEmitter {
     const ticketId = input?.ticketId;
     const limit = hardLimit(instructions);
     const retry = input?.requestId && this.#state.runs.some(run => run.requestId === input.requestId);
+    // #120: a work or review launch on a ticket of a project the owner approved in manager mode skips the word check. The
+    // project is read from the Board by the runner (never from the input) and the approval is the manager's own record.
+    // Anything unreadable, unapproved or withdrawn leaves today's check in force. launch() asks the manager again.
+    if (limit && !retry && (input?.mode ?? 'work') !== 'merge' && typeof ticketId === 'string' && ID.test(ticketId)
+      && this.#manager && typeof this.#reporter.projectOf === 'function') {
+      let projectId = null;
+      try { projectId = await this.#reporter.projectOf(ticketId); }
+      catch (error) { this.#log(`project read for ${ticketId} failed, the word check stays: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`); }
+      if (typeof projectId === 'string' && this.#manager.approved(projectId)) {
+        return this.launch({ ...input, [PROJECT_APPROVAL]: { ticketId, projectId, limitId: limit.id } });
+      }
+    }
     if (limit && !retry && typeof ticketId === 'string' && ID.test(ticketId) && typeof this.#reporter.ownerApproval === 'function') {
       let approval = null;
       try { approval = await this.#reporter.ownerApproval({ ticketId, limit, used: [...this.#state.approvals] }); }
@@ -301,7 +314,12 @@ export class AgentRunner extends EventEmitter {
     const approval = input[OWNER_APPROVAL];
     const approved = Boolean(limit && approval && approval.ticketId === ticketId && approval.limitId === limit.id
       && !this.#state.approvals.includes(approval.requestId));
-    if (limit && !approved) {
+    // #120: the approved-project waiver (work and review only). The manager is asked again here, so a withdrawal between
+    // the Board read and now still counts. The word list would have refused this launch: say so in the log.
+    const projectApproval = input[PROJECT_APPROVAL];
+    const waived = Boolean(limit && !approved && mode !== 'merge' && projectApproval && projectApproval.ticketId === ticketId
+      && projectApproval.limitId === limit.id && this.#manager?.approved(projectApproval.projectId));
+    if (limit && !approved && !waived) {
       Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId, mode }))
         .catch(error => this.#log(`hard-limit Needs-you for ${agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
       throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`
@@ -362,6 +380,10 @@ export class AgentRunner extends EventEmitter {
       mode, reviewBranch, reviewHead: null, mergeBranch, mergeHead, mergeResult: null, role: policy?.role ?? null, team: policy?.team ?? null,
       canCommit: policy ? policy.canCommit : mode === 'work', skills: policy?.skills ?? [], agentInstructions: policy?.instructions ?? '',
       rosterVersion: policy?.version ?? null };
+    if (waived) {
+      run.waivedLimit = { id: limit.id, projectId: projectApproval.projectId };
+      this.#log(`hard-limit word check skipped for ${mode} run ${run.id} on ${ticketId}: project ${projectApproval.projectId} is approved by the owner; the instructions would have hit ${limit.id}`);
+    }
     if (approved) {
       // The owner's "yes" is spent on this run; the next hard-limit launch needs a new one.
       this.#state.approvals.push(approval.requestId);

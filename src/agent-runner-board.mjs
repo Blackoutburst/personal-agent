@@ -109,6 +109,15 @@ export class BoardReporter {
       question, summary, choices: [...HARD_LIMIT_CHOICES], idempotency_key: key, ...(Number.isSafeInteger(version) ? { expected_version: version } : {}) });
   }
 
+  // #120: the project of a ticket, as the Board says it (never from the launch input), only if it is one of the runner's
+  // projects. null when the ticket cannot be read: the caller then keeps the word check.
+  async projectOf(ticketId) {
+    const read = await this.#client.call('get_ticket', { ticket_id: ticketId, view: 'full' });
+    const ticket = read?.ticket ?? read;
+    if (!ticket?.id || ticket.id !== ticketId || typeof ticket.project_id !== 'string' || !this.#projects.has(ticket.project_id)) return null;
+    return ticket.project_id;
+  }
+
   // An owner approval for a hard-limit launch: a Needs-you raised for the same limit on the ticket (the runner's own
   // escalationQuestion text), answered "yes", and resolved by the owner in person: the Board's activity must show a
   // human resolver with the owner's id (answers C-chan gives as companion do not count). used: request ids already spent.

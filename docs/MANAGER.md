@@ -318,7 +318,9 @@ ends with `quota_or_rate_limit`, and C-chan relaunches after the reset.
 
 They are unchanged from #74 and always go to Blackout, even inside an approved project: deployments, spending,
 deleting things, credentials, security. A launch whose instructions hit one is refused (`HARD_LIMIT`) and becomes a
-Needs-you on the ticket. An approval never covers them.
+Needs-you on the ticket. An approval never covers them, with one change in #120: the **word check on launch instructions**
+is not run for work and review launches in an approved project, because the gate is on the merge, push and deploy actions
+([ESCALATION.md](ESCALATION.md), [AGENT-REACH.md](AGENT-REACH.md)). The actions themselves are still the owner's.
 
 When Blackout answers that Needs-you "yes" himself, the next launch on that ticket hitting the same limit goes through:
 the runner checks the Board for a Needs-you it raised for that limit on the ticket, answered "yes", whose resolver in
