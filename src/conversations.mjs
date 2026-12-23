@@ -81,6 +81,12 @@ const ERROR_MESSAGES = {
 // #133: rows the chat client can ever get: the owner's and the companion's messages with some text (blank = only
 // space, tab, newline, ...). The partial index conv_messages_chat holds only these, so reading from the end never walks
 // blank rows. The query text must match this expression exactly for SQLite to use the index.
+// #133 r3: the same for turns. conv_turns_live holds only the turns still queued or running (a turn leaves it when its state
+// changes to anything else), so the open-reply lookup of every read costs the same however many turns a conversation has.
+// The state list in OPEN_TURN must match the index predicate exactly.
+export const OPEN_TURN = "t.state IN ('queued','running')";
+export const OPEN_REPLY_SQL = `SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
+        WHERE t.thread_id=? AND m.role='assistant' AND ${OPEN_TURN} AND m.created_at>?`;
 export const CHAT_ROW = "role IN ('user','assistant') AND trim(text, char(9,10,11,12,13,32))<>''";
 const CHAT_WALK_ROWS = 1000;   // most rows examined to find the start for last=<n>
 
@@ -100,6 +106,7 @@ CREATE TABLE IF NOT EXISTS conv_turns(thread_id TEXT NOT NULL, request_id TEXT N
   user_message_id TEXT NOT NULL, assistant_message_id TEXT, state TEXT NOT NULL, error TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(thread_id, request_id));
 CREATE INDEX IF NOT EXISTS conv_turns_open ON conv_turns(state);
+CREATE INDEX IF NOT EXISTS conv_turns_live ON conv_turns(thread_id) WHERE state IN ('queued','running');
 CREATE TABLE IF NOT EXISTS conv_ongoing(companion_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS conv_wakes(companion_id TEXT NOT NULL, id TEXT NOT NULL,
   request_id TEXT NOT NULL, thread_id TEXT NOT NULL, kind TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -579,8 +586,7 @@ export class Conversations {
     return this.#tx(() => {
       const now = this.#now();
       const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
-      const open = this.#db.prepare(`SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
-        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`).get(threadId, now - holdMs).r;
+      const open = this.#db.prepare(OPEN_REPLY_SQL).get(threadId, now - holdMs).r;
       const stop = open ?? latest + 1;   // first row that may still change
       if (last) {
         // Start just before the newest `last` messages that would really be returned: walk back from the first row that may

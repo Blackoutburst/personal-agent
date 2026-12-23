@@ -11,7 +11,7 @@ import { startServer } from '../server.mjs';
 import { BootstrapStore } from '../src/store.mjs';
 import { ChatTokens, RATE, TOKEN_SHAPE } from '../src/chat-tokens.mjs';
 import { Connectors } from '../src/connectors.mjs';
-import { Conversations, CHAT_ROW } from '../src/conversations.mjs';
+import { Conversations, CHAT_ROW, OPEN_REPLY_SQL } from '../src/conversations.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const ISSUER = 'https://synthetic.invalid';
@@ -411,8 +411,7 @@ test('last=n: query plans use an index (no sort, no scan), blank rows are skippe
   // The plans of the four queries of one read.
   const plans = {
     latest: 'SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?',
-    open: `SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
-        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`,
+    open: OPEN_REPLY_SQL,
     back: `SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid DESC LIMIT 50`,
     forward: `SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid LIMIT ?`
   };
@@ -420,10 +419,36 @@ test('last=n: query plans use an index (no sort, no scan), blank rows are skippe
     const args = Array.from({ length: sql.split('?').length - 1 }, (_, i) => i === 0 ? thread : 1_000_000);
     const detail = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(r => r.detail).join(' | ');
     assert.ok(!/TEMP B-TREE/.test(detail), name + ' needs no temporary sort: ' + detail);
+    if (name === 'open') assert.ok(/SEARCH t USING INDEX conv_turns_live/.test(detail), 'open-reply lookup uses the open-turns index: ' + detail);
+    assert.ok(!/SCAN/.test(detail.replace(/SCAN (conv_messages|m|t) USING/g, 'USING')), name + ' does not scan: ' + detail);
     assert.ok(!/SCAN (conv_messages|m)(?! USING)/.test(detail.replace(/SCAN (conv_messages|m) USING/g, 'USING')), name + ' does not scan the table: ' + detail);
   }
+  // The open-reply lookup: one turn per assistant message, none open (idle) and one open; short vs long conversation.
+  const addTurns = from => { db.exec('BEGIN'); for (const row of db.prepare("SELECT id, rowid AS r FROM conv_messages WHERE thread_id=? AND role='assistant' AND rowid>?").all(thread, from))
+    db.prepare("INSERT INTO conv_turns VALUES(?,?,?,?,?,'complete',NULL,1,1)").run(thread, 'rq' + row.r, owner, row.id, row.id); db.exec('COMMIT'); };
+  addTurns(0);
+  const openCost = () => { const q = db.prepare(OPEN_REPLY_SQL); return time(() => { for (let i = 0; i < 50; i++) q.get(thread, 0); }); };
+  const idleSmall = openCost();
   // Many more messages, then thousands of blank rows (also newline-only) at the end.
   fill(12000, 8000);
+  addTurns(250);
+  const idleLarge = openCost();
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM conv_turns').get().n > 5000, true);
+  assert.ok(idleLarge < Math.max(idleSmall * 5, 5), `idle open-reply lookup does not grow: ${idleSmall.toFixed(3)} ms -> ${idleLarge.toFixed(3)} ms`);
+  // One open reply in the long conversation: found at once, and the cursor never passes it.
+  const lastReply = db.prepare("SELECT id, rowid AS r FROM conv_messages WHERE thread_id=? AND role='assistant' AND rowid>250 AND text<>'' ORDER BY rowid DESC LIMIT 1").get(thread);
+  db.prepare("UPDATE conv_turns SET state='running' WHERE assistant_message_id=?").run(lastReply.id);
+  assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, lastReply.r);
+  assert.ok(openCost() < Math.max(idleSmall * 5, 5), 'open reply: still no growth');
+  assert.ok(Number(conv.clientRead(owner, 'now').cursor.split('-')[1]) < lastReply.r, 'cursor stays before the open reply');
+  // Every way out of the open state removes the turn from the index (the lookup sees nothing).
+  for (const state of ['complete', 'error', 'cancelled', 'merged']) {
+    db.prepare("UPDATE conv_turns SET state=? WHERE assistant_message_id=?").run(state, lastReply.id);
+    assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, null, state);
+    db.prepare("UPDATE conv_turns SET state='queued' WHERE assistant_message_id=?").run(lastReply.id);
+    assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, lastReply.r, 'queued is open');
+  }
+  db.prepare("UPDATE conv_turns SET state='complete' WHERE assistant_message_id=?").run(lastReply.id);
   const large = time(() => conv.clientRead(owner, 0, { last: 20 }));
   const page = conv.clientRead(owner, 0, { last: 20 });
   assert.equal(page.messages.length, 20); assert.equal(page.more, false, 'blank tail: nothing left to fetch');
