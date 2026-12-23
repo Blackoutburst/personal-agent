@@ -244,7 +244,7 @@ export class Conversations {
     const extra = this.#toolFilterFor(companionId);
     return !extra ? own : !own ? extra : name => own(name) && extra(name);
   }
-  #queues = new Map(); #active = new Map(); #closing = false; #files; #fileToolsForTurn; #lookups = new Set();
+  #held = null; #queues = new Map(); #active = new Map(); #closing = false; #files; #fileToolsForTurn; #lookups = new Set();
   #sessionEpoch = new Map(); #onNativeSettled;
 
   // runner: a CompanionRunner (or null when no runtime is configured).
@@ -454,6 +454,9 @@ export class Conversations {
       messageId: wake.message_id, proactive: true });
   }
 
+  // Whether this message was taken before (Discord's catch-up after a restart, #122).
+  taken(companionId, requestId) { return this.#db.prepare('SELECT 1 FROM conv_requests WHERE companion_id=? AND request_id=?').get(companionId, requestId) !== undefined; }
+
   proactiveResult(companionId, id) { return this.#wakeResult(this.#wake(companionId, id)); }
 
   // #105: a plain server notice in the owner's ongoing chat, written by server code without a model turn (the
@@ -535,7 +538,7 @@ export class Conversations {
   // Graceful stop: running replies end now and are recorded as interrupted (as after a crash);
   // queued turns stay queued and run after the next start.
   async shutdown() {
-    this.#closing = true;
+    this.#closing = true; this.release();
     for (const done of [...this.#gathering.values()]) done(true);
     for (const controller of this.#active.values()) controller.abort();
     await this.idle();
@@ -872,10 +875,16 @@ export class Conversations {
   }
 
   // One turn at a time per companion, so "running" always means the provider was really started.
+  // #122: during the companion's own restart nothing new starts. Messages and wakes are stored as queued, so this process
+  // (after release) or the next one (recover) runs them. A turn that is already running goes on.
+  hold() { if (!this.#held && !this.#closing) { let open; this.#held = new Promise(resolve => { open = resolve; }); this.#held.open = open; } }
+  release() { const held = this.#held; this.#held = null; held?.open(); }
+
   #enqueue(companionId, threadId, requestId, wakeId = null) {
     const previous = this.#queues.get(companionId) ?? Promise.resolve();
-    const next = previous.then(() => wakeId ? this.#runWake(companionId, wakeId)
-      : this.#gatherMs ? this.#gather(threadId, requestId).then(() => this.#run(companionId, threadId, requestId))
+    const free = async () => { while (this.#held) await this.#held; };
+    const next = previous.then(free).then(() => wakeId ? this.#runWake(companionId, wakeId)
+      : this.#gatherMs ? this.#gather(threadId, requestId).then(free).then(() => this.#run(companionId, threadId, requestId))
         : this.#run(companionId, threadId, requestId)).catch(() => {});
     this.#queues.set(companionId, next);
     next.finally(() => { if (this.#queues.get(companionId) === next) this.#queues.delete(companionId); });

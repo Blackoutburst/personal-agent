@@ -262,7 +262,7 @@ class Guard:
     def save(self, state, /, **changes):
         state.update(changes)
         write_file(self.path('state.json'), base64.b64encode(json.dumps(state).encode()).decode(), 0o600)
-        shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'message', 'restartedAt', 'attempt')}
+        shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'downSince', 'attempt')}
         try:
             self.share('status.json', {**shown, 'at': self.system.wall()})
         except Refused as error:  # the countdown does not depend on the companion's folder
@@ -437,7 +437,8 @@ class Guard:
             else:
                 if state['state'] == 'armed':
                     self.keep('next', self.current(), None)
-                self.save(state, boot=boot, rebooted=True, state='waiting', deadline=self.system.now() + state['seconds'], restartedAt=self.system.wall())
+                self.save(state, boot=boot, rebooted=True, state='waiting', deadline=self.system.now() + state['seconds'],
+                          downSince=state.get('downSince') or self.system.wall())
         elif state['state'] == 'checking':  # the saved state was in place before the reboot, and the boot started it
             self.save(state, boot=boot, before=None, healthUntil=self.system.now() + self.conf.health_wait)
         else:
@@ -453,7 +454,7 @@ class Guard:
         except Refused as error:
             say('nothing restarted: %s' % error)
             return self.end(state, 'refused', 'FILES')
-        self.save(state, state='restarting', before=self.system.service()['invocation'], restartedAt=self.system.wall())
+        self.save(state, state='restarting', before=self.system.service()['invocation'], downSince=self.system.wall())
 
     def start_again(self, state):
         """The one restart. After a crash of this process it is not repeated when systemd already did it."""
@@ -465,6 +466,7 @@ class Guard:
 
     def restart(self, state):
         if self.start_again(state):
+            self.share('confirm.json', None)  # nothing from before the restart counts; the companion confirms only in 'waiting'
             self.save(state, state='waiting', deadline=self.system.now() + state['seconds'])
         else:
             self.save(state, state='rolling_back', reason='RESTART_FAILED')
@@ -499,7 +501,7 @@ class Guard:
         except (Refused, OSError) as error:
             say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
             return self.end(state, 'rollback_failed', state['reason'])
-        self.save(state, state='checking', before=self.system.service()['invocation'], restartedAt=self.system.wall(), healthUntil=None)
+        self.save(state, state='checking', before=self.system.service()['invocation'], healthUntil=None)
 
     def check(self, state):
         if state['healthUntil'] is None:

@@ -80,6 +80,7 @@ runner.on('event', event => log(`event ${event.seq} ${event.type} ${event.runId 
 
 // Server actions (#121, docs/SERVER-ACTIONS.md): only while the root-owned helper is installed and not switched off.
 const serverActions = new ServerActions({ runner, log, file: join(dirname(stateFile), 'server-actions.json'),
+  restartFile: join(HOME, 'personal-agent-data', 'self-restart', 'status.json'), // #122, written by cchan-companion-restart
   changeFile: join(HOME, 'personal-agent-data', 'agent-runner', 'server-change.json') }); // the fixed path apply.mjs uses
 
 const opsBoard = new OpsBoard({ client: board, projects: config.projects });
