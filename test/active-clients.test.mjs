@@ -14,7 +14,8 @@ import { createActiveClient, INPUT_MS, BEAT_MS, OPEN_BEAT_MS, CHECK_MS } from '.
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const A = randomUUID(), B = randomUUID(), THREAD = randomUUID(), OTHER = randomUUID();
-const HOLD = 40;
+// Real timers: long enough that a busy machine cannot run a hold out during the short settle() pauses.
+const HOLD = 500;
 const PC = 'pc-tab-0001', PHONE = 'android-0001';
 
 function browser() {
@@ -23,7 +24,7 @@ function browser() {
 }
 
 // The real Android and Web Push notifiers with fake senders, and a Discord bridge stand-in, behind the hold.
-function fixture(t, { dir = mkdtempSync(join(tmpdir(), 'active-clients-')), keep = false } = {}) {
+function fixture(t, { dir = mkdtempSync(join(tmpdir(), 'active-clients-')), keep = false, holdMs = HOLD } = {}) {
   const store = new BootstrapStore(dir, ROOT);
   const f = { clock: 1_000_000, dir, store, fcm: [], web: [], discord: [], groupsDelivered: [], read: new Set(), logs: [] };
   const now = () => f.clock;
@@ -34,7 +35,7 @@ function fixture(t, { dir = mkdtempSync(join(tmpdir(), 'active-clients-')), keep
   subscriptions.subscribe(A, browser());
   const push = new PushNotifier({ devices, sender: { send: async (token, data) => { f.fcm.push(data.messageId); return 'sent'; } } });
   const web = new WebPushNotifier({ subscriptions, sender: { send: async (subscription, payload) => { f.web.push(payload.messageId); return 'sent'; } } });
-  f.hold = new PushHold({ store, clients: f.clients, holdMs: HOLD, now, log: message => f.logs.push(message),
+  f.hold = new PushHold({ store, clients: f.clients, holdMs, now, log: message => f.logs.push(message),
     deliver: event => { f.discord.push(event.messageId ?? event.requestId); push.settled(event); web.settled(event); },
     deliverGroup: event => { f.groupsDelivered.push(event.messageId); push.group(event); web.group(event); },
     groupRead: (companionId, groupId, messageId) => f.read.has(messageId) });
@@ -323,7 +324,7 @@ test('a background tab holds pushes 90 s and then delivers them, unless an activ
 });
 
 test('going to the background keeps holds waiting; the last present client closing decides them at once', async t => {
-  const f = fixture(t);
+  const f = fixture(t, { holdMs: 60_000 });   // never runs out here: only the close may deliver
   f.clients.report(A, { client: PC, state: 'active', threadId: OTHER });
   const id = f.reply();
   await f.settle();
