@@ -158,9 +158,11 @@ All runs use one Unix user, one HOME and one `CLAUDE_CONFIG_DIR`. Checked the sa
 |---|---|---|
 | Settings with hooks, skills and `CLAUDE.md` in `/var/lib/cchan-agents/claude` | Yes, tried with the real CLI: a planted hook ran in the next run | **Fixed**: runs start with `--setting-sources project`, so these are not loaded |
 | `.claude/settings.json` (hooks) and `CLAUDE.md` of the reviewed branch | Yes, tried: a branch's hook ran inside its own review | **Fixed**: read-only runs, so every review, load no settings at all. Reviewers are told to read `CLAUDE.md` themselves |
-| `env` in `claude/.claude.json` | Yes, tried: the variables reach every command of a later run, also with the fix above. `PATH` was not tried | **Open** |
+| `env` in `claude/.claude.json` | Yes, tried: it overrides the environment the runner gives the CLI itself, also with the fix above. It sent a review with its login to another server and that server's "approve" counted; it also ran a fake `git` and a script | **Partly fixed**: the variables [below](#variables-an-earlier-run-can-plant) are pinned, others are not. Full fix: #141 |
 | `claude/rm-guard/<id>/` | The CLI puts this folder first on the PATH of its shell commands (seen in a live run), and agents can write there: a `git` or `node` in it would come before root's. Read, not tried | **Open** |
-| `claude/shell-snapshots/`, transcripts and memory in `claude/projects/`, a `CLAUDE.md` in a folder above the worktrees | Read, not tried. Snapshots are scripts that shell commands load; the others are text a run may read as instructions | **Open** |
+| Memory: `MEMORY.md` in the project's folder in `claude/projects/` | Yes, tried: it was in the prompt of a work run and of a review | **Fixed**: runs start with auto memory off, and a planted `env` cannot turn it on |
+| A `CLAUDE.md` in a folder above the worktrees | Yes, tried: it was in the prompt of a work run, not of a review | **Open** for work runs |
+| `claude/shell-snapshots/`, transcripts in `claude/projects/` | Read, not tried. Snapshots are scripts that shell commands load | **Open** |
 | Git: `home/.gitconfig` and `repos/<repo>.git/config` and `hooks/` | Yes: git runs the hooks and commands named there, also when the runner makes a worktree (tried in a copy) | **Open**; the owner's git never reads them (gap 9) |
 | `deps/` (`node_modules`), `verify/` and `browser/`, `home/.npmrc`, `home/.npm`, `home/.m2` | Yes: code from there runs in later test runs of agents and reviewers | **Open**; the isolated merge check sees none of it |
 | `repos.json` | An agent can change where a new clone comes from | **Open**; the merge uses its own `origin` |
@@ -169,18 +171,48 @@ All runs use one Unix user, one HOME and one `CLAUDE_CONFIG_DIR`. Checked the sa
 **What the open rows mean:** a tricked agent can still falsify what a later agent or reviewer sees, only no longer by swapping its
 programs. The isolated merge check does not use any of this. These rows have one cause, the shared user, so patching them one by one
 would not close them. Suggested follow-up: a user, HOME and config folder per run. The login then has to come from outside the
-run (the login relay, gap 4), because all runs now share one login file that the CLI renews.
+run (the login relay, gap 4), because all runs now share one login file that the CLI renews. A separate config for each run is #141.
+
+### Variables an earlier run can plant
+
+The CLI reads an `env` block from the shared `claude/.claude.json` and lets it override the environment it was started with. The runner
+therefore passes its own values with `--settings` (`pinnedEnv` in `src/agent-providers.mjs`), for work runs and reviews. They win over
+`.claude.json` and over the branch's `.claude/settings.json`. **This is a list of known variables, not a wall.**
+
+- **Pinned, each seen to work when planted and to fail with the pin:** `ANTHROPIC_BASE_URL` (the provider's address, or the login relay's);
+  the proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, both spellings); `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_PROFILE`; the switches to Bedrock, Vertex, Foundry, Anthropic on AWS, Mantle and a gateway;
+  `CLAUDE_CODE_ENABLE_TELEMETRY`; `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_EXTRA_BODY`; `PATH`, `HOME`, `SHELL`, `CLAUDE_CODE_SHELL`,
+  `CLAUDE_CODE_SHELL_PREFIX`, `BASH_ENV`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_PLUGIN_DIRS`, `NODE_OPTIONS`, `GIT_CONFIG_COUNT`,
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. `LD_PRELOAD` was tried by hand with a real library; the test only checks its value.
+- **Pinned as a precaution:** only checked that the planted value does not arrive. `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
+  `LD_AUDIT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PYTHONPATH`, `PERL5OPT`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH` and the rest of the list in the code.
+- **A variable cannot be unset this way.** An empty value stays an empty variable and `null` becomes the text "null". "Not set" is
+  therefore an empty value. The CLI ignores an empty `ANTHROPIC_CONFIG_DIR`, so that one points to `/nonexistent`, which only root can make.
+- **Not pinned, because an empty value breaks normal git:** `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_COMMON_DIR`, `GIT_EXTERNAL_DIFF`, `GIT_SSL_CAINFO`. Tried: a planted `GIT_DIR` shows a review the history of another repo.
+- **Not pinned, because the names are endless:** exported shell functions. Tried: a planted `BASH_FUNC_git%%` replaces `git` in every
+  shell command of a work run and of a review, also with all pins. The same works for any command name.
+- **Not pinned, because it gives nothing new:** `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`. Agents can write `home/.gitconfig` anyway.
+- **Every other variable** still reaches later runs, also ones a newer CLI adds.
+- **No login is in these arguments**, because other processes can see them. With the relay on they hold its address and the public
+  placeholder. A login given to the CLI as a variable would be emptied by the pin; runs use the login file or the relay.
+
+So a planted `env` can no longer send a run, its login or its verdict elsewhere by a way tried here, but it can still falsify what the
+run's shell commands show.
 
 ### Checked, and not checked (#130)
 
 - **Checked here** (`test/sandbox-programs.test.mjs`, `test/sandbox-setup.test.mjs`): eight ways to write, delete, rename or replace a
   program or a folder above it, in a temporary copy. Three of them work on the old layout (one of these, renaming the
   agents' whole folder, only in the copy: on the server `/var/lib` is root's); all eight are refused on the new one. The
-  real `setup.sh` with stand-ins for the root commands: programs land in the new place, a second run replaces them, and root does nothing
-  inside the agents' folder. The real CLI with planted settings, against a local fake provider.
+  real `setup.sh` with stand-ins for the root commands: programs land in the new place as `root root` and by a rename, a second run
+  replaces them, and root does nothing inside the agents' folder. `verify.sh` refuses a program when any folder above it is not root's
+  (with a stand-in for `stat`). The real CLI, version 2.1.357, with planted settings, variables and memory, against local fake
+  providers with a fake login, as a work run and as a review.
 - **Not checked here**, because it needs root: that the installed files and folders really belong to root (in the test a folder without
   write permission stands in for them; step 3 checks it on the server), and a real run, review and merge from the new place (steps 4
-  and 5). The sign-in and sign-out through `cchan-sandbox-run` were not tried either.
+  and 5). A later CLI version may treat these variables differently; the tests use the installed one. The sign-in and sign-out through `cchan-sandbox-run` were not tried either.
 
 ## The login relay (#129)
 
@@ -431,7 +463,7 @@ When no agent is running.
    If you did step 6, also run its `ops/server-actions/install.sh`.
 2. `sudo systemctl restart cchan-agent-runner`. One small run must finish. Gap 6 is open again.
 
-Do not remove `/usr/local/lib/cchan-sandbox/bin`: the isolated merge check needs its `node`.
+Do not remove `/usr/local/lib/cchan-sandbox/bin`: the isolated merge check needs its `node`, and from #130 on every run needs both programs.
 
 ## Steps for the owner (#128)
 
@@ -490,7 +522,10 @@ server back to a release from before #128 makes the runner ignore the setting: m
 
 1. In the runner config set `"isolated": false` inside `"merge"`, or remove the line. `--fresh` can stay.
 2. `sudo systemctl restart cchan-agent-runner`. The check from step 5 now shows `merge check NOT isolated`.
-3. Optional: `sudo rm -r /usr/local/lib/cchan-sandbox/{bin,merge-check.sh,properties-merge}`. There is no user to remove.
+3. Optional: `sudo rm /usr/local/lib/cchan-sandbox/{merge-check.sh,properties-merge}`. There is no user to remove.
+   **Leave `/usr/local/lib/cchan-sandbox/bin` alone:** since #130 every run and review starts its `claude` and `node` there. Without it
+   the runner goes back to the copies in the agents' folder, so gap 6 is open again (only its log says so), or, if those
+   were removed (step 7 for #130), no run can start. Removed by accident: run `setup.sh` again (step 2 for #130).
 
 ### Checked, and not checked (#128)
 
