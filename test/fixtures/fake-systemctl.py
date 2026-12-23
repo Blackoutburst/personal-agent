@@ -2,10 +2,11 @@
 # A systemctl for test/self-restart-signals.test.mjs (#137) that really starts and stops the guard's unit (`drive`) as a process. Like the real
 # one it only passes a request on: that is finished by a process of its own, also when this one is killed. It works in the folder it lies in:
 # conf.json (what the guard gets), run (the companion's starts), unit (the pid of `drive`), requests (what was passed on), and
-# pause: {"verb": ..., "unit": ..., "when": "before" | "after"}: the next such call stops there, writes `reached` and goes on when `go` appears.
+# pause: {"verb": ..., "unit": ..., "when": "before" | "after"}: the next such call stops there, writes `reached` and goes on when `go` appears, and ends when the folder is gone.
 import fcntl, json, os, signal, subprocess, sys, time
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.chdir(HERE)
 verb, unit, conf = sys.argv[1], sys.argv[-1], json.load(open('conf.json'))
 
 
@@ -24,6 +25,8 @@ def pause(when):
     if plan == {'verb': verb, 'unit': unit, 'when': when}:
         os.rename('pause', 'reached')
         while not os.path.exists('go'):
+            if not os.path.isdir(HERE):  # the test is over and its folder is gone: nobody will write `go`
+                os._exit(1)
             time.sleep(.01)
 
 
