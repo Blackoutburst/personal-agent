@@ -42,6 +42,7 @@ class Conf:
     health_wait = 60
     poll = 1
     space_poll = 10     # between two tries to restore on a full disk
+    tell_wait = 600     # to pass on the final result while the shared folder cannot be used
     copy_wait = 60      # that long the copy in failed/ is worth waiting for on a full disk
 
 
@@ -309,11 +310,16 @@ class Guard:
         """The next step: on disk if possible, and in any case in memory, so that the countdown goes on. Whether it is on disk."""
         state.update(changes)
         self.stored = bool(self.attempt(store, self.path('state.json'), state))
-        shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'downSince', 'attempt')}
-        self.attempt(self.share, 'status.json', {**shown, 'at': self.system.wall()})
+        self.publish(state)
         if 'state' in changes:
             say('%s: %s%s' % (state['id'], state['state'], ' (%s)' % state['reason'] if state.get('reason') else ''))
         return self.stored
+
+    def publish(self, state):
+        """status.json. A final one has a fixed time, so the owner is told once however often it is written."""
+        shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'downSince', 'attempt')}
+        at = state['endedAt'] if state['state'] in FINAL else self.system.wall()
+        return self.attempt(self.share, 'status.json', {**shown, 'at': at})
 
     # ---------- Saved states ----------
 
@@ -465,11 +471,17 @@ class Guard:
 
     def drive(self):
         state = self.load()
-        if not state or state['state'] in FINAL:
+        if not state:
             return None
-        if state['boot'] != self.system.boot():
-            self.after_reboot(state)
-        return self.steps(state)
+        if state['state'] not in FINAL:
+            if state['boot'] != self.system.boot():
+                self.after_reboot(state)
+            self.steps(state)
+        # Once more, also for a restart that ended earlier: the write in end() may have failed or been cut off.
+        until = self.system.now() + self.conf.tell_wait
+        while not self.publish(state) and self.system.now() < until:
+            self.system.sleep(self.conf.space_poll)
+        return state['state']
 
     def steps(self, state):
         self.resumed = state['state']

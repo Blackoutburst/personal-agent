@@ -53,7 +53,8 @@ test('the owner is told once, also over later starts; every ending has its own w
 test('a guard that is gone does not hold messages forever', t => {
   let clock = 0; const { files, seen, make } = part(t, { now: () => clock }), app = make();
   files.put('status.json', { id: ID, state: 'armed', at: 1 }); app.start(); clock = 14 * 60_000; app.tick(); assert.deepEqual(seen, ['hold']);
-  clock = 15 * 60_000; app.tick(); assert.deepEqual(seen, ['hold', 'release']);
+  clock = 15 * 60_000; app.tick(); app.tick(); assert.deepEqual(seen, ['hold', 'release']);
+  files.put('status.json', { id: ID, state: 'rolled_back', reason: 'NO_ANSWER', at: 2 }); clock = 90 * 60_000; app.tick(); assert.match(seen[2], /last working state is back/, 'a late result is still told');
 });
 
 test('a failed confirmation turn is reported and tried again; limits and outages are told apart', async t => {

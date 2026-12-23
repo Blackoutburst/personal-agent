@@ -21,6 +21,12 @@ def write_file(path, *args):
         raise OSError(guard.errno.ENOSPC, 'full')
     if machine and machine.fault == 'broken' and path.endswith('state.json'):
         raise OSError(guard.errno.EIO, 'broken')
+    if machine and path.endswith('status.json') and guard.FINAL.count(json.loads(guard.base64.b64decode(args[0]))['state']):
+        if machine.plan.get('final_status_fails', 0) > 0:
+            machine.plan['final_status_fails'] -= 1
+            raise OSError(guard.errno.EIO, 'broken')
+        if machine.plan.pop('cut_before_final_status', None):
+            raise Cut()
     return real_write(path, *args)
 
 

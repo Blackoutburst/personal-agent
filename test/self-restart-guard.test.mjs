@@ -140,6 +140,14 @@ test('steps that cannot be stored at all: the guard goes on from memory and ends
   assert.deepEqual([r.state, r.config, r.restarts], ['rolled_back', GOOD, 2]);
 });
 
+test('the final result reaches the companion: its write failed, or the guard was killed just before it', t => {
+  for (const plan of [{ final_status_fails: 4 }, { cut_before_final_status: true }]) {
+    const m = machine(t), [r, again] = m.run(arm({ at: [confirm()], ...plan }), { do: 'drive', later: 3 * MINUTE }), stored = JSON.parse(readFileSync(join(m.p.state, 'state.json'), 'utf8'));
+    assert.deepEqual([r.state, r.restarts, again.restarts], ['confirmed', 1, 0]); assert.equal(r.cuts, plan.cut_before_final_status && 1);
+    assert.equal(m.share('status.json').state, 'confirmed'); assert.equal(m.share('status.json').at, stored.endedAt, 'the same time on every write: one message to the owner');
+  }
+});
+
 test('a full disk before the restart: nothing is restarted', t => {
   const m = machine(t), [, r] = m.run(arm({ at: [confirm()] }), arm({ full_when_armed: true }, { later: 11 * MINUTE }));
   assert.deepEqual([r.state, r.reason, r.restarts], ['refused', 'FILES', 0]); assert.ok(!existsSync(m.p.lock));

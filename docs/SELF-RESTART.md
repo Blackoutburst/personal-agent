@@ -90,7 +90,11 @@ reachable or overloaded, not signed in, and everything else. This goes by the pr
 companion, and there is no other route today. What is left: the app does not answer, `journalctl -u cchan-companion-restart`,
 `status.json`, and the runner's log. If the companion comes up later, it sends the message then.
 
-**The owner's messages.** Messages sent while the server is up are stored and answered after the end, by whichever version won.
+**The final result** is written to `status.json` again when the guard ends and at every later start of its unit, so a failed write or a
+kill at that moment does not lose it. If the folder stays unusable the guard gives up after 10 minutes, until the next boot.
+
+**The owner's messages.** Messages sent while the server is up are stored and answered after the end, by whichever version won, or
+after 15 minutes without a result. The result is still told when it comes later.
 While the process is really down (seconds), the app shows an error and keeps the
 text to send again; Discord messages from that time are read afterwards. A group chat or game turn in the new process is not held and can
 delay the confirmation turn.

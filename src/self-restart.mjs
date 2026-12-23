@@ -37,7 +37,7 @@ export function endText({ state, reason }) {
 
 export class SelfRestart {
   #dir; #conversations; #store; #turn; #owner; #after; #log; #now; #pollMs; #retryMs; #holdMs; #answerMs;
-  #timer = null; #token = null; #turning = null; #stop = null; #closed = false; #until = 0; #id = null;
+  #timer = null; #token = null; #turning = null; #stop = null; #closed = false; #until = 0; #id = null; #gaveUp = false;
   // owner(): the companion that may restart itself. turn(companionId, { prompt, token, signal }): one model turn with her
   // normal setup plus the confirm tool. after(status): once it is over, with new messages running again.
   constructor({ dir, conversations, store, turn, owner, after = () => {}, log = () => {}, now = Date.now, pollMs = 1000, retryMs = 15_000, holdMs = 15 * 60_000, answerMs = 20_000 }) {
@@ -61,7 +61,7 @@ export class SelfRestart {
   // A restart was armed: from here on new messages wait.
   watch(id) {
     if (this.#closed || this.#id === id) return;
-    this.#id = id; this.#until = this.#now() + this.#holdMs;
+    this.#id = id; this.#gaveUp = false; this.#until = this.#now() + this.#holdMs;
     this.#conversations.hold();
     clearInterval(this.#timer); this.#timer = setInterval(() => this.tick(), this.#pollMs);
     this.tick();
@@ -71,7 +71,8 @@ export class SelfRestart {
     if (this.#closed || !this.#id) return;
     const status = this.#read('status.json');
     if (status?.id === this.#id && FINAL.includes(status.state)) return this.#finish(status);
-    if (this.#now() >= this.#until) { this.#log('self-restart: no result; new messages run again'); return this.#finish(null); }
+    // The result can come much later (a full disk): it is still awaited, but messages no longer wait for it.
+    if (this.#now() >= this.#until && !this.#gaveUp) { this.#gaveUp = true; this.#log('self-restart: no result yet; new messages run again'); this.#conversations.release(); }
     // Only a process that started after the restart ever sees 'waiting'.
     if (status?.id === this.#id && status.state === 'waiting' && !this.#turning) {
       const wake = this.#read('wake.json');
@@ -81,9 +82,9 @@ export class SelfRestart {
 
   #finish(status) {
     clearInterval(this.#timer); this.#timer = null; this.#id = null; this.#stop?.abort();
-    if (status) this.#tell(status);
+    this.#tell(status);
     this.#conversations.release();
-    if (status) Promise.resolve().then(() => this.#after(status)).catch(error => this.#log(`self-restart: ${error.message}`));
+    Promise.resolve().then(() => this.#after(status)).catch(error => this.#log(`self-restart: ${error.message}`));
   }
 
   #tell(status) {
