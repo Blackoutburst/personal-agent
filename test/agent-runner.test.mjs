@@ -695,3 +695,61 @@ test('BoardWatch (#127): a lost connection, or every project failing, still fail
   const mid = new BoardWatch({ client: { async call(_t, { project_id }) { if (project_id === 'B' && n++ === 0) throw Object.assign(new Error('x'), { code: 'BOARD_TIMEOUT' }); return { items: [] }; } }, projects: ['A', 'B'] });
   await assert.rejects(mid.poll(), { code: 'BOARD_TIMEOUT' });
 });
+
+test('BoardWatch (#127): an event read in a poll that throws is delivered once by the next good poll, not twice', async () => {
+  const state = { A: [{ id: 'a1', number: 1, status: 'todo' }], B: [{ id: 'b1', number: 2, status: 'todo' }], C: [] };
+  let drop = false;
+  const client = { async call(_tool, { project_id }) {
+    if (drop && project_id === 'C') throw Object.assign(new Error('closed'), { code: 'BOARD_UNAVAILABLE' });
+    return { items: state[project_id] };
+  } };
+  const watch = new BoardWatch({ client, projects: ['A', 'B', 'C'] });
+  await watch.poll();
+  state.A = [{ id: 'a1', number: 1, status: 'review' }];
+  drop = true;
+  await assert.rejects(watch.poll(), { code: 'BOARD_UNAVAILABLE' });
+  await assert.rejects(watch.poll(), { code: 'BOARD_UNAVAILABLE' });
+  drop = false;
+  assert.deepEqual((await watch.poll()).map(e => e.type + e.ticketNumber), ['board.review1']);
+  assert.deepEqual(await watch.poll(), []);
+});
+
+test('BoardWatch (#127): a failure midway through one project\'s pages changes nothing; the events come once afterwards', async () => {
+  const pages = { P: [{ items: [{ id: 'p1', number: 1, status: 'todo' }], next_cursor: 'c2' }, { items: [{ id: 'p2', number: 2, status: 'todo' }] }], Q: [{ items: [{ id: 'q1', number: 3, status: 'todo' }] }] };
+  const state = { P: pages.P, Q: pages.Q }; let failPage2 = false;
+  const client = { async call(_tool, { project_id, cursor }) {
+    const page = state[project_id][cursor ? 1 : 0];
+    if (failPage2 && cursor) throw Object.assign(new Error('timeout'), { code: 'BOARD_TIMEOUT' });
+    return page;
+  } };
+  const watch = new BoardWatch({ client, projects: ['P', 'Q'] });
+  await watch.poll();
+  state.P = [{ items: [{ id: 'p1', number: 1, status: 'review' }], next_cursor: 'c2' }, { items: [{ id: 'p2', number: 2, status: 'done' }] }];
+  state.Q = [{ items: [{ id: 'q1', number: 3, status: 'blocked' }] }];
+  failPage2 = true;
+  await assert.rejects(watch.poll(), { code: 'BOARD_TIMEOUT' });
+  failPage2 = false;
+  assert.deepEqual((await watch.poll()).map(e => e.type + e.ticketNumber).sort(), ['board.blocked3', 'board.done2', 'board.review1']);
+  assert.deepEqual(await watch.poll(), []);
+});
+
+test('BoardWatch (#127): every project unreadable on the first poll throws, then the first good poll primes without events', async () => {
+  let refuse = true;
+  const watch = new BoardWatch({ client: { async call() { if (refuse) throw Object.assign(new Error('no'), { code: 'BOARD_REFUSED' }); return { items: [{ id: 'a', number: 1, status: 'review' }] }; } }, projects: ['A', 'B'] });
+  await assert.rejects(watch.poll(), { code: 'BOARD_REFUSED' });
+  assert.equal(watch.unreadable().length, 2, 'the unreadable projects are still recorded for the status');
+  refuse = false;
+  assert.deepEqual(await watch.poll(), []);
+  assert.deepEqual(watch.unreadable(), []);
+});
+
+test('agents_status (#127) returns the projects the watch cannot read', async () => {
+  const { createRunnerApi } = await import('../src/agent-runner-api.mjs');
+  const watch = new BoardWatch({ client: { async call(_t, { project_id }) { if (project_id === 'B') throw Object.assign(new Error('no access'), { code: 'BOARD_REFUSED' }); return { items: [] }; } }, projects: ['A', 'B'] });
+  await watch.poll();
+  const runner = { on() {}, list: () => [], events: () => [], limits: {}, get: () => null };
+  const api = createRunnerApi({ runner, roster: { summary: () => ({}) }, projects: ['A', 'B'], tickets: () => watch.tickets(),
+    boardState: () => ({ ok: true, unreadableProjects: watch.unreadable() }) });
+  const status = await api('GET', '/status', {});
+  assert.deepEqual(status.body.board.unreadableProjects.map(u => [u.projectId, u.reason]), [['B', 'BOARD_REFUSED: no access']]);
+});

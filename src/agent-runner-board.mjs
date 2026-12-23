@@ -388,8 +388,9 @@ export class BoardWatch {
   // Projects the Board refused or could not find at the last poll: [{ projectId, reason, since }] (#127).
   unreadable() { return [...this.#unreadable].map(([projectId, value]) => ({ projectId, ...value })); }
 
-  // One project's tickets. Nothing is recorded until every page was read, so a project that fails midway changes nothing:
-  // no event is lost or sent twice when it becomes readable again.
+  // One project's tickets. Nothing is recorded here: the caller applies the seen state, the snapshot and the events
+  // only when the whole poll succeeds, so a failure (this project midway, or a later project's lost connection) loses
+  // no event and sends none twice. Only the unreadable-projects list (a diagnostic) changes during a failing poll.
   async #readProject(projectId, at) {
     const events = [], snapshot = [], seen = new Map();
     let cursor = null;
@@ -416,11 +417,11 @@ export class BoardWatch {
   }
 
   async poll() {
-    const events = [], at = this.#now(), snapshots = new Map(), failures = [];
+    const events = [], at = this.#now(), snapshots = new Map(), failures = [], pending = new Map();
     for (const projectId of this.#projects) {
       try {
         const read = await this.#readProject(projectId, at);
-        for (const [id, value] of read.seen) this.#seen.set(id, value);
+        for (const [id, value] of read.seen) pending.set(id, value);
         events.push(...read.events); snapshots.set(projectId, read.snapshot);
         if (this.#unreadable.delete(projectId)) this.#log(`Board watch: project ${projectId} can be read again`);
       } catch (error) {
@@ -437,6 +438,7 @@ export class BoardWatch {
     // Every project failed: that is the Board connection (or the profile) failing, reported as one.
     if (failures.length && failures.length === this.#projects.length) throw failures[0];
     // A project that failed keeps its last known tickets in the snapshot.
+    for (const [id, value] of pending) this.#seen.set(id, value);
     const kept = (this.#snapshot ?? []).filter(ticket => this.#unreadable.has(ticket.projectId));
     this.#primed = true;
     this.#snapshot = [...[...snapshots.values()].flat(), ...kept];
