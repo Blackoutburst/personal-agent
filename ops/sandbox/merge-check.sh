@@ -70,7 +70,7 @@ if [ ${#prepare[@]} -gt 0 ]; then
 fi
 timeout -k 10 "$seconds" "$@" < /dev/null; code=$?
 case $code in
-  0) echo "merge-check $nonce passed" ;;
+  0) printf '\nmerge-check %s passed\n' "$nonce" ;; # on a line of its own, also after output without a final newline
   124|137) stop 94 "the test command timed out or was killed (exit $code)" ;;
   *) stop 94 "the test command exited $code" ;;
 esac

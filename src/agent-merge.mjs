@@ -32,7 +32,8 @@ import { basename, dirname, join, isAbsolute, resolve as resolvePath } from 'nod
 export const DEFAULT_IDENTITY = Object.freeze({ name: 'Blackoutburst', email: 'github@blackoutburst.dev' });
 const TAIL = 8000;
 const NOT_ISOLATED = 'CHECK NOT ISOLATED: the test run used the agents\' user and folders, so an agent could have influenced it. The owner turns isolation on with the steps in docs/AGENT-REACH.md (#128).';
-const ISOLATED = 'Check isolated: installed and tested in a throw-away unit with its own user, out of reach of the agents.';
+const ISOLATED = 'Check isolated: it ran in a throw-away unit with its own user, out of reach of the agents.';
+const REFUSED = 'Check refused: the isolated check gave no test result, so nothing was merged.';
 const MISSING_DEPS = /ERR_MODULE_NOT_FOUND|Cannot find (package|module) '/;
 
 const tail = value => String(value ?? '').slice(-TAIL);
@@ -59,6 +60,7 @@ export function mergeSettingsFor(merge, repo) {
   if (!primary && !isCommand(source.testCommand)) return { refusal: `Merging ${repo} needs its own test command (${where}.testCommand, e.g. ["make","all"]).` };
   if (source.testCommand != null && !isCommand(source.testCommand)) return { refusal: `${where}.testCommand must be a non-empty array of strings.` };
   if (source.prepareCommand != null && !isCommand(source.prepareCommand)) return { refusal: `${where}.prepareCommand must be a non-empty array of strings.` };
+  if (own && Object.hasOwn(own, 'isolated')) return { refusal: `${where}.isolated does not exist: config.merge.isolated is one switch for every repo.` };
   if (![undefined, true, false].includes(merge.isolated)) return { refusal: 'config.merge.isolated must be true or false.' };
   return { settings: { repo, isolated: merge.isolated === true, origin: source.origin.trim(), branch, testCommand: source.testCommand ?? ['node', '--test'], prepareCommand: source.prepareCommand ?? null,
     identity: source.identity ?? merge.identity, nodePath: source.nodePath ?? merge.nodePath, primary: repo === PRIMARY_REPO } };
@@ -90,16 +92,17 @@ function runToFile(binary, args, file, { env, timeout }) {
 
 // The isolated check (#128): one call of ops/sandbox/merge-check.sh in its own unit; the script documents the exit codes.
 // Passing needs exit 0 and the line with this call's nonce, so a wrapper or script that does nothing is not a pass.
-// Returns { status: 'passed' | 'tests_failed' | 'error', output }.
+// Returns { status: 'passed' | 'tests_failed' | 'error', check, output }. check says ISOLATED only when the script itself reported
+// that it is isolated and came to a result (passed, 94, 95); a wrapper that exits 94 on its own is a refusal like any other.
 async function isolatedCheck(isolated, { bundle, commit, prepareCommand, testCommand, testTimeoutMs }) {
   const nonce = randomBytes(16).toString('hex'), timeoutMs = 2 * testTimeoutMs + 5 * 60_000;
   const [binary, ...args] = isolated([nonce, commit, String(Math.ceil(testTimeoutMs / 1000)), String(prepareCommand?.length ?? 0), ...(prepareCommand ?? []), ...testCommand], { timeoutMs });
   const step = await run(binary, args, { env: process.env, timeout: timeoutMs + 10_000, input: bundle });
-  const passed = `merge-check ${nonce} passed`;
-  if (step.ok && step.stdout.split('\n').includes(passed)) return { status: 'passed', output: step.output.split('\n').filter(line => line !== passed).join('\n') };
-  if (step.code === 94) return { status: 'tests_failed', output: step.output };
-  if (step.code === 95) return { status: 'error', output: `Preparing the test run failed (${prepareCommand?.join(' ')}): ${step.output}` };
-  return { status: 'error', output: `Refused: the isolated merge check could not run (${step.timedOut ? 'timed out' : `exit ${step.code}`}) and there is no fallback. The owner checks it with the steps in docs/AGENT-REACH.md (#128). ${step.output.slice(-3000) || 'No output.'}` };
+  const passed = `merge-check ${nonce} passed`, confirmed = /^merge check: isolated as /m.test(step.stdout);
+  if (step.ok && step.stdout.split('\n').includes(passed)) return { status: 'passed', check: ISOLATED, output: step.output.split('\n').filter(line => line !== passed).join('\n') };
+  if (confirmed && step.code === 94) return { status: 'tests_failed', check: ISOLATED, output: step.output };
+  if (confirmed && step.code === 95) return { status: 'error', check: ISOLATED, output: `Preparing the test run failed (${prepareCommand?.join(' ')}): ${step.output}` };
+  return { status: 'error', check: REFUSED, output: `Refused: the isolated merge check could not run (${step.timedOut ? 'timed out' : `exit ${step.code}`}) and there is no fallback. The owner checks it with the steps in docs/AGENT-REACH.md (#128). ${step.output.slice(-3000) || 'No output.'}` };
 }
 
 // Run by the sandbox user (through `sandbox`): make a fresh test copy under $1 from the bundle on stdin, check out $2,
@@ -207,12 +210,13 @@ export async function mergeAccepted({ origin, source, branch, expectedHead, base
       testDir = null;
       step = await git(['update-ref', 'refs/heads/cchan-merged', merged]);
       if (!step.ok) return fail('error', `Could not prepare the test copy: ${step.output}`, { head, baseHead: tip });
-      check = isolated ? ISOLATED : NOT_ISOLATED;
+      check = isolated ? null : NOT_ISOLATED; // the isolated check says itself whether it was isolated
       if (isolated) {
         const bundle = join(dir, `merged-${attempt}.bundle`);
         step = await git(['bundle', 'create', '--quiet', bundle, 'refs/heads/cchan-merged']);
         if (!step.ok) return fail('error', `Could not prepare the test copy: ${step.output}`, { head, baseHead: tip });
         const checked = await isolatedCheck(isolated, { bundle, commit: merged, prepareCommand, testCommand, testTimeoutMs });
+        check = checked.check;
         if (checked.status === 'error') return fail('error', checked.output, { head, baseHead: tip });
         step = { ok: checked.status === 'passed', output: checked.output };
       } else {

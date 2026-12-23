@@ -103,6 +103,7 @@ test('a check that is missing, broken or not isolated refuses the merge and neve
   const cases = {
     'no wrapper': [() => ['/nonexistent/sudo'], /could not run/], 'wrapper does nothing': [() => ['true'], /could not run/], 'old wrapper': [() => ['sh', '-c', 'echo unknown option --merge >&2; exit 64'], /unknown option/],
     'unit does not start': [() => ['sh', '-c', 'exit 1'], /could not run/],
+    'exit 94 without the script': [() => ['sh', '-c', 'exit 94'], /exit 94/], 'exit 95 without the script': [() => ['sh', '-c', 'exit 95'], /exit 95/],
     'says passed, wrong nonce': [() => ['echo', 'merge-check 0 passed'], /could not run/],
     "the agents' user": [unit(w, { set: { AGENTS: me } }), /running as/], "the owner's user": [unit(w, { set: { OWNER: me } }), /running as/],
     "the agents' folder is visible": [unit(w, { set: { AGENTS_ROOT: w.agents } }), /is visible/], 'homes are visible': [unit(w, { set: { HOMES: w.root } }), /is visible/],
@@ -112,6 +113,7 @@ test('a check that is missing, broken or not isolated refuses the merge and neve
   for (const [name, [isolated, reason]] of Object.entries(cases)) {
     const result = await merge(w, { isolated });
     assert.equal(result.status, 'error', `${name}: ${result.output}`); assert.match(result.output, /^Refused/, name); assert.match(result.output, reason, name);
+    assert.match(result.check, /^Check refused/, name); assert.doesNotMatch(result.check, /isolated:|installed|tested in/, name);
     assert.equal(w.main(), before, name);
   }
   assert.deepEqual(readdirSync(join(w.agents, 'merge')), [], "no copy was ever made in the agents' folder");
@@ -121,12 +123,19 @@ test('a check that is missing, broken or not isolated refuses the merge and neve
 test('isolated check: outcomes: old node and prepare failure are errors, a hung test run is a failure (#128)', { skip: isRoot }, async t => {
   const old = world(t, { 'a.test.mjs': PASS, 'package.json': '{"type":"module","engines":{"node":">=99.1"}}' });
   let result = await merge(old, { isolated: unit(old) });
-  assert.equal(result.status, 'error'); assert.match(result.output, /the repository needs >=99\.1/);
+  assert.equal(result.status, 'error'); assert.match(result.output, /the repository needs >=99\.1/); assert.match(result.check, /^Check refused/);
   const w = world(t, { 'a.test.mjs': PASS });
   result = await merge(w, { isolated: unit(w), prepareCommand: ['sh', '-c', 'exit 94'] });
-  assert.equal(result.status, 'error'); assert.match(result.output, /Preparing the test run failed/);
+  assert.equal(result.status, 'error'); assert.match(result.output, /Preparing the test run failed/); assert.match(result.check, /^Check isolated/);
   result = await merge(w, { isolated: unit(w), testCommand: ['sleep', '30'], testTimeoutMs: 1000 });
-  assert.equal(result.status, 'tests_failed'); assert.match(result.output, /timed out/);
+  assert.equal(result.status, 'tests_failed'); assert.match(result.output, /timed out/); assert.match(result.check, /^Check isolated/);
+});
+
+test('isolated check: test output without a final newline is still a pass (#128)', { skip: isRoot }, async t => {
+  const w = world(t, { 'a.test.mjs': PASS });
+  const result = await merge(w, { isolated: unit(w), testCommand: ['printf', 'all good'] });
+  assert.equal(result.status, 'merged', result.output); assert.match(result.check, /^Check isolated/);
+  assert.match(result.output, /all good/); assert.doesNotMatch(result.output, /merge-check [0-9a-f]{32} passed/);
 });
 
 test("the agents' clone is never opened by the owner's git: a command in its config runs only as the sandbox user (#128)", async t => {
@@ -160,6 +169,7 @@ test('config.merge.isolated: off by default, one switch for every repo, a wrong 
   assert.equal(mergeSettingsFor(base, 'personal-agent').settings.isolated, false);
   for (const repo of ['personal-agent', 'uhcos']) assert.equal(mergeSettingsFor({ ...base, isolated: true }, repo).settings.isolated, true);
   assert.match(mergeSettingsFor({ ...base, isolated: 'true' }, 'uhcos').refusal, /true or false/);
+  for (const isolated of [true, false]) assert.match(mergeSettingsFor({ ...base, isolated: true, repos: { uhcos: { ...base.repos.uhcos, isolated } } }, 'uhcos').refusal, /repos\.uhcos\.isolated does not exist/);
 });
 
 test('cchan-sandbox-run --merge: its own profile, never root, never the agents\' profile (#128)', t => {
