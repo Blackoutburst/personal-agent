@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sandboxProgram } from '../src/sandbox-programs.mjs';
 import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
 import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
@@ -64,7 +65,7 @@ test('a launch runs headless Claude in its worktree, reports the result and conf
   await until(() => children.length === 1);
   const child = children[0];
   assert.equal(child.cwd, '/w/personal-agent/coder-1-t91');
-  assert.equal(child.spec.binary, '/var/lib/cchan-agents/bin/claude');
+  assert.equal(child.spec.binary, sandboxProgram('claude'));
   assert.deepEqual(child.spec.args.slice(child.spec.args.indexOf('--model'), child.spec.args.indexOf('--model') + 4), ['--model', 'claude-sonnet-5-5', '--max-turns', '80']);
   assert.ok(child.spec.args.includes('--strict-mcp-config'));
   assert.equal(child.maxSeconds, 3600);

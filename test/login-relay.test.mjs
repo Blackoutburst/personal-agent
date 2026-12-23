@@ -9,16 +9,17 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createRelay, peerUid, PORT, PROVIDER, withoutLogin } from '../ops/login-relay/relay.mjs';
 import { parseLine as companionParseLine } from '../src/providers/claude.mjs';
-import { claude, LOGIN_RELAY_ENV, SANDBOX_BIN } from '../src/agent-providers.mjs';
+import { claude, LOGIN_RELAY_ENV } from '../src/agent-providers.mjs';
+import { sandboxProgram } from '../src/sandbox-programs.mjs';
 
 const PROBE = fileURLToPath(new URL('../ops/login-relay/probe.mjs', import.meta.url));
 const FAKE = execFileSync(process.execPath, [PROBE, '--print-fake'], { encoding: 'utf8' }).trim();
-const CLI = join(SANDBOX_BIN, 'claude');
+const CLI = sandboxProgram('claude');
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -191,7 +192,7 @@ async function runCli(t, { env, model = 'haiku', prepare = () => {} }) {
   for (const path of [config, home, cwd]) mkdirSync(path);
   prepare(config);
   const spec = claude.command({ model: claude.models[model], maxTurns: 4, loginRelay: true });
-  const child = spawn(CLI, spec.args, { cwd, env: { PATH: `${SANDBOX_BIN}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config, DISABLE_AUTOUPDATER: '1', ...spec.env, ...env } });
+  const child = spawn(CLI, spec.args, { cwd, env: { PATH: `${dirname(CLI)}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config, DISABLE_AUTOUPDATER: '1', ...spec.env, ...env } });
   t.after(() => child.kill('SIGKILL'));
   child.stdin.end('go'); child.stderr.resume();
   let out = ''; child.stdout.setEncoding('utf8').on('data', part => { out += part; });

@@ -40,6 +40,7 @@ const { BoardReporter, BoardWatch, BoardRosterMirror } = await import(join(ROOT,
 const { Roster } = await import(join(ROOT, 'src', 'agent-roster.mjs'));
 const { Manager, managerSweep } = await import(join(ROOT, 'src', 'agent-manager.mjs'));
 const { createRunnerApi } = await import(join(ROOT, 'src', 'agent-runner-api.mjs'));
+const { programsProtected } = await import(join(ROOT, 'src', 'sandbox-programs.mjs'));
 const { ServerActions } = await import(join(ROOT, 'src', 'server-actions.mjs'));
 const { BoardClient } = await import(join(ROOT, 'src', 'board-client.mjs'));
 
@@ -124,7 +125,7 @@ mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 if (existsSync(socket)) rmSync(socket);
 server.listen(socket, async () => {
   chmodSync(socket, 0o600);
-  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}; merge check ${config.merge?.isolated === true ? 'isolated' : 'NOT isolated (config.merge.isolated, #128)'}`);
+  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}; merge check ${config.merge?.isolated === true ? 'isolated' : 'NOT isolated (config.merge.isolated, #128)'}; agent programs ${programsProtected() ? 'protected' : 'NOT protected (run ops/sandbox/setup.sh, #130)'}`);
   serverActions.recover(); // before the runner starts queued runs: a restart may still be on probation
   await runner.recover();
   await poll();

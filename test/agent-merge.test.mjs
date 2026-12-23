@@ -207,9 +207,9 @@ test('SandboxOps.merge pushes to config.merge.origin and wraps the sandbox steps
   const log = join(r.root, 'sudo.log'), fake = join(r.root, 'fake-sudo');
   writeFileSync(fake, `#!/bin/bash\nprintf '%s\\n' "$*" >> ${log}\nargs=("$@"); cwd=.\nfor ((i=0;i<$#;i++)); do [ "\${args[i]}" = --cwd ] && cwd=\${args[i+1]}; [ "\${args[i]}" = -- ] && { cd "$cwd" && exec "\${args[@]:i+1}"; }; done\nexit 99\n`, { mode: 0o755 });
   const sbroot = join(r.root, 'sbroot'), owner = join(r.root, 'owner-tmp');
-  const ops = new SandboxOps({ sudo: fake, root: sbroot });
+  const ops = new SandboxOps({ sudo: fake, root: sbroot, program: name => join(sbroot, 'bin', name) });
   mkdirSync(join(sbroot, 'repos'), { recursive: true });
-  mkdirSync(join(sbroot, 'bin')); symlinkSync(process.execPath, join(sbroot, 'bin', 'node')); // stands in for the root-owned /var/lib/cchan-agents/bin/node
+  mkdirSync(join(sbroot, 'bin')); symlinkSync(process.execPath, join(sbroot, 'bin', 'node')); // stands in for the root-owned node
   const clone = join(sbroot, 'repos', 'demo.git');
   execFileSync('git', ['clone', '--quiet', '--mirror', r.sandbox, clone]);
   // The sandbox user can rewrite its clone's remote: the push must not follow it.
@@ -221,7 +221,7 @@ test('SandboxOps.merge pushes to config.merge.origin and wraps the sandbox steps
   const none = await ops.merge({ ...request, origin: null, nodePath: null });
   assert.equal(none.status, 'error'); assert.match(none.output, /config\.merge\.origin/);
   const before = r.mainOf();
-  const result = await ops.merge({ ...request, origin: r.origin, nodePath: null }); // null (from config) falls back to the default, never to bare `node`
+  const result = await ops.merge({ ...request, origin: r.origin, nodePath: '/var/lib/cchan-agents/bin/node' }); // the old default from older configs is the default (#130), like null; never bare `node`
   assert.equal(result.status, 'merged', result.output);
   assert.equal(r.mainOf(), result.mergeCommit); assert.notEqual(result.mergeCommit, before);
   assert.equal(git(evil, 'for-each-ref'), '', 'nothing went to the clone\'s remote');
@@ -488,17 +488,15 @@ test('merge: with nodePath the prepare and test steps run on that node, not the 
   assert.equal(bad.status, 'error'); assert.match(bad.output, /could not be run.*config\.merge\.nodePath/s);
 });
 
-test('SandboxOps.merge default node is visible inside the sandbox: /opt is hidden, the default is under a bound path (#92)', async () => {
-  const { SANDBOX_ROOT } = await import('../src/agent-sandbox-ops.mjs');
+test('SandboxOps.merge default node is visible inside the sandbox: /opt is hidden, the default is not (#92, #130)', async () => {
+  const { SANDBOX_BIN } = await import('../src/sandbox-programs.mjs');
   const props = readFileSync(new URL('../ops/sandbox/properties', import.meta.url), 'utf8');
   const value = key => props.split('\n').find(l => l.startsWith(key + '='))?.slice(key.length + 1).split(/\s+/).filter(Boolean) ?? [];
-  const hidden = value('TemporaryFileSystem').map(x => x.split(':')[0]), bound = value('BindPaths');
+  const hidden = value('TemporaryFileSystem').map(x => x.split(':')[0]);
   const under = (path, dir) => path === dir || path.startsWith(dir + '/');
   assert.ok(hidden.includes('/opt'), 'the sandbox hides /opt, which is why the runner\'s process.execPath cannot be the default');
-  const node = join(SANDBOX_ROOT, 'bin', 'node');
-  assert.ok(bound.some(b => under(node, b)), 'the default node is under a BindPaths entry, re-exposed after the hidden /var/lib');
-  assert.ok(!hidden.some(h => under(h, '/opt') && under(node, h)), 'and not under /opt');
-  assert.ok(props.includes('PATH=/var/lib/cchan-agents/bin:'), 'the same dir is first on the sandbox PATH');
+  assert.ok(!hidden.some(h => under(SANDBOX_BIN, h)), 'the default node is not under a hidden folder');
+  assert.ok(props.includes(`PATH=${SANDBOX_BIN}:`), 'the same dir is first on the sandbox PATH');
 });
 
 // ---------- Other repos (#116) ----------

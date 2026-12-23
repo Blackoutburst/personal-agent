@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { mergeAccepted, DEFAULT_IDENTITY } from './agent-merge.mjs';
 import { releaseDesktop } from './desktop-release.mjs';
 import { deployServer, DEPLOY_CLI } from './server-deploy.mjs';
+import { OLD_SANDBOX_BIN, sandboxProgram } from './sandbox-programs.mjs';
 
 export const WRAPPER = '/usr/local/sbin/cchan-sandbox-run';
-export const SANDBOX_NODE = '/var/lib/cchan-agents/bin/node';
 export const WORKTREE_CLI = '/usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs';
 export const MERGE_CHECK = '/usr/local/lib/cchan-sandbox/merge-check.sh';
 export const SANDBOX_ROOT = '/var/lib/cchan-agents';
@@ -23,14 +23,14 @@ function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
 }
 
 export class SandboxOps {
-  #exec; #spawn; #sudo; #root;
-  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT } = {}) {
-    this.#exec = execImpl; this.#spawn = spawnImpl; this.#sudo = sudo; this.#root = root;
+  #exec; #spawn; #sudo; #root; #program;
+  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram } = {}) {
+    this.#exec = execImpl; this.#spawn = spawnImpl; this.#sudo = sudo; this.#root = root; this.#program = program;
   }
 
   async #worktree(args) {
     let out;
-    try { out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--', SANDBOX_NODE, WORKTREE_CLI, ...args]); }
+    try { out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--', this.#program('node'), WORKTREE_CLI, ...args]); }
     catch (error) {
       let detail = null;
       try { detail = JSON.parse(error.stdout || '{}'); } catch { /* not JSON */ }
@@ -103,9 +103,10 @@ export class SandboxOps {
   // (cchan-sandbox-run --merge) instead; nodePath is then not used, that profile has its own node.
   async merge({ repo, branch, base, expectedHead, ticketNumber, origin = null, identity = DEFAULT_IDENTITY, testCommand, prepareCommand, nodePath = null, isolated = false, tmp = tmpdir() }) {
     // The node that runs the merge steps must be visible inside the sandbox: ops/sandbox/properties hides /opt, so the
-    // runner's own process.execPath (under /opt) is not usable there. Default to the root-owned <root>/bin/node, which is
-    // also first on the sandbox PATH. A null/empty config value must not fall back to a bare `node` (#92).
-    if (typeof nodePath !== 'string' || !nodePath.trim()) nodePath = join(this.#root, 'bin', 'node');
+    // runner's own process.execPath (under /opt) is not usable there. Default to the root-owned node (sandbox-programs.mjs),
+    // which is also first on the sandbox PATH. A null/empty config value must not fall back to a bare `node` (#92), and the
+    // old default, which older example configs spelled out, means the default too (#130).
+    if (typeof nodePath !== 'string' || !nodePath.trim() || nodePath === join(OLD_SANDBOX_BIN, 'node')) nodePath = this.#program('node');
     if (typeof origin !== 'string' || !origin.trim()) return { status: 'error', output: 'No push target: set config.merge.origin (e.g. https://github.com/Blackoutburst/personal-agent.git).' };
     const dir = join(this.#root, 'repos', repo + '.git');
     return mergeAccepted({ origin: origin.trim(), source: dir, branch, expectedHead, base, ticketNumber, identity, testCommand, prepareCommand, nodePath,

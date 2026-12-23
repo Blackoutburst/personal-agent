@@ -9,6 +9,7 @@
 //   command({ model, maxTurns, systemPrompt })  -> { binary, args, env }   prompt goes on stdin
 //   parseLine(line)           -> [{ type: 'session'|'turn'|'tool'|'rate'|'done'|'error', ... }]
 import { parseLine as parseClaudeLine } from './providers/claude.mjs';
+import { sandboxProgram } from './sandbox-programs.mjs';
 
 export const READ_ONLY_DENY = 'Edit,MultiEdit,Write,NotebookEdit';
 const TRANSIENT = /\b(429|529)\b|overloaded|too many requests|rate.?limit/i;
@@ -16,8 +17,6 @@ const TRANSIENT = /\b(429|529)\b|overloaded|too many requests|rate.?limit/i;
 // How the CLI reports a login the provider or the login relay refused (#129). Only for agent runs: the companion shares
 // parseClaudeLine and keeps its own error codes.
 const LOGIN_REFUSED = /failed to authenticate/i;
-
-export const SANDBOX_BIN = '/var/lib/cchan-agents/bin';
 
 // The login relay (#129, docs/AGENT-REACH.md): with it on, the CLI gets this address and a placeholder instead of a login.
 // Nonessential traffic is off because those calls skip the relay and would only fail on the placeholder.
@@ -38,12 +37,16 @@ export const claude = Object.freeze({
   // reports for it.
   // readOnly (#73): an agent without the commit action gets no file-editing tools. Its Bash can still run tests, so the
   // runner also checks afterwards that the branch did not change.
+  // --setting-sources (#130): all runs share one CLAUDE_CONFIG_DIR that agents can write, and its settings can hold hooks,
+  // so the user's settings, skills and CLAUDE.md are not loaded. A read-only run (every review) does not load the repo's
+  // either: the reviewed branch could bring hooks along that run inside its own review. The prompt says to read CLAUDE.md.
   command({ model, maxTurns, systemPrompt = null, readOnly = false, loginRelay = false }) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model, '--max-turns', String(maxTurns),
-      '--permission-mode', 'bypassPermissions', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+      '--permission-mode', 'bypassPermissions', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+      '--setting-sources', readOnly ? '' : 'project'];
     if (readOnly) args.push('--disallowedTools', READ_ONLY_DENY);
     if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
-    return { binary: `${SANDBOX_BIN}/claude`, args, env: loginRelay ? { ...LOGIN_RELAY_ENV } : {} };
+    return { binary: sandboxProgram('claude'), args, env: loginRelay ? { ...LOGIN_RELAY_ENV } : {} };
   },
   parseLine(line) {
     const events = [];
