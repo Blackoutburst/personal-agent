@@ -238,11 +238,11 @@ None are needed to turn it on. As `ubuntu`, after the deploy:
 3. **Optional: move the old shared folders aside**, when no agent is running. Nothing in this repo uses them now; other repos' scripts might.
    The login stays where it is.
    ```sh
-   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'mkdir old-141 old-141/claude old-141/home && shopt -s dotglob extglob && mv claude/!(.credentials.json) old-141/claude/ && mv home/!(.gitconfig) old-141/home/; for d in deps verify; do [ ! -e $d ] || mv $d old-141/; done; ls -A claude home'
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'mkdir -p old-141/claude old-141/home && find claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec mv -t old-141/claude {} + && find home -mindepth 1 -maxdepth 1 ! -name .gitconfig -exec mv -t old-141/home {} +; for d in deps verify; do [ ! -e $d ] || mv $d old-141/; done; ls -A claude home'
    ```
    You see `.credentials.json` under `claude` and `.gitconfig` under `home`. *Undo:*
    ```sh
-   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'shopt -s dotglob && cp -an old-141/claude/* claude/; cp -an old-141/home/* home/; for d in deps verify; do [ ! -e old-141/$d ] || mv old-141/$d .; done'
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'cp -an old-141/claude/. claude/; cp -an old-141/home/. home/; for d in deps verify; do [ ! -e old-141/$d ] || mv old-141/$d .; done'
    ```
 
 **Undo #141:** go back to the release before it ([OPERATIONS.md](OPERATIONS.md#release-tool)), when no agent is running. It finds the stores as
