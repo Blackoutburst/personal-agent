@@ -59,7 +59,7 @@ test('a game turn runs in the companion workspace with file tools only, and its 
   assert.equal((await minecraftCard(A)).state, 'connected');
   // The first turn waits for the 25 s spacing from the agent's start: move the connector's clock on.
   const calls = () => existsSync(join(runtimeDir, 'blackout', 'claude-home', 'calls.jsonl'))
-    ? readFileSync(join(runtimeDir, 'blackout', 'claude-home', 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+    ? readFileSync(join(runtimeDir, 'blackout', 'claude-home', 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   skew = 60_000;
   await wait(() => calls().some(call => call.prompt.includes('Minecraft game turn')));
   const call = calls().find(value => value.prompt.includes('Minecraft game turn'));

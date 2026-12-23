@@ -47,7 +47,7 @@ async function fixture(t,provider='claude') {
  const home=owner=>join(runtimeDir,owner,provider+'-home');
  const contactsA=()=>companion({action:'contacts'}),contactsB=()=>companion({action:'contacts'},B);
  const enable=async()=>{for(const [token,read] of [[A,contactsA],[B,contactsB]]){const row=(await read()).body.contacts[0];assert.equal((await companion({action:'setContact',id:row.id,enabled:true,expectedRevision:row.revision},token)).status,200);}};
- return{app,dir,home,rpc,json,companion,aThread,bThread,contactsA,contactsB,enable, calls:owner=>existsSync(join(home(owner),'calls.jsonl'))?readFileSync(join(home(owner),'calls.jsonl'),'utf8').trim().split('\n').map(JSON.parse):[]};
+ return{app,dir,home,rpc,json,companion,aThread,bThread,contactsA,contactsB,enable, calls:owner=>existsSync(join(home(owner),'calls.jsonl'))?readFileSync(join(home(owner),'calls.jsonl'),'utf8').split('\n').slice(0, -1).map(JSON.parse):[]};
 }
 const tools=call=>JSON.parse(call.args[call.args.indexOf('--mcp-config')+1]).mcpServers;
 

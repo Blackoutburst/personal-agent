@@ -59,7 +59,7 @@ function setup(t, provider, { board = true, apps = true, tools, factory, boardTo
   }
   const calls = label => {
     const file = join(runner.paths(owners.find(owner => owner.label === label)).home, 'calls.jsonl');
-    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse) : [];
+    return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   };
   return { dir, store, runner, owners, ids, descriptors, invocations, factoryCalls, calls };
 }

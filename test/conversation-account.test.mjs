@@ -55,7 +55,7 @@ function setup(t, { signedIn = ['blackout', 'screamer'], timeoutMs, ownerSetting
   const home = label => join(runtimeDir, label, 'claude-home');
   const signIn = label => writeFileSync(join(home(label), 'signed-in'), '');
   const calls = label => existsSync(join(home(label), 'calls.jsonl'))
-    ? readFileSync(join(home(label), 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+    ? readFileSync(join(home(label), 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   return { open, signIn, signedIn, calls, home };
 }
 

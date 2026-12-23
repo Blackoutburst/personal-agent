@@ -69,7 +69,7 @@ async function setup(t, { approve = true, gate = true, kind = 'heartbeat' } = {}
   assert.equal((await post('/api/session', {})).status, 200);
   assert.equal((await post('/api/companion', { action: 'setProfile', profile: { name: 'C-chan', character: 'pip', color: 'mint', timezone: 'UTC' } })).status, 200);
   const home = join(dir, 'runtimes', 'blackout', 'claude-home');
-  const calls = () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+  const calls = () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   const settle = async () => { await app.scheduler.tick(); await app.conversations.idle(); await app.scheduler.tick(); };
   // A heartbeat (the owner opts in) or an own proactive wake (on by default here, six hours later), then an owner chat turn.
   if (kind === 'heartbeat') assert.equal((await post('/api/schedules', { action: 'configure', input: { heartbeatEnabled: true } })).status, 200);

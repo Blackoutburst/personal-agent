@@ -64,7 +64,7 @@ async function setup(t, provider = 'claude', extra = {}, withBoard = false) {
   };
   const home = join(runtimeDir, 'alice', provider + '-home'), workspace = join(runtimeDir, 'alice', 'workspace');
   return { app, dir, rpc, json, threadId, otherThread, upload, home, workspace,
-    calls: () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [],
+    calls: () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [],
     async settled() { await app.conversations.idle(); return (await rpc({ action: 'snapshot', threadId })).body; } };
 }
 

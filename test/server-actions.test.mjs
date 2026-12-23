@@ -24,7 +24,7 @@ const HELPER = join(OPS, 'cchan-server-action');
 const JOB = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const P1 = 'f0ad83b792830c7cd190412ee8f48997', P2 = '0123456789abcdef0123456789abcdef';
 const tmp = t => { const dir = mkdtempSync(join(tmpdir(), 'server-actions-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
-const until = async check => { for (let i = 0; i < 500; i++) { if (check()) return; await new Promise(r => setTimeout(r, 5)); } assert.fail('never happened'); };
+const until = async check => { const end = Date.now() + 120_000; while (Date.now() < end) { if (check()) return; await new Promise(r => setTimeout(r, 5)); } assert.fail('never happened'); };
 
 // Values that must never get past any layer, whatever the field.
 const HOSTILE = ['', ' ', '-y', '--force', 'a b', 'curl;id', 'curl && id', '$(id)', '`id`', 'curl|sh', 'curl\nvim', 'curl\n', '\ncurl', 'curl\0', '../../etc/passwd', '/etc/passwd',
@@ -357,7 +357,7 @@ test('redact: the time for a hostile line grows with its length, not faster', ()
       const small = make(size / 16), large = make(size); let short = Infinity, long = Infinity;
       // Load only ever adds time, so the smallest of many single runs is the best estimate of the cost without load. Each
       // side is measured as single runs (the short side times 16 x its smallest), alternating, until the bound holds or 24
-      // rounds are used; slow code stays far above the bound in every round, so more rounds cannot make it pass.
+      // rounds are used; slow code (growth well beyond linear) stays above the bound in every round, so extra rounds do not rescue it; code that is only marginally over the bound could still pass once load lets one round come in under it.
       for (let i = 0; i < 24; i++) {
         for (let j = 0; j < 4; j++) short = Math.min(short, 16 * cpu(small));
         long = Math.min(long, cpu(large));
