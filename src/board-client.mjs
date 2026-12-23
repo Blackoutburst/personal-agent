@@ -29,17 +29,20 @@ export class BoardClient {
       { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '' } });
     this.#child = child;
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => this.#receive(chunk));
-    const fail = () => this.#reset(new BoardClientError('BOARD_UNAVAILABLE', 'The Board connection closed.'));
+    child.stdout.on('data', chunk => { if (this.#child === child) this.#receive(chunk); });
+    // Only the current bridge may reset the connection: an old one can still exit after its replacement started.
+    const fail = () => { if (this.#child === child) this.#reset(new BoardClientError('BOARD_UNAVAILABLE', 'The Board connection closed.')); };
     child.on('exit', fail); child.on('error', fail);
     child.stdin.on('error', () => {});
-    this.#ready = this.#request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'companion-app', version: '1' } })
+    const ready = this.#ready = this.#request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'companion-app', version: '1' } })
       .then(async () => {
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
         await this.#tool('register_agent', { session_id: this.#sessionId, label: this.label, skills: [] });
       });
-    this.#ready.catch(() => {});
-    return this.#ready;
+    // A connection that failed to open (the Board was restarting, say) is dropped, so the next call opens a new one
+    // instead of repeating the same failure until this process restarts.
+    ready.catch(error => { if (this.#child === child) this.#reset(error); });
+    return ready;
   }
 
   #receive(chunk) {

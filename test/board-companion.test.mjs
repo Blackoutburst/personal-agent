@@ -308,6 +308,37 @@ test('the Board client registers again after a profile version change and retrie
   } finally { client.close(); }
 });
 
+// 2026-12-23: the runner started two seconds before the Board and kept its first failure until it was restarted.
+test('the Board client opens a new connection after the first one failed to open', async () => {
+  const { BoardClient } = await import('../src/board-client.mjs');
+  const { EventEmitter } = await import('node:events');
+  for (const failing of ['initialize', 'register_agent']) {
+    const children = [];
+    const spawnImpl = () => {
+      const child = new EventEmitter(), down = children.length === 0;
+      child.stdout = new PassThrough(); child.stdin = new PassThrough(); child.killed = false; child.kill = () => { child.killed = true; };
+      children.push(child);
+      child.stdin.on('data', chunk => { for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const message = JSON.parse(line); if (message.id === undefined) continue;
+        const name = message.method === 'tools/call' ? message.params.name : message.method;
+        const answer = down && name === failing ? { error: { code: -32000, message: 'Could not connect to the board' } }
+          : { result: message.method === 'tools/call' ? { structuredContent: { ok: name } } : {} };
+        child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, ...answer }) + '\n');
+      } });
+      return child;
+    };
+    const client = new BoardClient({ board, spawnImpl });
+    try {
+      await assert.rejects(client.call('read_inbox', {}), { code: 'BOARD_REFUSED', message: /Could not connect/ });
+      assert.equal(children[0].killed, true);
+      const second = client.call('read_inbox', {});
+      children[0].emit('exit', null); // the old bridge exits late: the new connection is not touched
+      assert.deepEqual(await second, { ok: 'read_inbox' });
+      assert.equal(children.length, 2);
+    } finally { client.close(); }
+  }
+});
+
 // #51: every mention either queues a wake or leaves a reason in the log.
 test('baseline skips, replays and queued wakes are logged with counts only', async t => {
   const lines = []; let pending = [ping('old1')];
