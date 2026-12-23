@@ -1,4 +1,4 @@
-// C-chan's server actions (#121, docs/SERVER-ACTIONS.md): a fixed list of four things she may do on the server without a
+// C-chan's server actions (#121, docs/SERVER-ACTIONS.md): a fixed list of things she may do on the server without a
 // terminal. This is the runner's side: it checks the input, keeps the log the Ops app shows, and starts the root-owned
 // helper (ops/server-actions/cchan-server-action) with one fixed word; the value goes through stdin, and the helper checks
 // it again. Which turns may call this at all is decided by the companion (server.mjs), and approved projects by the
@@ -10,6 +10,9 @@ import { dirname } from 'node:path';
 
 export const HELPER = '/usr/local/sbin/cchan-server-action';
 export const OFF_FILE = '/etc/cchan-server-actions.off';
+const CONFIRM_SECONDS = 180, COUNTDOWN_ENDS = { confirmed: 'done', refused: 'refused', rolled_back: 'failed', rollback_failed: 'failed' };
+const COUNTDOWN_MESSAGES = { confirmed: null, refused: 'The companion was not restarted.', rolled_back: 'The restart was not confirmed; the last working state is back.',
+  rollback_failed: 'The restart was not confirmed and the last working state did not come back healthy. Your owner has to look at the server.' };
 export const PACKAGE_RESULT = '/var/lib/cchan-server-actions/package.json'; // written by the helper's install unit
 const MAX_READS = 500, LOG_LINES = 200, LOG_CHARS = 48_000;
 const matches = pattern => value => typeof value === 'string' && pattern.exec(value)?.[0] === value;
@@ -21,7 +24,9 @@ export const ACTIONS = Object.freeze({
   addProject: { fields: { requestId, projectId: matches(/^[0-9a-f]{32}$/) }, verb: 'add-project', value: 'projectId', restarts: true },
   addRepo: { fields: { requestId, repo: matches(/^[a-z0-9][a-z0-9-]{0,39}$/) }, verb: 'add-repo', value: 'repo' },
   installPackage: { fields: { requestId, name: matches(/^[a-z0-9][a-z0-9+.-]{0,78}[a-z0-9+.]$/) }, verb: 'install-package', value: 'name' },
-  restartRunner: { fields: { requestId }, verb: 'restart-runner', value: null, restarts: true }
+  restartRunner: { fields: { requestId }, verb: 'restart-runner', value: null, restarts: true },
+  // #122: ends long after the call, by the countdown of cchan-companion-restart (docs/SELF-RESTART.md).
+  restartCompanion: { fields: { requestId, confirmSeconds: value => Number.isSafeInteger(value) && value >= 60 && value <= 600 }, optional: ['confirmSeconds'], verb: 'restart-companion', value: 'confirmSeconds' }
 });
 
 export function validInput(action, input) {
@@ -135,12 +140,13 @@ export const installRuns = ({ systemctl = '/usr/bin/systemctl' } = {}) => new Pr
 // Two lists. Changes (everything that got as far as the helper with a requestId) are never dropped: they answer "did this
 // requestId run" and "is something running". Log reads and refusals change nothing; they have their own, bounded list.
 export class ServerActions {
-  #runner; #file; #readsFile; #changeFile; #packageFile; #installRuns; #helper; #offFile; #start; #log; #now; #pollMs; #changeMs;
+  #runner; #file; #readsFile; #changeFile; #packageFile; #restartFile; #installRuns; #helper; #offFile; #start; #log; #now; #pollMs; #changeMs;
   #changes = []; #reads; #unreadable = false; #timer = null; #closed = false;
   // runner: the AgentRunner (busy(), hold(on)). file: the changes; reads and refusals go next to it. changeFile: shared with
   // apply.mjs (one restart). packageFile: the last install's result.
-  constructor({ runner, file, readsFile = file.replace(/(\.json)?$/, '-reads.json'), changeFile, packageFile = PACKAGE_RESULT, installActive = installRuns, helper = HELPER, offFile = OFF_FILE, start = startHelper, log = () => {}, now = Date.now, pollMs = 1000, changeMs = 10 * 60_000 }) {
-    this.#runner = runner; this.#file = file; this.#readsFile = readsFile; this.#changeFile = changeFile; this.#packageFile = packageFile; this.#installRuns = installActive; this.#helper = helper; this.#offFile = offFile;
+  // restartFile: status.json of the companion's restart.
+  constructor({ runner, file, readsFile = file.replace(/(\.json)?$/, '-reads.json'), changeFile, packageFile = PACKAGE_RESULT, restartFile = null, installActive = installRuns, helper = HELPER, offFile = OFF_FILE, start = startHelper, log = () => {}, now = Date.now, pollMs = 1000, changeMs = 10 * 60_000 }) {
+    this.#runner = runner; this.#file = file; this.#readsFile = readsFile; this.#changeFile = changeFile; this.#packageFile = packageFile; this.#restartFile = restartFile; this.#installRuns = installActive; this.#helper = helper; this.#offFile = offFile;
     this.#start = start; this.#log = log; this.#now = now; this.#pollMs = pollMs; this.#changeMs = changeMs;
     this.#reads = (readList(readsFile, isRecord) ?? []).map(item => item.state === 'running' ? { ...item, state: 'failed', code: 'INTERRUPTED', message: 'The runner stopped during this action.' } : item);
     // A damaged list of changes no longer says which requestIds ran, so nothing runs until the owner has looked at it.
@@ -236,7 +242,8 @@ export class ServerActions {
     try {
       const install = record.action === 'installPackage';
       // The record's id goes along, so the result that the install's own unit leaves behind can be matched to it.
-      const answer = await this.#start(spec.verb, install ? `${value}\n${record.id}` : value);
+      const countdown = record.action === 'restartCompanion';
+      const answer = await this.#start(spec.verb, install ? `${value}\n${record.id}` : countdown ? `${value ?? CONFIRM_SECONDS}\n${record.id}` : value);
       let said = null;
       try { said = JSON.parse(answer.stdout.trim().split('\n').at(-1)); } catch { /* no answer */ }
       // Only a clear "no" ends an install here: a helper that was stopped may have started the unit already.
@@ -247,6 +254,10 @@ export class ServerActions {
           message: clip(said?.message, 300) || 'The server helper did not run.', result: this.#result(said) });
       }
       if (spec.restarts) return this.#follow(record);
+      if (countdown) {
+        record.result = { state: 'started' }; this.#save(record); // the companion's turn may end now
+        return await this.#followCountdown(record);
+      }
       this.#end(record, 'done', { result: this.#result(said) });
     } catch (error) {
       if (spec.restarts) this.#runner.hold(false);
@@ -296,12 +307,26 @@ export class ServerActions {
     }
   }
 
+  // Wait for the end of the countdown, in this process or a later one. The guard has its own limits (about 20 minutes with a
+  // reboot); this one only keeps a guard that is gone from blocking the other actions.
+  async #followCountdown(record) {
+    for (;;) {
+      if (this.#closed) return;
+      const status = this.#restartFile && readJson(this.#restartFile), mine = status?.id === record.id;
+      if (mine && Object.hasOwn(COUNTDOWN_ENDS, status.state)) return this.#end(record, COUNTDOWN_ENDS[status.state], { code: status.state === 'confirmed' ? null : clip(status.reason, 40) || 'FAILED',
+        message: COUNTDOWN_MESSAGES[status.state], result: { state: status.state } });
+      if (this.#now() - record.at > (mine ? 30 : 3) * 60_000) return this.#end(record, 'failed', { code: 'UNCONFIRMED', message: 'The restart left no result. Your owner checks journalctl -u cchan-companion-restart.' });
+      await new Promise(next => setTimeout(next, this.#pollMs));
+    }
+  }
+
   // On startup, before the runner starts anything: pick up the restart this process is part of, or an install that went on
   // without us.
   recover() {
     for (const record of this.#changes.filter(item => item.state === 'running')) {
       if (ACTIONS[record.action]?.restarts) this.#follow(record);
       else if (record.action === 'installPackage') this.#followInstall(record).catch(error => this.#log(`server action installPackage: ${error.message}`));
+      else if (record.action === 'restartCompanion') this.#followCountdown(record).catch(error => this.#log(`server action restartCompanion: ${error.message}`));
       else this.#end(record, 'failed', { code: 'INTERRUPTED', message: 'The runner stopped during this action.' });
     }
   }

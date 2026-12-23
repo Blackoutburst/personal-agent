@@ -177,6 +177,22 @@ export class DiscordBridge {
   start() { for (const link of this.#links.all()) if (!link.problem) this.#connect(link.companion_id, link.token); }
   stop() { for (const gateway of this.#gateways.values()) gateway.stop(); this.#gateways.clear(); }
 
+  // #122: Discord does not send again what arrived while no process was connected. After a restart of her own the companion
+  // reads the paired DM from that moment on (sinceMs) and takes what is not in the conversation yet.
+  async catchUp(sinceMs) {
+    const after = ((BigInt(Math.max(0, Math.floor(sinceMs) - 1_420_070_400_000))) << 22n).toString();
+    for (const link of this.#links.all()) {
+      if (link.problem || !link.user_id || !link.channel_id) continue;
+      try {
+        const missed = await this.#rest(link.token, 'GET', `/channels/${link.channel_id}/messages?after=${after}&limit=100`);
+        for (const message of (Array.isArray(missed) ? missed : []).reverse()) { // newest first from Discord
+          if (message?.author?.id !== link.user_id || this.#pending.has('discord-' + message.id) || this.#conversations.taken(link.companion_id, 'discord-' + message.id)) continue;
+          await this.#message(link.companion_id, { ...message, channel_id: link.channel_id });
+        }
+      } catch (error) { this.#log(`Discord catch-up failed: ${error.message}`); }
+    }
+  }
+
   // What the owner's settings show. Never includes the token.
   status(companionId) {
     const link = this.#links.get(companionId);

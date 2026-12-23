@@ -68,7 +68,7 @@ test('tools: one per action, no free text field; a bad call never reaches the ap
     { name: 'server_logs', arguments: { service: 'runner' } }, { name: 'server_install_package', arguments: { requestId: 'r', name: 'jq', ticketId: 'T1' } }], fetchImpl);
   const tools = answers[1].result.tools;
   assert.deepEqual(tools.map(tool => tool.name), SERVER_TOOLS);
-  assert.deepEqual(SERVER_TOOLS, ['server_logs', 'server_add_project', 'server_add_repo', 'server_install_package', 'server_restart_runner']);
+  assert.deepEqual(SERVER_TOOLS, ['server_logs', 'server_add_project', 'server_add_repo', 'server_install_package', 'server_restart_runner', 'server_restart_companion']);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
     for (const [key, field] of Object.entries(tool.inputSchema.properties)) if (key !== 'ticketId') assert.ok(field.enum || field.pattern || field.type === 'integer', `${tool.name}.${key}`);
@@ -82,7 +82,7 @@ test('tools: one per action, no free text field; a bad call never reaches the ap
 
 function bench(t, files = {}, aptFails = null) { // aptFails: what the real install (not the simulation) says before it fails
   const bin = tmp(t), log = join(bin, 'calls');
-  for (const name of ['journalctl', 'apt-get', 'systemctl', 'systemd-run', 'cchan-sandbox-run']) {
+  for (const name of ['journalctl', 'apt-get', 'systemctl', 'systemd-run', 'cchan-sandbox-run', 'cchan-companion-restart']) {
     writeFileSync(join(bin, name), `#!/usr/bin/python3 -I\nimport json,os,sys\nd=${JSON.stringify(bin)}\nopen(d+'/calls','a').write(json.dumps([${JSON.stringify(name)}]+sys.argv[1:])+'\\n')\n`
       + `p=d+'/${name}.out'\nsys.stdout.write(open(p).read() if os.path.exists(p) else '')\np=d+'/${name}.exit'\nsys.exit(int(open(p).read()) if os.path.exists(p) else 0)\n`);
     chmodSync(join(bin, name), 0o755);
@@ -114,11 +114,12 @@ test('helper: hostile values and arguments start nothing at all', t => {
     const r = run([verb], value + '\n' + (verb === 'install-package' ? JOB + '\n' : ''));
     assert.equal(r.status, 2, `${verb} ${JSON.stringify(value)}`); assert.equal(r.json.code, 'INVALID'); assert.deepEqual(r.calls, []);
   }
-  for (const args of [[], ['install-package', 'curl'], ['logs-runner', '-f'], ['logs-ssh'], ['restart-companion'], ['--help'], ['install-package;id'],
+  for (const args of [[], ['install-package', 'curl'], ['logs-runner', '-f'], ['logs-ssh'], ['restart-companion', '180'], ['stop-companion'], ['--help'], ['install-package;id'],
     ['package-unit'], ['package-unit', 'jq'], ['package-unit', '-y', JOB], ['package-unit', 'jq', '../x'], ['package-unit', 'jq', JOB, 'x'], ['package-unit', 'jq\n', JOB]]) {
     const r = run(args, 'curl\n'); assert.equal(r.json.code, 'UNKNOWN', JSON.stringify(args)); assert.deepEqual(r.calls, []);
   }
   for (const input of ['jq\n', `jq\n../../x\n`, `jq\n${JOB}\nvim\n`, `${JOB}\njq\n`]) { const r = run(['install-package'], input); assert.equal(r.json.code, 'INVALID', input); assert.deepEqual(r.calls, []); }
+  for (const input of ['', '180\n', `180\n${JOB}\nx\n`, `-1\n${JOB}`, `1800\n${JOB}`, `180;id\n${JOB}`, `180\n../../x`]) { const r = run(['restart-companion'], input); assert.equal(r.json.code, 'INVALID', input); assert.deepEqual(r.calls, []); }
   assert.equal(run(['add-project'], P1.toUpperCase()).json.code, 'INVALID');
   assert.equal(run(['add-repo'], 'Blackoutburst/x').json.code, 'INVALID');
   const bare = spawnSync(HELPER, ['logs-runner'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
@@ -138,12 +139,18 @@ test('helper: the fixed command lines of the logs, the repo, the project and the
     '--setenv=HOME=/home/ubuntu', '--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin', '/opt/blackoutburst-platform-runtime/node-v24.22.1', '/usr/local/lib/cchan-server-actions/apply.mjs', ...args];
   assert.deepEqual(run(['add-project'], P1 + '\n').calls, [change('add-project', P1)]);
   assert.deepEqual(run(['restart-runner'], 'ignored; id\n').calls, [change('restart')]);
+  // #122: the answer of cchan-companion-restart comes through; without a clear one it is a failure.
+  const again = (out, exit = '0') => bench(t, { 'cchan-companion-restart.out': out, 'cchan-companion-restart.exit': exit }).run(['restart-companion'], `180\n${JOB}\n`);
+  const armed = again('{"ok": true, "state": "started"}\n');
+  assert.deepEqual(armed.calls, [['cchan-companion-restart', 'arm', '180', JOB]]); assert.deepEqual(armed.json, { ok: true, state: 'started' });
+  assert.deepEqual(again('note\n{"ok": false, "code": "TOO_SOON", "message": "m"}\n', '2').json, { ok: false, code: 'TOO_SOON', message: 'm' });
+  for (const out of ['', 'Traceback secret\n', '[]', '{}']) { const r = again(out, '1'); assert.equal(r.json.code, 'FAILED'); assert.equal(r.status, 2); assert.ok(!r.stdout.includes('secret')); }
 });
 
 test('helper: the off switch stops every action, also with a dangling link', t => {
   const { bin, run } = bench(t);
   symlinkSync('/nowhere', join(bin, 'off'));
-  for (const verb of ['logs-companion', 'logs-runner', 'install-package', 'add-repo', 'add-project', 'restart-runner']) {
+  for (const verb of ['logs-companion', 'logs-runner', 'install-package', 'add-repo', 'add-project', 'restart-runner', 'restart-companion']) {
     const r = run([verb], 'jq\n'); assert.equal(r.json.code, 'OFF'); assert.deepEqual(r.calls, []);
   }
 });
@@ -228,9 +235,9 @@ test('helper: a long log is cut at a line, never inside one', t => {
   assert.ok(stdout.length > 200_000 && stdout.length <= 262_144); assert.ok(stdout.trimEnd().split('\n').every(line => line.startsWith('token=')));
 });
 
-test('sudoers allows exactly the helper\'s six words, with no wildcard; the installer is valid shell', () => {
+test('sudoers allows exactly the helper\'s seven words, with no wildcard; the installer is valid shell', () => {
   const rules = readFileSync(join(OPS, 'cchan-server-action.sudoers'), 'utf8').split('\n').filter(line => !line.startsWith('#')).join('\n');
-  assert.deepEqual([...rules.matchAll(/cchan-server-action (\S+?)(?:,|\n)/g)].map(match => match[1]), ['logs-companion', 'logs-runner', 'install-package', 'add-repo', 'add-project', 'restart-runner']);
+  assert.deepEqual([...rules.matchAll(/cchan-server-action (\S+?)(?:,|\n)/g)].map(match => match[1]), ['logs-companion', 'logs-runner', 'install-package', 'add-repo', 'add-project', 'restart-runner', 'restart-companion']);
   assert.doesNotMatch(rules, /[*?\[!]|SETENV/);
   assert.equal(spawnSync('sh', ['-n', join(OPS, 'install.sh')]).status, 0);
 });

@@ -13,7 +13,7 @@ const KINDS = { launch: 'Lancement', escalate: 'Escalade', return: 'Retour', res
   decided_approval_revoked: 'Accord retiré' };
 const SERVER_STATE = { on: 'Activées', off: 'Désactivées par Blackout', not_installed: 'Pas installées sur le serveur', log_unreadable: 'Arrêtées : le journal des actions est illisible' };
 const SERVER_ACTIONS = { logs: 'Lecture des journaux', addProject: 'Ajout d\'un projet', addRepo: 'Ajout d\'un dépôt', installPackage: 'Installation d\'un paquet',
-  restartRunner: 'Redémarrage du runner', unknown: 'Action inconnue' };
+  restartRunner: 'Redémarrage du runner', restartCompanion: 'Redémarrage de C-chan', unknown: 'Action inconnue' };
 const SERVER_RESULT = { running: 'en cours', done: 'fait', refused: 'refusée', failed: 'échec' };
 export const REFRESH_MS = 10_000;
 

@@ -2,14 +2,15 @@
 """/usr/local/sbin/cchan-server-action (#121, docs/SERVER-ACTIONS.md): the root part of C-chan's server actions.
 
 Installed root:root 0755 by install.sh. /etc/sudoers.d/cchan-server-action lets the runner's account start exactly the
-six command lines below. The one value an action needs (a project id, a repo name, or a package name with the id of the
-runner's record) is read from stdin and checked here again, so nothing the caller writes is ever part of a sudo command line. No shell is involved.
+seven command lines below. The one value an action needs (a project id, a repo name, or a package name or a number of
+seconds with the id of the runner's record) is read from stdin and checked here again, so nothing the caller writes is ever part of a sudo command line. No shell is involved.
 
   logs-companion, logs-runner   the last lines of one of two fixed units
   install-package               starts the unit cchan-server-package, which runs this file again as `package-unit` (not in
                                 sudoers): simulate, refuse anything but new packages from Ubuntu, install, write RESULT
   add-repo                      apply.mjs in the agent sandbox, as cchan-agents (repos.json is in the sandbox's folder)
   add-project, restart-runner   apply.mjs as ubuntu, in its own unit so it outlives the runner it restarts
+  restart-companion             cchan-companion-restart arm: the companion with a countdown (#122, docs/SELF-RESTART.md)
 
 Prints one JSON object (logs: plain text). Exit 0 done or started, 2 refused or failed.
 Off switch: sudo touch /etc/cchan-server-actions.off
@@ -23,7 +24,8 @@ APPLY = '/usr/local/lib/cchan-server-actions/apply.mjs'
 SELF = '/usr/local/sbin/cchan-server-action'
 RESULT = '/var/lib/cchan-server-actions/package.json'  # root-owned, readable by the runner; the last install only
 TOOLS = {'journalctl': '/usr/bin/journalctl', 'apt-get': '/usr/bin/apt-get', 'systemctl': '/usr/bin/systemctl',
-         'systemd-run': '/usr/bin/systemd-run', 'cchan-sandbox-run': '/usr/local/sbin/cchan-sandbox-run'}
+         'systemd-run': '/usr/bin/systemd-run', 'cchan-sandbox-run': '/usr/local/sbin/cchan-sandbox-run',
+         'cchan-companion-restart': '/usr/local/sbin/cchan-companion-restart'}
 UNITS = {'logs-companion': 'personal-agent-account.service', 'logs-runner': 'cchan-agent-runner.service'}
 PROJECT = r'[0-9a-f]{32}'
 REPO = r'[a-z0-9][a-z0-9-]{0,39}'
@@ -152,6 +154,17 @@ def change(*args):
     finish(True, state='started')
 
 
+def restart_companion(seconds, record):
+    # Saves the working state and starts the countdown's own unit; the restart itself comes after this has answered.
+    out = run('cchan-companion-restart', 'arm', seconds, record)
+    try:
+        answer = json.loads(out.stdout.strip().split('\n')[-1])
+        ok = answer.pop('ok') is True and out.returncode == 0
+    except (ValueError, KeyError, AttributeError, TypeError):
+        refuse('FAILED', 'The restart could not be prepared.')  # its output could name more than the caller should see
+    finish(ok, **answer)
+
+
 syslog.openlog('cchan-server-action')
 verb = sys.argv[1] if len(sys.argv) == 2 else ''
 unit = len(sys.argv) == 4 and sys.argv[1] == 'package-unit' and re.fullmatch(PACKAGE, sys.argv[2]) and re.fullmatch(JOB, sys.argv[3])
@@ -172,5 +185,7 @@ elif verb == 'add-project':
     change('add-project', value(PROJECT))
 elif verb == 'restart-runner':
     change('restart')
+elif verb == 'restart-companion':
+    restart_companion(*value(r'[0-9]{2,3}\n' + JOB).split('\n'))
 else:
     refuse('UNKNOWN', 'Unknown action.')

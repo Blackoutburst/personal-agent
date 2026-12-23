@@ -100,7 +100,9 @@ export async function serverActionOperation(client, turn, body, { waitMs = 240_0
   try { answer = await client.call('POST', '/server-actions', { ...body, ...(turn.unattended ? { unattended: true } : {}) }, { timeoutMs: 130_000 }); }
   catch { return failure(503, 'RUNNER_UNAVAILABLE', 'The agent runner did not answer. Ask again with the same requestId to see whether the action started.'); }
   const id = answer.body.record?.requestId;
-  for (const until = now() + waitMs; answer.status === 200 && answer.body.record.state === 'running' && id && turn.current() && now() < until;) {
+  // The companion's own restart (#122) waits for this very turn to end, so only its start is awaited.
+  const open = () => answer.body.record.state === 'running' && !(body.action === 'restartCompanion' && answer.body.record.result);
+  for (const until = now() + waitMs; answer.status === 200 && open() && id && turn.current() && now() < until;) {
     await sleep(pollMs);
     try { const next = await client.call('GET', `/server-actions/${id}`, null, { timeoutMs: 5000 }); if (next.status === 200) answer = next; } catch { /* the runner is restarting */ }
   }

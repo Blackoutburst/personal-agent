@@ -14,7 +14,7 @@ import { createConversationHttp } from './src/conversation-http.mjs';
 import { loadRuntimeConfig, companionIdFor } from './src/runtime-config.mjs';
 import { CompanionRunner } from './src/runner.mjs';
 import { activityWriter } from './src/server-deploy.mjs';
-import { Conversations } from './src/conversations.mjs';
+import { Conversations, wakeToolFilter } from './src/conversations.mjs';
 import { WebBudget } from './src/web-budget.mjs';
 import { Connectors } from './src/connectors.mjs';
 import { ChatTokens } from './src/chat-tokens.mjs';
@@ -31,6 +31,7 @@ import { Room } from './src/room.mjs';
 import { GitHub } from './src/github.mjs';
 import { AgentRunnerClient, AgentEvents, serverActionOperation } from './src/agent-runner-client.mjs';
 import { SERVER_TOOLS } from './src/server-actions-mcp.mjs';
+import { SelfRestart } from './src/self-restart.mjs';
 import { Mail } from './src/mail.mjs';
 import { Studio, createStudioHttp } from './src/studio.mjs';
 import { StudioCalendar } from './src/studio-calendar.mjs';
@@ -122,7 +123,7 @@ function androidRelease(dataDir) {
 }
 
 export async function startServer({ dataDir, mode = 'unavailable', port = 4318, pilotFile, publicOrigin,
-  pilotSubjects, validateAccount, runtimeFile, runtimeDir, binaries, githubOptions = {}, mailOptions = {}, xOptions = {}, runnerOptions = {}, conversationOptions = {}, schedulerOptions = {}, discordOptions = {}, fileOptions = {}, weatherOptions = {}, boardOptions = {}, pushOptions = {}, groupOptions = {}, minecraftOptions = {}, agentRunnerOptions = {} } = {}) {
+  pilotSubjects, validateAccount, runtimeFile, runtimeDir, binaries, githubOptions = {}, mailOptions = {}, xOptions = {}, runnerOptions = {}, conversationOptions = {}, schedulerOptions = {}, discordOptions = {}, fileOptions = {}, weatherOptions = {}, boardOptions = {}, pushOptions = {}, groupOptions = {}, minecraftOptions = {}, agentRunnerOptions = {}, selfRestartOptions = {} } = {}) {
   if (!['unavailable', 'demo', 'account'].includes(mode)) throw new Error('COMPANION_MODE must be unavailable, demo or account');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid COMPANION_PORT');
   // Only trusted startup configuration can select a public proxy origin.
@@ -157,6 +158,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   const contactTurns = new Map();
   // #121: the turns that may ask for a server action, by a token that ends with the turn (serverTools below).
   const serverActionTurns = new Map();
+  let selfRestart = null; // #122: this companion's own restart, with a countdown
   // #94: each companion has two scheduler tokens: one for owner chats (and Board wakes), one for its own wakes
   // (unattended), so the agent tools know which kind of turn is calling.
   const schedulerTokens = new Map(), schedulerOwnerTokens = new Map(), unattendedTokens = new Set();
@@ -205,6 +207,15 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
         const parsed = await readJsonBody(req, 4096); if (parsed.failure) return send(parsed.failure.status, parsed.failure.body);
         const result = await serverActionOperation(agents.client, turn, parsed.value);
+        if (parsed.value?.action === 'restartCompanion' && result.body.record?.state === 'running') selfRestart?.watch(result.body.record.id);
+        return send(result.status, result.body);
+      }
+      if (path === '/internal/self-restart' && mode === 'account') {
+        if (req.method !== 'POST') return fail(405, 'METHOD_NOT_ALLOWED', 'POST is required.');
+        const token = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization ?? '')?.[1];
+        if (!token || !selfRestart) return fail(401, 'NO_CONFIRMATION', 'No restart is waiting for this turn.');
+        const parsed = await readJsonBody(req, 4096); if (parsed.failure) return send(parsed.failure.status, parsed.failure.body);
+        const result = await selfRestart.confirm(token, parsed.value);
         return send(result.status, result.body);
       }
       if (path === '/internal/files' && mode === 'account') {
@@ -633,6 +644,13 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         agentEvents = new AgentEvents({ store, client, scheduler: schedulerService, companionFor: () => allowedIds()[0] ?? null,
           quiet: companionId => schedulerStore.quietNow(companionId), log: message => console.error(message) });
       }
+      // #122: a fresh session with her normal model, login and tools, so the turn shows that this setup works.
+      if (agents) selfRestart = new SelfRestart({ dir: join(dataDir, 'self-restart'), conversations, store, log: message => console.error(message),
+        owner: () => owners.filter(owner => agentOwners.includes(owner.label)).map(owner => companionIdFor(store, owner)).find(Boolean) ?? null,
+        turn: (companionId, { prompt, token, signal }) => runner.turn(companionId, { prompt, signal, unattended: true, systemPrompt: systemPrompt(companionId, { fresh: true }), toolFilter: wakeToolFilter('heartbeat'),
+          appServers: [{ name: 'restart', command: process.execPath, args: [join(ROOT, 'src', 'self-restart-mcp.mjs')], allowedTools: ['confirm_restart'],
+            env: { COMPANION_SELF_RESTART_URL: `http://127.0.0.1:${server.address().port}/internal/self-restart`, COMPANION_SELF_RESTART_TOKEN: token } }] }),
+        after: status => Number.isFinite(status.downSince) && discordOptions.connect !== false ? discord?.catchUp(status.downSince * 1000 - 5000) : null, ...selfRestartOptions });
       // Android push (docs/PUSH.md): on when the FCM service-account key exists. Devices register through /api/companion.
       pushDevices = new PushDevices({ store });
       const pushKey = pushOptions.keyFile ?? process.env.COMPANION_PUSH_KEY
@@ -703,6 +721,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
     // A competing process must bind its socket before it can recover another process's turns.
     refreshWorkspaceInstructions();
     files?.recover();
+    selfRestart?.start(); // before stored messages run
     conversations?.recover();
     groupChat?.recover();
     schedulerService?.start();
@@ -714,6 +733,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
     // Pushes a previous run still held go out now (fail open).
     pushHold?.recover();
   } catch (error) {
+    await selfRestart?.close();
     pushHold?.stop();
     weather?.stop(); boardCompanion?.stop(); agentEvents?.stop();
     discord?.stop(); await minecraft?.stop();
@@ -725,8 +745,9 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   }
   return {
     server, store, url: `http://127.0.0.1:${server.address().port}`,
-    conversations, files, scheduler: schedulerService, discord, groupChat, mail, minecraft,
+    conversations, files, scheduler: schedulerService, discord, groupChat, mail, minecraft, selfRestart,
     async close() {
+      await selfRestart?.close();
       pushHold?.stop();
       weather?.stop(); boardCompanion?.stop(); agentEvents?.stop();
       discord?.stop(); await minecraft?.stop();

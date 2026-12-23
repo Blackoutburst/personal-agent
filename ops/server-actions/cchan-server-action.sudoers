@@ -5,5 +5,6 @@ Cmnd_Alias CCHAN_SERVER_ACTION = /usr/local/sbin/cchan-server-action logs-compan
                                  /usr/local/sbin/cchan-server-action install-package, \
                                  /usr/local/sbin/cchan-server-action add-repo, \
                                  /usr/local/sbin/cchan-server-action add-project, \
-                                 /usr/local/sbin/cchan-server-action restart-runner
+                                 /usr/local/sbin/cchan-server-action restart-runner, \
+                                 /usr/local/sbin/cchan-server-action restart-companion
 ubuntu ALL=(root) NOPASSWD: CCHAN_SERVER_ACTION
