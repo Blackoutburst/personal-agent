@@ -380,37 +380,68 @@ export class BoardReporter {
 // It also keeps the latest snapshot (tickets()) for manager mode's sweep (#76): since is when the watch first saw the
 // ticket's current status and waiting state.
 export class BoardWatch {
-  #client; #projects; #now; #seen = new Map(); #primed = false; #snapshot = null;
-  constructor({ client, projects, now = Date.now }) { this.#client = client; this.#projects = projects; this.#now = now; }
+  #client; #projects; #now; #log; #seen = new Map(); #primed = false; #snapshot = null; #unreadable = new Map();
+  constructor({ client, projects, now = Date.now, log = () => {} }) { this.#client = client; this.#projects = projects; this.#now = now; this.#log = log; }
 
   tickets() { return this.#snapshot ? this.#snapshot.map(ticket => ({ ...ticket })) : null; }
 
+  // Projects the Board refused or could not find at the last poll: [{ projectId, reason, since }] (#127).
+  unreadable() { return [...this.#unreadable].map(([projectId, value]) => ({ projectId, ...value })); }
+
+  // One project's tickets. Nothing is recorded here: the caller applies the seen state, the snapshot and the events
+  // only when the whole poll succeeds, so a failure (this project midway, or a later project's lost connection) loses
+  // no event and sends none twice. Only the unreadable-projects list (a diagnostic) changes during a failing poll.
+  async #readProject(projectId, at) {
+    const events = [], snapshot = [], seen = new Map();
+    let cursor = null;
+    for (let page = 0; page < 10; page++) {
+      const listed = await this.#client.call('list_tickets', { project_id: projectId, limit: 100, ...(cursor ? { cursor } : {}) });
+      for (const ticket of listed?.items ?? []) {
+        const now = { status: ticket.status, ready: ticket.ready === true, waiting: ticket.waiting_on_human === true,
+          reason: String(ticket.blocked_reason ?? ticket.blockedReason ?? '').slice(0, 500) };
+        const before = this.#seen.get(ticket.id);
+        // A new blocked reason restarts since like a new block does (t109): it ends a hold and re-arms the alerts.
+        now.since = before && before.status === now.status && before.waiting === now.waiting && before.reason === now.reason ? before.since : at;
+        seen.set(ticket.id, now);
+        snapshot.push({ id: ticket.id, number: ticket.number ?? null, status: now.status, ready: now.ready, waiting: now.waiting, projectId, since: now.since });
+        if (!this.#primed || !before) continue;
+        const base = { ticketId: ticket.id, ticketNumber: ticket.number, title: String(ticket.title ?? '').slice(0, 200), projectId };
+        if (now.ready && !before.ready && now.status === 'todo') events.push({ type: 'board.ready', ...base });
+        if (now.status !== before.status && ['review', 'done', 'blocked'].includes(now.status)) events.push({ type: `board.${now.status}`, ...base });
+        if (now.waiting && !before.waiting) events.push({ type: 'board.needs_you', ...base });
+      }
+      cursor = listed?.next_cursor ?? null;
+      if (!cursor) break;
+    }
+    return { events, snapshot, seen };
+  }
+
   async poll() {
-    const events = [], snapshot = [], at = this.#now();
+    const events = [], at = this.#now(), snapshots = new Map(), failures = [], pending = new Map();
     for (const projectId of this.#projects) {
-      let cursor = null;
-      for (let page = 0; page < 10; page++) {
-        const listed = await this.#client.call('list_tickets', { project_id: projectId, limit: 100, ...(cursor ? { cursor } : {}) });
-        for (const ticket of listed?.items ?? []) {
-          const now = { status: ticket.status, ready: ticket.ready === true, waiting: ticket.waiting_on_human === true,
-            reason: String(ticket.blocked_reason ?? ticket.blockedReason ?? '').slice(0, 500) };
-          const before = this.#seen.get(ticket.id);
-          // A new blocked reason restarts since like a new block does (t109): it ends a hold and re-arms the alerts.
-          now.since = before && before.status === now.status && before.waiting === now.waiting && before.reason === now.reason ? before.since : at;
-          this.#seen.set(ticket.id, now);
-          snapshot.push({ id: ticket.id, number: ticket.number ?? null, status: now.status, ready: now.ready, waiting: now.waiting, projectId, since: now.since });
-          if (!this.#primed || !before) continue;
-          const base = { ticketId: ticket.id, ticketNumber: ticket.number, title: String(ticket.title ?? '').slice(0, 200), projectId };
-          if (now.ready && !before.ready && now.status === 'todo') events.push({ type: 'board.ready', ...base });
-          if (now.status !== before.status && ['review', 'done', 'blocked'].includes(now.status)) events.push({ type: `board.${now.status}`, ...base });
-          if (now.waiting && !before.waiting) events.push({ type: 'board.needs_you', ...base });
-        }
-        cursor = listed?.next_cursor ?? null;
-        if (!cursor) break;
+      try {
+        const read = await this.#readProject(projectId, at);
+        for (const [id, value] of read.seen) pending.set(id, value);
+        events.push(...read.events); snapshots.set(projectId, read.snapshot);
+        if (this.#unreadable.delete(projectId)) this.#log(`Board watch: project ${projectId} can be read again`);
+      } catch (error) {
+        // Only a refusal or a missing project is that project's own problem. A lost connection, a timeout or anything
+        // else fails the whole poll, as before.
+        if (!['BOARD_REFUSED', 'NOT_FOUND', 'FORBIDDEN'].includes(error?.code)) throw error;
+        failures.push(error);
+        const reason = `${error.code}: ${String(error.message ?? '').slice(0, 200)}`;
+        const known = this.#unreadable.get(projectId);
+        if (!known || known.reason !== reason) this.#log(`Board watch: project ${projectId} cannot be read (${reason})`);
+        this.#unreadable.set(projectId, { reason, since: known?.since ?? at });
       }
     }
+    // Every project failed: that is the Board connection (or the profile) failing, reported as one.
+    if (failures.length && failures.length === this.#projects.length) throw failures[0];
+    // A project that failed keeps its last known tickets in the snapshot.
+    for (const [id, value] of pending) this.#seen.set(id, value);
+    const kept = (this.#snapshot ?? []).filter(ticket => this.#unreadable.has(ticket.projectId));
     this.#primed = true;
-    this.#snapshot = snapshot;
+    this.#snapshot = [...[...snapshots.values()].flat(), ...kept];
     return events;
   }
 }

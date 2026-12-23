@@ -167,8 +167,12 @@ deploy and the desktop release after a merge only ever run for `personal-agent`.
    `kernel/get-deps` clones its helper repos. `qemu-system-x86` is not needed by `make all`; it is there for the headless
    boot test that is coming (`make run` also uses it). The build downloads from GitHub, which the sandbox network allows.
    Measured on this server (Ubuntu 22.04, `network` @ e16d653): with the default `cc` the build fails (see `CC=gcc` below); with `CC=gcc CXX=g++`, or `TOOLCHAIN=llvm`, it builds and merges. The ISO builds in about 45 s and boots in QEMU without KVM, stopping at "no FAT32 disk found" because no data disk was attached.
-4. Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
-   `"merge": { ..., "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
+4. On the Board, give the runner's Board profile (`Home Server · C-chan agents`) access to the new project. Only then put the
+   project's id in `"projects"` of the runner config. A project the profile cannot read is skipped, logged once with its id
+   and the reason, and shown in `agents_status` (`board.unreadableProjects`); the others keep working. It is read again on
+   every poll, so granting access needs no restart.
+   Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
+   `"merge": { ..., "repos": { "uhcos": { "origin": "git@github-blackoutburst:Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
    `CC=gcc CXX=g++` is needed on Ubuntu 22.04: there `cc`/`c++` are GCC 10.5, which rejects the kernel's
    general-regs-only attribute, while `gcc`/`g++` are 11.4. The build needs GCC 11 or newer, or clang (use
    `["make","all","TOOLCHAIN=llvm"]` instead). Installing `build-essential` alone does not change the default `cc`.
