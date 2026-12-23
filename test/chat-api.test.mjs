@@ -361,3 +361,63 @@ test('bad requests from a shared address do not lock out valid tokens', async t 
   assert.equal(tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'proxy').refused, 'RATE_LIMITED', 'bad tokens are still held off');
   assert.equal(tokens.authenticate(token, 'proxy').companionId, owner, 'a valid token from the same address still works');
 });
+
+test('last=n starts at the newest n returnable messages; more and the cursor continue exactly, over 10,000 messages', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-last-')), store = new BootstrapStore(dir, ROOT);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const owner = randomUUID(); let clock = 1_700_000_000_000;
+  const conv = new Conversations({ store, now: () => clock++, flushMs: 1, runner: { turn: async () => ({ text: 'ok' }) } });
+  t.after(() => conv.shutdown());
+  const thread = conv.ongoingThread(owner), db = store.db;
+  assert.deepEqual(conv.clientRead(owner, 'now', { last: 5 }).messages, [], 'empty conversation');
+  const empty = conv.clientRead(owner, 0, { last: 5 }); assert.equal(empty.more, false); assert.equal(empty.messages.length, 0);
+  const insert = db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,created_at) VALUES(?,?,?,?,?)');
+  db.exec('BEGIN');
+  for (let index = 1; index <= 3; index++) insert.run(randomUUID(), thread, 'user', 'few' + index, clock++);
+  db.exec('COMMIT');
+  assert.deepEqual(conv.clientRead(owner, 0, { last: 10 }).messages.map(m => m.text), ['few1', 'few2', 'few3'], 'fewer than n');
+  db.exec('BEGIN');
+  for (let index = 4; index <= 10000; index++) {
+    insert.run(randomUUID(), thread, index % 7 === 0 ? 'peer' : index % 11 === 0 ? 'assistant' : 'user', index % 11 === 0 && index % 7 ? '' : 'm' + index, clock++);
+  }
+  db.exec('COMMIT');
+  const expected = db.prepare("SELECT text FROM conv_messages WHERE thread_id=? AND role IN ('user','assistant') AND text<>'' ORDER BY rowid DESC LIMIT 100").all(thread).map(r => r.text).reverse();
+  const started = process.hrtime.bigint();
+  const first = conv.clientRead(owner, 0, { last: 100 });
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 500, 'one read is fast');
+  const got = [...first.messages]; let page = first, guard = 0;
+  assert.equal(first.more, true); assert.equal(first.messages.length, 20);
+  while (page.more && guard++ < 20) { page = conv.clientRead(owner, page.cursor); got.push(...page.messages); }
+  assert.deepEqual(got.map(m => m.text), expected, 'exactly the newest 100, once each');
+  assert.equal(page.cursor, conv.clientRead(owner, 'now').cursor);
+  conv.clientSend(owner, 'k-new', 'newer');
+  assert.deepEqual(conv.clientRead(owner, page.cursor).messages.map(m => m.text), ['newer']);
+  assert.deepEqual(conv.clientRead(owner, 0, { last: 1 }).messages.map(m => m.text), ['newer']);
+});
+
+test('last=n holds back a running reply and the cursor stays before it', async t => {
+  let event, release; const gate = new Promise(resolve => { release = resolve; });
+  const { conv, owner } = bareConversations(t, { texting: true }, async (_id, input) => { event = input.onEvent; await gate; return { text: 'Done reply.' }; });
+  const threadId = conv.ongoingThread(owner);
+  await conv.handle(owner, { action: 'submit', requestId: 'r-1', threadId, text: 'hi' });
+  try {
+    await tick(30); event({ type: 'delta', text: 'half writt' }); await tick(30);
+    const read = conv.clientRead(owner, 0, { last: 5 });
+    assert.deepEqual(read.messages.map(m => m.text), ['hi']);
+    assert.equal(read.cursor, conv.clientRead(owner, 0).cursor);
+  } finally { release(); }
+});
+
+test('?last= is validated over HTTP and works with the documented format', async t => {
+  const { app } = await boot(t);
+  const { token } = await mint(app);
+  for (const query of ['last=0', 'last=101', 'last=-1', 'last=1.5', 'last=abc', 'last=', 'last=05', 'last=1&last=2', 'last=5&after=0', 'last=5&after=now', 'last=5&x=1'])
+    assert.equal((await chat(app, '/api/chat/messages?' + query, { token })).status, 400, query);
+  for (const query of ['last=1', 'last=100']) {
+    const answer = await chat(app, '/api/chat/messages?' + query, { token });
+    assert.equal(answer.status, 200, query); assert.equal(parseRead(answer.text).messages.length, 0);
+  }
+  await chat(app, '/api/chat/send', { method: 'POST', token, key: 'a1', body: 'one' });
+  const answer = parseRead((await chat(app, '/api/chat/messages?last=1', { token })).text);
+  assert.deepEqual(answer.messages.map(m => m.text), ['one']);
+});

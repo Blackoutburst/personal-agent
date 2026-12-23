@@ -558,27 +558,44 @@ export class Conversations {
   // A reply is saved while it is still being written and updated in place: the cursor never moves past a reply whose turn
   // is still running (nor past anything after it), so the finished text is delivered. A turn that ends in any state
   // (complete, error, cancelled) releases it; one that has run longer than `holdMs` is released too.
-  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
+  clientRead(companionId, after, { last = 0, maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
     const threadId = this.ongoingThread(companionId), prefix = threadId.slice(0, 8);
     const match = /^([0-9a-f]{8})-(0|[1-9][0-9]{0,15})$/.exec(String(after));
-    const from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
+    let from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
     const cursorOf = row => `${prefix}-${row}`;
+    const bodyOf = row => {
+      const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
+      const text = clientText(full, LIMITS.assistantChars, messageBytes);
+      return { text, full, body: text.trim() ? text : '' };
+    };
     return this.#tx(() => {
       const now = this.#now();
       const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
       const open = this.#db.prepare(`SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
         WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`).get(threadId, now - holdMs).r;
       const stop = open ?? latest + 1;   // first row that may still change
+      if (last) {
+        // Start just before the newest `last` messages that would really be returned: walk back from the first row that may
+        // still change, a small batch at a time, so nothing grows with the length of the conversation.
+        let below = stop, found = 0; from = 0;
+        const back = this.#db.prepare("SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND role IN ('user','assistant') AND TRIM(text)<>'' ORDER BY rowid DESC LIMIT 50");
+        scan: for (;;) {
+          const batch = back.all(threadId, below);
+          for (const row of batch) {
+            below = row.r;
+            if (bodyOf(row).body && ++found === last) { from = row.r - 1; break scan; }
+          }
+          if (batch.length < 50) break;
+        }
+      }
       if (from === 'now') return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
       if (from > latest) return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
       const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
         .all(threadId, from, stop, maxMessages * 3 + 1);
       const messages = []; let used = 0, cursor = from, more = false;
       for (const [index, row] of rows.entries()) {
-        const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
-        const text = clientText(full, LIMITS.assistantChars, messageBytes);
+        const { text, full, body } = bodyOf(row);
         const cut = text.length < clientText(full, LIMITS.assistantChars, LIMITS.assistantBytes).length;
-        const body = text.trim() ? text : '';
         if (body && messages.length && (messages.length >= maxMessages || used + Buffer.byteLength(body) > maxBytes)) { more = true; break; }
         if (index === rows.length - 1 && rows.length > maxMessages * 3) { more = true; break; }
         cursor = row.r;
