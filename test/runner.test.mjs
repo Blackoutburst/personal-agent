@@ -40,7 +40,7 @@ function setup({ providers = { blackout: 'claude', screamer: 'claude' }, signedI
   }
   const calls = label => {
     const owner = owners.find(o => o.label === label), file = join(runner.paths(owner).home, 'calls.jsonl');
-    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse) : [];
+    return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   };
   return { dir, store, runner, ids, calls, bin, cleanup() { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }

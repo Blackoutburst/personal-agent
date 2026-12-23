@@ -43,7 +43,7 @@ test('server actions: only the owner\'s chat and the companion\'s own follow-up 
     ids[label] = (await post('/api/session', {}, label)).body.companion?.id ?? null;
     assert.equal((await post('/api/companion', { action: 'setProfile', profile: { name: 'N' + label, character: 'pip', color: 'mint', timezone: 'UTC' } }, label)).status, 200);
   }
-  const calls = label => { const file = join(dir, 'runtimes', label, 'claude-home', 'calls.jsonl'); return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse) : []; };
+  const calls = label => { const file = join(dir, 'runtimes', label, 'claude-home', 'calls.jsonl'); return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []; };
   const last = label => calls(label).at(-1), settle = async () => { await app.scheduler.tick(); await app.conversations.idle(); await app.scheduler.tick(); };
   const chat = async (label, requestId) => {
     const thread = (await post('/api/conversation', { action: 'createThread', requestId: 't-' + requestId, title: 'x' }, label)).body.thread.id;

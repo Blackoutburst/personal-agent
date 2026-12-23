@@ -18,7 +18,7 @@ let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',async
  fs.appendFileSync(path.join(home,'calls.jsonl'),JSON.stringify({args,prompt,cwd:process.cwd()})+'\\n');
  const out=v=>console.log(JSON.stringify(v));
  if(codex)out({type:'thread.started',thread_id:'synthetic-session'});else out({type:'system',subtype:'init',session_id:'synthetic-session'});
- if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.json'),JSON.stringify({args}));setTimeout(()=>{},60000);return;}
+ if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.tmp'),JSON.stringify({args}));fs.renameSync(path.join(home,'active.tmp'),path.join(home,'active.json'));setTimeout(()=>{},60000);return;}
  let text='Synthetic reply';
  if(prompt.startsWith('SEND')){
   const tool=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.files;
@@ -64,7 +64,7 @@ async function setup(t, provider = 'claude', extra = {}, withBoard = false) {
   };
   const home = join(runtimeDir, 'alice', provider + '-home'), workspace = join(runtimeDir, 'alice', 'workspace');
   return { app, dir, rpc, json, threadId, otherThread, upload, home, workspace,
-    calls: () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [],
+    calls: () => existsSync(join(home, 'calls.jsonl')) ? readFileSync(join(home, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [],
     async settled() { await app.conversations.idle(); return (await rpc({ action: 'snapshot', threadId })).body; } };
 }
 
@@ -120,7 +120,7 @@ test('cancel and deletion revoke an in-flight file capability and no late call c
     const f=await setup(t);writeFileSync(join(f.workspace,'result.gif'),Buffer.from('GIF89a-private-synthetic'));
     await f.rpc({action:'submit',threadId:f.threadId,requestId:'slow-turn',text:'SLOW'});
     const marker=join(f.home,'active.json');
-    for(let i=0;!existsSync(marker)&&i<200;i++)await new Promise(resolve=>setTimeout(resolve,10));
+    for(let i=0;!existsSync(marker)&&i<3000;i++)await new Promise(resolve=>setTimeout(resolve,10));
     assert.ok(existsSync(marker));const args=JSON.parse(readFileSync(marker,'utf8')).args;
     const tool=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.files;
     const stopped=await f.rpc({action,threadId:f.threadId,requestId:action==='cancel'?'slow-turn':'delete-slow'});assert.equal(stopped.status,200);
@@ -153,7 +153,7 @@ test('simultaneous owner-turn Board attachments bind each token to its own works
   assert.ok(started.every(result => result.status === 200));
   for (const entry of entries) {
     const marker = join(entry.home, 'active.json');
-    for (let i = 0; !existsSync(marker) && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let i = 0; !existsSync(marker) && i < 3000; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok(existsSync(marker)); const args = JSON.parse(readFileSync(marker, 'utf8')).args;
     entry.tool = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.files;
     assert.equal(entry.tool.env.COMPANION_FILE_BOARD, '1');

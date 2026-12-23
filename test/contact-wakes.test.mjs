@@ -57,7 +57,7 @@ async function fixture(t, { at = '2026-11-04T02:00:00Z' } = {}) {
   const ids = { alice: id(aThread), bob: id(bThread) };
   const enable = async () => { for (const token of [A, B]) { const row = (await companion({ action: 'contacts' }, token)).body.contacts[0];
     assert.equal((await companion({ action: 'setContact', id: row.id, enabled: true, expectedRevision: row.revision }, token)).status, 200); } };
-  const lines = (owner, file) => { const path = join(runtimeDir, owner, 'claude-home', file); return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse) : []; };
+  const lines = (owner, file) => { const path = join(runtimeDir, owner, 'claude-home', file); return existsSync(path) ? readFileSync(path, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []; };
   // Own wakes on for both; alice wakes in a minute (random 0, 1440 a day), bob's own next wake is half a day away.
   app.scheduler.configure(ids.alice, { proactive: { enabled: true, perDay: 1440 } });
   app.scheduler.configure(ids.bob, { proactive: { enabled: true, perDay: 1 } });

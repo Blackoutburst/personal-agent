@@ -36,7 +36,11 @@ test('NO_REPLY is never shown, even while it is being written', () => {
 });
 
 // A runner that records each turn and lets the test drive it.
-function fixture(t, { gatherMs = 40, texting = true } = {}) {
+// A clock the test moves by hand. The reply's wait is measured on it, so a slow machine cannot make a wait run out between
+// two steps of a test; the real timers only wake the waiting reply, which then looks at this clock again.
+function manualClock() { const clock = { t: Date.now(), now: () => clock.t, advance: ms => { clock.t += ms; } }; return clock; }
+
+function fixture(t, { gatherMs = 40, texting = true, clock = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'texting-')), store = new BootstrapStore(dir, ROOT), owner = randomUUID();
   const turns = [], settled = [];
   const runner = { turn: (_id, input) => new Promise((resolve, reject) => {
@@ -44,7 +48,7 @@ function fixture(t, { gatherMs = 40, texting = true } = {}) {
     input.signal?.addEventListener('abort', () => { turn.aborted = true; reject(new RunnerError('CANCELLED')); }, { once: true });
     turns.push(turn);
   }) };
-  const conversations = new Conversations({ store, runner, flushMs: 1, gatherMs, texting, systemPrompt: () => 'persona', onSettled: event => settled.push(event) });
+  const conversations = new Conversations({ store, runner, flushMs: 1, gatherMs, texting, ...(clock ? { now: clock.now } : {}), systemPrompt: () => 'persona', onSettled: event => settled.push(event) });
   t.after(async () => { for (const turn of turns) turn.resolve({ text: 'late' }); await conversations.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   let n = 0;
   const f = {
@@ -55,19 +59,21 @@ function fixture(t, { gatherMs = 40, texting = true } = {}) {
     typing: active => conversations.handle(owner, { action: 'typing', threadId: f.thread, active }),
     states: () => store.db.prepare('SELECT state FROM conv_turns WHERE thread_id=? ORDER BY rowid').all(f.thread).map(row => row.state),
     replies: () => store.db.prepare("SELECT text FROM conv_messages WHERE thread_id=? AND role='assistant' ORDER BY created_at, rowid").all(f.thread).map(row => row.text),
-    async until(check, label) { for (let i = 0; i < 200; i++) { if (check()) return; await sleep(10); } assert.fail('timed out: ' + label); }
+    async until(check, label) { for (let i = 0; i < 1000; i++) { if (check()) return; await sleep(10); } assert.fail('timed out: ' + label); }
   };
   return f;
 }
 
 test('while the owner is typing, the reply waits; when they stop, it answers everything at once', async t => {
-  const f = fixture(t); await f.open();
+  const clock = manualClock(), f = fixture(t, { clock }); await f.open();
   await f.send('ok so');
   await f.typing(true);
-  await sleep(200); // far past the fragment wait (80 ms)
+  clock.advance(200); // far past the fragment wait (80 ms), well inside the typing signal (6 s)
+  await sleep(200); // the waiting reply wakes (at most 80 ms) and looks at the clock again
   assert.equal(f.turns.length, 0, 'still waiting while they type');
   await f.send('we changed how replies work');
   await f.typing(false);
+  clock.advance(200); // the owner stopped and the wait for this text is over
   await f.until(() => f.turns.length === 1, 'reply starts');
   assert.match(f.turns[0].prompt, /^ok so\nwe changed how replies work/);
   assert.match(f.turns[0].prompt, /2 texts they sent in a row/);

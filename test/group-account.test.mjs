@@ -45,7 +45,7 @@ async function fixture(t, provider) {
     const name = { alice: 'Nova', bob: 'Cirno', carol: 'Pip' }[label];
     assert.equal((await call('/api/companion', { action: 'setProfile', profile: { name, character: 'claude', color: 'peach', outfit: 'base' } }, label)).status, 200);
   }
-  const calls = label => { const file = join(runtimeDir, label, provider + '-home', 'calls.jsonl'); return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse) : []; };
+  const calls = label => { const file = join(runtimeDir, label, provider + '-home', 'calls.jsonl'); return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []; };
   return { app, dir, runtimeDir, call, groups: (body, who) => call('/api/groups', body, who), calls };
 }
 

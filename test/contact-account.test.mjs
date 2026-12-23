@@ -16,7 +16,7 @@ let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',async
  const out=v=>console.log(JSON.stringify(v));
  fs.appendFileSync(path.join(home,'calls.jsonl'),JSON.stringify({args,prompt})+'\\n');
  if(codex)out({type:'thread.started',thread_id:'own-session'});else out({type:'system',subtype:'init',session_id:'own-session'});
- if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.json'),JSON.stringify({args}));setTimeout(()=>{},60000);return;}
+ if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.tmp'),JSON.stringify({args}));fs.renameSync(path.join(home,'active.tmp'),path.join(home,'active.json'));setTimeout(()=>{},60000);return;}
  if(prompt.endsWith('SEND the requested exact item')){
   const servers=codex?null:JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers;
   let tool=servers?.contacts;
@@ -47,7 +47,7 @@ async function fixture(t,provider='claude') {
  const home=owner=>join(runtimeDir,owner,provider+'-home');
  const contactsA=()=>companion({action:'contacts'}),contactsB=()=>companion({action:'contacts'},B);
  const enable=async()=>{for(const [token,read] of [[A,contactsA],[B,contactsB]]){const row=(await read()).body.contacts[0];assert.equal((await companion({action:'setContact',id:row.id,enabled:true,expectedRevision:row.revision},token)).status,200);}};
- return{app,dir,home,rpc,json,companion,aThread,bThread,contactsA,contactsB,enable, calls:owner=>existsSync(join(home(owner),'calls.jsonl'))?readFileSync(join(home(owner),'calls.jsonl'),'utf8').trim().split('\n').map(JSON.parse):[]};
+ return{app,dir,home,rpc,json,companion,aThread,bThread,contactsA,contactsB,enable, calls:owner=>existsSync(join(home(owner),'calls.jsonl'))?readFileSync(join(home(owner),'calls.jsonl'),'utf8').split('\n').slice(0, -1).map(JSON.parse):[]};
 }
 const tools=call=>JSON.parse(call.args[call.args.indexOf('--mcp-config')+1]).mcpServers;
 
@@ -144,7 +144,7 @@ test('contact tools never reach other background wakes (heartbeat), and cancella
  f.app.conversations.enqueueProactive(owner,{id:randomUUID(),kind:'heartbeat',prompt:'A quiet wake'});await f.app.conversations.idle();
  assert.equal(tools(f.calls('alice')[0]).contacts,undefined);
  await f.rpc({action:'submit',threadId:f.aThread,requestId:'slow',text:'SLOW owner turn'});
- const marker=join(f.home('alice'),'active.json');for(let i=0;!existsSync(marker)&&i<200;i++)await new Promise(r=>setTimeout(r,10));assert.ok(existsSync(marker));
+ const marker=join(f.home('alice'),'active.json');for(let i=0;!existsSync(marker)&&i<3000;i++)await new Promise(r=>setTimeout(r,10));assert.ok(existsSync(marker));
  const tool=tools(JSON.parse(readFileSync(marker,'utf8'))).contacts, contact=(await f.contactsA()).body.contacts[0];
  const body={to:contact.id,text:'An owner requested item',requestId:'during'};
  const call=()=>fetch(tool.env.COMPANION_CONTACT_URL,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tool.env.COMPANION_CONTACT_TOKEN},body:JSON.stringify(body)});

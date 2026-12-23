@@ -50,7 +50,7 @@ function fixture(t, options = {}) {
   f.home = label => join(dir, 'runtimes', label, 'claude-home');
   f.calls = label => {
     const path = join(f.home(label), 'calls.jsonl');
-    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+    return existsSync(path) ? readFileSync(path, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
   };
   f.hold = label => { writeFileSync(join(f.home(label), 'hold'), ''); rmSync(join(f.home(label), 'release'), { force: true }); };
   f.release = label => writeFileSync(join(f.home(label), 'release'), '');

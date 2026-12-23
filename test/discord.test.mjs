@@ -52,18 +52,24 @@ function fakeDiscord({ me = BOT } = {}) {
   return { sent, sockets, fetchImpl, WebSocketImpl: Socket, PNG, OGG };
 }
 
-function fixture(t, { handler, me, withFiles = false, gatherMs = 0, texting = false, asr = null } = {}) {
+// A clock the test moves by hand. The gather wait is measured on it, so a slow machine cannot make a wait run out between
+// two steps of a test; the real timers only wake the waiting reply, which then looks at this clock again.
+function manualClock() { const clock = { t: Date.now(), now: () => clock.t, advance: ms => { clock.t += ms; } }; return clock; }
+// Waits for a condition, not for a time: it ends as soon as the condition holds.
+async function until(check, label) { for (let i = 0; i < 1000; i++) { if (check()) return; await sleep(10); } assert.fail('timed out: ' + label); }
+
+function fixture(t, { handler, me, withFiles = false, gatherMs = 0, texting = false, asr = null, clock = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'discord-')), store = new BootstrapStore(dir, ROOT);
   const discord = fakeDiscord({ me }), companionId = randomUUID();
   const files = withFiles ? new FileStore({ store, dataDir: dir, workspaceFor: () => ({ dir }), limits: { normal: 1024 }, asr }) : null;
   let bridge;
-  const conversations = new Conversations({ store, flushMs: 1, systemPrompt: () => 'persona', files, gatherMs, texting,
+  const conversations = new Conversations({ store, flushMs: 1, systemPrompt: () => 'persona', files, gatherMs, texting, ...(clock ? { now: clock.now } : {}),
     runner: { turn: async (id, turn) => (handler ?? (() => ({ text: 'Hello from Pip!' })))(id, turn) },
     onSettled: event => bridge.settled(event), turnNote: (id, requestId) => bridge.turnNote(id, requestId) });
   const links = new DiscordLinks({ store });
   bridge = new DiscordBridge({ links, conversations, files, fetchImpl: discord.fetchImpl, WebSocketImpl: discord.WebSocketImpl, pause: async () => {} });
   t.after(async () => { bridge.stop(); await conversations.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { store, discord, companionId, conversations, links, bridge, dir };
+  return { store, discord, companionId, conversations, links, bridge, dir, clock };
 }
 
 async function linked(t, options) {
@@ -283,13 +289,18 @@ test('a message sent while the companion is replying gets its own reply right af
 });
 
 test('several short DMs sent close together get one reply that sees them all', async t => {
-  const prompts = [];
-  const f = await linked(t, { gatherMs: 80, handler: (_id, turn) => { prompts.push(turn.prompt); return { text: 'unlucky' }; } });
+  const prompts = [], clock = manualClock();
+  const f = await linked(t, { gatherMs: 80, clock, handler: (_id, turn) => { prompts.push(turn.prompt); return { text: 'unlucky' }; } });
   const before = f.discord.sent.length;
+  // No time passes between the three texts: they are "close together" however slow the machine is.
   f.socket.dm(OWNER, 'koko is cheating ?'); await sleep(20);
   f.socket.dm(OWNER, 'need to check 2s'); await sleep(20);
   f.socket.dm(OWNER, 'yes he is');
-  await sleep(250); await f.conversations.idle(); await sleep(10);
+  await sleep(250);
+  assert.equal(prompts.length, 0, 'the reply waits while the owner may still be writing');
+  clock.advance(1000); // they stop
+  await until(() => f.discord.sent.length > before, 'the reply');
+  await f.conversations.idle(); await sleep(10);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /^koko is cheating \?\nneed to check 2s\nyes he is/);
   assert.deepEqual(f.discord.sent.slice(before).map(message => message.content), ['unlucky']);
@@ -299,22 +310,27 @@ test('several short DMs sent close together get one reply that sees them all', a
 });
 
 test('the owner typing in the DM keeps a waiting reply waiting; a stranger typing does not', async t => {
-  const prompts = [];
-  const f = await linked(t, { gatherMs: 40, texting: true, handler: (_id, turn) => { prompts.push(turn.prompt); return { text: 'yeah' }; } });
+  const prompts = [], clock = manualClock();
+  const f = await linked(t, { gatherMs: 40, texting: true, clock, handler: (_id, turn) => { prompts.push(turn.prompt); return { text: 'yeah' }; } });
   const typing = user_id => f.socket.emit({ op: 0, t: 'TYPING_START', s: 9, d: { channel_id: '444444444444444444', user_id, timestamp: 1 } });
   f.socket.dm(OWNER, 'so');
   await sleep(15);
   typing(OWNER.id); // they start typing the next text
-  await sleep(250);
+  clock.advance(250); // far past the wait for a fragment, still inside the typing signal
+  await sleep(250); // the waiting reply wakes (at most 80 ms) and looks at the clock again
   assert.equal(prompts.length, 0, 'waits while Discord says they are typing');
   f.socket.dm(OWNER, 'did you see the patch notes');
-  await sleep(250); await f.conversations.idle();
+  await sleep(15);
+  clock.advance(250);
+  await until(() => prompts.length === 1, 'the reply once they sent it');
+  await f.conversations.idle();
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /^so\ndid you see the patch notes/);
   f.socket.dm(OWNER, 'ok');
   await sleep(15);
   typing('999999999999999999');
-  await sleep(250); await f.conversations.idle();
+  clock.advance(250);
+  await until(() => prompts.length === 2, 'the reply: a stranger typing holds nothing'); await f.conversations.idle();
   assert.equal(prompts.length, 2, 'only the paired owner typing holds a reply');
 });
 

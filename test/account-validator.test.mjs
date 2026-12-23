@@ -102,7 +102,7 @@ test('malformed responses, oversized bodies and invalid subjects fail without pr
   assert.deepEqual(await validate(COOKIE_A), { issuer: ISSUER, subject: '  opaque/é:subject  ' });
 });
 
-test('total deadline and transport failure close without leaking diagnostics', { timeout: 1500 }, async t => {
+test('total deadline and transport failure close without leaking diagnostics', { timeout: 20_000 }, async t => {
   let disconnect = false;
   const f = await fixture(t, (req, res) => {
     if (disconnect) return req.socket.destroy();
@@ -110,10 +110,16 @@ test('total deadline and transport failure close without leaking diagnostics', {
     const drip = setInterval(() => res.write(' '), 10); // Traffic must not extend the total deadline.
     res.once('close', () => clearInterval(drip));
   });
-  const validate = createAccountValidator({ endpoint: f.endpoint, timeoutMs: 50 });
+  // The deadline is the validator's own real timer. It is long enough that a busy machine still gets the request to the server
+  // before it runs out (50 ms was not), and the dripping body (every 10 ms) still has to be cut off by it, not by silence.
+  const validate = createAccountValidator({ endpoint: f.endpoint, timeoutMs: 1000 });
   await closed(() => validate(COOKIE_A));
+  assert.equal(f.calls.length, 1, 'the request reached the server and the deadline ended it');
   disconnect = true;
-  await closed(() => validate(COOKIE_A));
+  // A dropped connection ends the call at once; a long deadline means it cannot be the deadline that closes it.
+  const dropped = Date.now();
+  await closed(() => createAccountValidator({ endpoint: f.endpoint, timeoutMs: 10_000 })(COOKIE_A));
+  assert.ok(Date.now() - dropped < 5000, 'closed by the failed transport, not by the deadline');
   assert.equal(f.calls.length, 2);
 });
 
