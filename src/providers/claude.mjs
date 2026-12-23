@@ -69,7 +69,7 @@ export function loginCommand({ binary = 'claude', home }) {
   return { binary, args: ['auth', 'login'], env: { CLAUDE_CONFIG_DIR: home } };
 }
 
-const NOT_SIGNED_IN = /not logged in|please run \/login|invalid api key|oauth token (has )?expired/i;
+const NOT_SIGNED_IN = /not logged in|failed to authenticate|please run \/login|invalid api key|oauth token (has )?expired/i;
 const USAGE_LIMIT = /usage limit|limit reached|rate limit/i;
 
 // Translate one stream-json line into zero or more normalized events.
