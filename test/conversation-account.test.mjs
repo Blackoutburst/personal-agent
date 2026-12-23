@@ -85,6 +85,15 @@ async function settle(app, proof, threadId, from = '0') {
 const newThread = async (app, proof = A, requestId = 'new-1') =>
   (await post(app, { action: 'createThread', requestId, title: 'New conversation' }, proof)).body.thread.id;
 
+// Waits until the partial answer is stored (the runner starts and the 1 ms flush runs when the machine lets them), not for a fixed time.
+async function partialShown(conversations, owner, threadId, text) {
+  for (let i = 0; i < 1000; i++) {
+    if ((await conversations.handle(owner, { action: 'snapshot', threadId })).messages.at(-1)?.text === text) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('the partial answer never appeared: ' + text);
+}
+
 test('recovery: fresh devices retain partial interruption context without replaying events or provider work', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'conversation-recovery-direct-')), store = new BootstrapStore(dir, ROOT), owner = randomUUID(), other = randomUUID();
   let finish, calls = 0;
@@ -97,7 +106,7 @@ test('recovery: fresh devices retain partial interruption context without replay
   const runtime = async () => ({ state: 'ready', provider: 'claude' });
   const threadId = (await original.handle(owner, { action: 'createThread', requestId: 'recovery-thread', title: 'Own chat' })).thread.id;
   await original.handle(owner, { action: 'submit', requestId: 'interrupted-request', threadId, text: 'Original owner question' });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await partialShown(original, owner, threadId, 'A partial answer');
   const running = await original.handle(owner, { action: 'snapshot', threadId }, { runtime });
   assert.equal(running.turn.state, 'streaming'); assert.equal(running.messages.at(-1).text, 'A partial answer');
   assert.equal(recovered.recover(), 1);
@@ -131,7 +140,7 @@ test('recovery: fresh snapshots show cancellation only until a newer own turn su
   const runtime = async () => ({ state: 'ready', provider: 'codex' });
   const threadId = (await conversations.handle(owner, { action: 'createThread', requestId: 'cancel-context-thread', title: 'Own chat' })).thread.id;
   await conversations.handle(owner, { action: 'submit', requestId: 'cancel-context-request', threadId, text: 'Stop this reply' });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await partialShown(conversations, owner, threadId, 'Partial stopped answer');
   await conversations.handle(owner, { action: 'cancel', requestId: 'cancel-context-request', threadId }); finish({ text: 'Ignored stopped answer' }); await conversations.idle();
   const stopped = await conversations.handle(owner, { action: 'snapshot', threadId }, { runtime });
   assert.deepEqual(stopped.turn, { requestId: 'cancel-context-request', state: 'cancelled' });
