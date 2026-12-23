@@ -16,8 +16,9 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
   - `repos/<repo>.git`: bare clones of the allowed repos over public HTTPS. The allowlist is `repos.json`
     (`{"name": "url"}`) when present, else `personal-agent` and `agent-board`.
   - `worktrees/<repo>/<agent>-t<ticket>/`: one Git worktree per agent and ticket, on branch `agent/<agent>/t<ticket>`.
-  - `bin/`: root-owned `node` and `claude`, so agents cannot replace their own tools.
   - `logs/`: run logs (#72).
+- **Programs** `/usr/local/lib/cchan-sandbox/bin/`: root-owned `node` and `claude`, outside the root above, because agents own that
+  folder and could rename what is in it ([AGENT-REACH.md](AGENT-REACH.md#the-programs-of-later-runs-130)).
 - **Slice** `cchan-agents.slice`: CPUQuota 400 % (4 of 8 cores), MemoryHigh 5 G, MemoryMax 6 G, TasksMax 1024, for
   all agents together.
 - **Hardening** `ops/sandbox/properties` (installed at `/usr/local/lib/cchan-sandbox/properties`), applied to every
@@ -35,17 +36,20 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
 
 ## Adding a repo
 
-1. As root, write `/var/lib/cchan-agents/repos.json` with ALL repos (the file may not exist yet; once it exists it
-   replaces the built-in list completely, so leaving out `personal-agent` or `agent-board` removes them):
-   ```json
+1. Write `/var/lib/cchan-agents/repos.json` with ALL repos (look at the current one first; once it exists it replaces the
+   built-in list completely, so an entry you leave out is removed). Write it as the sandbox user, never as root: agents own that
+   folder and could put a link there that root would write through. `server_add_repo` ([SERVER-ACTIONS.md](SERVER-ACTIONS.md)) does the same.
+   ```sh
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- sh -c 'cat > repos.json.new && mv -fT repos.json.new repos.json' <<'EOF'
    {
      "personal-agent": "https://github.com/Blackoutburst/personal-agent.git",
      "agent-board": "https://github.com/Blackoutburst/agent-board.git",
      "uhcos": "https://github.com/Blackoutburst/uhcos.git"
    }
+   EOF
    ```
    Public HTTPS URLs only; the sandbox holds no credentials.
-2. Clone it: `sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs sync --repo uhcos` (creates `repos/uhcos.git`; a work launch would also do it).
+2. Clone it: `sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs sync --repo uhcos` (creates `repos/uhcos.git`; a work launch would also do it).
 3. Install the repo's build tools for everyone, as root, since the sandbox user has no sudo and a read-only system. For
    uhcos (network branch): `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
    (the reason for each package is in [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos"). QEMU runs inside the sandbox
@@ -71,7 +75,7 @@ command started. stdin, stdout and stderr pass through, and the exit status is t
 Worktrees (JSON out, exit 2 on refusal):
 
 ```sh
-W="sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs"
+W="sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs"
 $W create --repo personal-agent --agent coder-1 --ticket 72 [--base main]   # fetch, then a new worktree/branch
 $W remove --repo personal-agent --agent coder-1 --ticket 72 [--delete-branch]
 $W list
@@ -117,7 +121,8 @@ sudo cchan-sandbox-run --merge -- /usr/local/lib/cchan-sandbox/merge-check.sh --
 
 `verify.sh` prints one line per check, never any file content. It checks that the owners' homes and credentials,
 other services' data, TLS keys, logs, mail, `/root`, `/etc/shadow` and other users' processes are unreadable. It also
-checks that the sandbox can write its root, has no sudo, and can run node, claude, git and reach GitHub.
+checks that the sandbox can write its root, has no sudo, can run node, claude, git and reach GitHub, and that only root can
+replace those programs (#130).
 
 ## Known limits
 

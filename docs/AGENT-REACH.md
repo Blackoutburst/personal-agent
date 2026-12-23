@@ -58,16 +58,13 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
 5. **Prompt injection is the remaining path for "security".** Ticket text is context for the agent, and the agent runs with
    `bypassPermissions`. What an injected agent can do is bounded by the table above (it cannot push, deploy or reach the
    owner's files), not by anything it is told.
-6. **The sandbox's `bin/` is not protected from agents (found in #129).** `bin/`, `bin/node` and `bin/claude` belong to root,
-   but the folder above, `/var/lib/cchan-agents`, belongs to `cchan-agents`. Its owner can rename `bin` and put another
-   folder in its place, so an agent could swap the `claude` or `node` of later runs. Read from the permissions, not tried.
-   With the relay on, a swapped CLI still finds no login, but it can falsify other runs. A fix would make the root folder
-   root-owned.
+6. **Agents could swap the `claude` and `node` of later runs (found in #129, fixed in #130, closed once the owner has run the
+   steps).** See [The programs of later runs](#the-programs-of-later-runs-130) below.
    **The same ownership made `setup.sh` dangerous (fixed in #128).** It ran `install -d -o cchan-agents` as root on `home`, `repos`,
    `worktrees`, `claude` and `logs`, so an agent that put a link to a system folder there would have been given that folder; and root
    wrote `node` and `claude` through `bin`. **Now** it refuses, before it changes anything, if `/var/lib/cchan-agents` or one of these
-   entries is a symbolic link. For a link that appears after that look: the five folders are made as `cchan-agents`, and root enters
-   `bin`, checks where it really is, and then works only inside the folder it entered. If it says `refused: ...`, find out who made
+   entries is a symbolic link. For a link that appears after that look: the five folders are made as `cchan-agents`. Since #130 root
+   no longer touches `bin` there at all. If it says `refused: ...`, find out who made
    the link before you remove it. Tested without root (`test/sandbox-setup.test.mjs`); a run as root was not tried.
 7. **Agents could influence the check that decides a merge (found in #120, built in #128, closed once the owner turns it on).**
    See [The merge check](#the-merge-check-128) below.
@@ -106,7 +103,7 @@ Until #128 it did that as `cchan-agents`, in the agents' folders.
   nothing for the next one.
 - `/var/lib/cchan-agents`, `/home` (push credentials) and `/dev/shm` do not exist or cannot be opened in there.
 - `node` and the script are root-owned copies in `/usr/local/lib/cchan-sandbox`. **The check no longer depends on
-  `/var/lib/cchan-agents/bin`** (gap 6, #130); `config.merge.nodePath` is ignored. Without isolation it still depends on it.
+  `/var/lib/cchan-agents/bin`** (gap 6, #130); `config.merge.nodePath` is ignored.
 - The merged commit comes in on stdin from the runner. The script looks at its own isolation before any merged code runs and stops
   if it is not isolated. A pass needs exit 0 **and** a line with a random word made for this check.
 
@@ -135,6 +132,55 @@ review. `Check isolated` appears only after the script confirmed its isolation a
 
 **Time added per merge: about 5 s, more under load.** Measured with an empty npm cache: 4.6 to 5.7 s for the install, and once 10 s
 under light load. Linking the old cache took under 0.1 s.
+
+## The programs of later runs (#130)
+
+**State: built and tested without root. Closed on the server after the [steps for #130](#steps-for-the-owner-130).**
+
+**The gap, confirmed in a temporary copy of the layout:** `bin/`, `bin/node` and `bin/claude` belonged to root, but the folder above,
+`/var/lib/cchan-agents`, belongs to the agents. Writing into the programs was refused; renaming `bin` and putting another folder or a
+link there worked, and the next start ran the swapped program.
+
+**The rule now:** programs and all folders above them belong to root; agents write only in their own folder. `node` and `claude` are in
+`/usr/local/lib/cchan-sandbox/bin`, next to the merge check's script. Runs, reviews, worktree steps, merges and `server_add_repo` start
+them there by absolute path, and that folder is first on the sandbox's PATH. `setup.sh` no longer writes programs into the agents' folder.
+
+- **Until the owner has run the new `setup.sh`**, the runner still starts the old copies, so a deploy does not stop the runs, and its log
+  says `agent programs NOT protected`. Agents cannot bring that state back: they cannot remove root's files.
+- **Who updates the Claude CLI, and how:** only the owner. Update the server's own `claude`, then run `setup.sh` again (step 2). It copies
+  the new version and puts it in place with a rename. The CLI's own updater is off in the sandbox and could not write there.
+
+### Other things that runs share
+
+All runs use one Unix user, one HOME and one `CLAUDE_CONFIG_DIR`. Checked the same way:
+
+| Shared | Can an earlier run make a later one execute or obey something? | State |
+|---|---|---|
+| Settings with hooks, skills and `CLAUDE.md` in `/var/lib/cchan-agents/claude` | Yes, tried with the real CLI: a planted hook ran in the next run | **Fixed**: runs start with `--setting-sources project`, so these are not loaded |
+| `.claude/settings.json` (hooks) and `CLAUDE.md` of the reviewed branch | Yes, tried: a branch's hook ran inside its own review | **Fixed**: read-only runs, so every review, load no settings at all. Reviewers are told to read `CLAUDE.md` themselves |
+| `env` in `claude/.claude.json` | Yes, tried: the variables reach every command of a later run, also with the fix above. `PATH` was not tried | **Open** |
+| `claude/rm-guard/<id>/` | The CLI puts this folder first on the PATH of its shell commands (seen in a live run), and agents can write there: a `git` or `node` in it would come before root's. Read, not tried | **Open** |
+| `claude/shell-snapshots/`, transcripts and memory in `claude/projects/`, a `CLAUDE.md` in a folder above the worktrees | Read, not tried. Snapshots are scripts that shell commands load; the others are text a run may read as instructions | **Open** |
+| Git: `home/.gitconfig` and `repos/<repo>.git/config` and `hooks/` | Yes: git runs the hooks and commands named there, also when the runner makes a worktree (tried in a copy) | **Open**; the owner's git never reads them (gap 9) |
+| `deps/` (`node_modules`), `verify/` and `browser/`, `home/.npmrc`, `home/.npm`, `home/.m2` | Yes: code from there runs in later test runs of agents and reviewers | **Open**; the isolated merge check sees none of it |
+| `repos.json` | An agent can change where a new clone comes from | **Open**; the merge uses its own `origin` |
+| Other worktrees, and files of runs that are active at the same moment | Yes, same user (gap 3) | **Open** |
+
+**What the open rows mean:** a tricked agent can still falsify what a later agent or reviewer sees, only no longer by swapping its
+programs. The isolated merge check does not use any of this. These rows have one cause, the shared user, so patching them one by one
+would not close them. Suggested follow-up: a user, HOME and config folder per run. The login then has to come from outside the
+run (the login relay, gap 4), because all runs now share one login file that the CLI renews.
+
+### Checked, and not checked (#130)
+
+- **Checked here** (`test/sandbox-programs.test.mjs`, `test/sandbox-setup.test.mjs`): eight ways to write, delete, rename or replace a
+  program or a folder above it, in a temporary copy. Three of them work on the old layout (one of these, renaming the
+  agents' whole folder, only in the copy: on the server `/var/lib` is root's); all eight are refused on the new one. The
+  real `setup.sh` with stand-ins for the root commands: programs land in the new place, a second run replaces them, and root does nothing
+  inside the agents' folder. The real CLI with planted settings, against a local fake provider.
+- **Not checked here**, because it needs root: that the installed files and folders really belong to root (in the test a folder without
+  write permission stands in for them; step 3 checks it on the server), and a real run, review and merge from the new place (steps 4
+  and 5). The sign-in and sign-out through `cchan-sandbox-run` were not tried either.
 
 ## The login relay (#129)
 
@@ -240,7 +286,7 @@ step 8, so up to there going back is easy ("Undo").
    sudo systemctl restart cchan-login-relay; sleep 2
    sudo journalctl -u cchan-login-relay -n 5 -o cat
    curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:879/v1/messages
-   sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node $L/probe.mjs; echo "exit $?"
+   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/node $L/probe.mjs; echo "exit $?"
    sudo journalctl -u cchan-login-relay -n 40 -o cat | grep -c ' 401 '
    ```
    You see, in this order:
@@ -264,6 +310,8 @@ step 8, so up to there going back is easy ("Undo").
    sudo journalctl -u cchan-login-relay -n 5 -o cat
    ```
    The last `listening` line must end with `login present`. `MISSING OR NOT A setup-token LOGIN` means a wrong paste: repeat.
+   `read` keeps only the first line, so if the terminal broke the token over two lines, paste it again as one line; a shortened token
+   can look fine here and then fails in step 7 with `NOT_SIGNED_IN`.
 7. **Turn it on.** In `/home/ubuntu/.config/cchan-agent-runner/config.json` add `"loginRelay": true,` at the top level (next to
    `"projects"`). Then:
    ```sh
@@ -277,8 +325,7 @@ step 8, so up to there going back is easy ("Undo").
    `sudo journalctl -u cchan-login-relay -n 5 -o cat` must show `POST /v1/messages?beta=true 200`.
 8. **Sign the old sandbox login out.** Agents could have read it, so it must stop being valid. The gap is closed only after this:
    ```sh
-   sudo -u cchan-agents env -C / HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
-     /var/lib/cchan-agents/bin/claude auth logout
+   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/claude auth logout
    sudo test ! -e /var/lib/cchan-agents/claude/.credentials.json && echo "old login gone"
    ```
    You see `old login gone`. If the CLI says that Anthropic did not confirm the revocation, the old login may still work: end it at
@@ -331,6 +378,61 @@ The sandbox then holds a login that agents can read again: gap 4 is open.
   `setup-token` login (step 9). The steps were checked against the code, the deploy scripts and the installed runner unit, but
   not run as a whole.
 
+## Steps for the owner (#130)
+
+As `ubuntu` on the server, when no agent is running (`agents_status`), after this is merged and deployed. Safe on a server that is already
+set up, also with the isolated merge check on, and safe to repeat. Runs keep working before, between and after the steps.
+
+1. **Check that the new release is live:**
+   ```sh
+   ls /home/ubuntu/personal-agent/current/src/sandbox-programs.mjs
+   ```
+   You see the path. `No such file`: deploy first.
+2. **Install the programs in their new place.** This is the normal sandbox setup; it needs about 0.5 GB on `/usr/local`.
+   ```sh
+   sudo bash /home/ubuntu/personal-agent/current/ops/sandbox/setup.sh
+   ```
+   You see `cchan sandbox installed: ... programs /usr/local/lib/cchan-sandbox/bin`, and that `/var/lib/cchan-agents/bin` is no longer used.
+3. **Check it as the agents' user, and the merge check again:**
+   ```sh
+   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/verify.sh | grep -E 'root|runs|result'
+   sudo cchan-sandbox-run --merge -- /usr/local/lib/cchan-sandbox/merge-check.sh --self-check
+   ```
+   You see `ok` before each `only root can replace ...`, `... on PATH is root's` and `... runs`, then `result: PASS`, and
+   `merge check: isolation PASS`. A `FAILED` line: do not go on; undo or send it to C-chan.
+4. **Restart the runner and look at one run:**
+   ```sh
+   sudo systemctl restart cchan-agent-runner; sleep 3
+   sudo journalctl -u cchan-agent-runner --since -1min -o cat | grep -o 'merge check.*'
+   ```
+   You see `merge check isolated; agent programs protected`. Then let C-chan launch one small run and one review. Both must finish.
+5. **Look at the next merge.** Its ticket thread says `Check isolated: ...` as before.
+6. **Update the server actions helper**, only if it is installed (`ls /usr/local/sbin/cchan-server-action`). It still starts `node` from
+   the old place, as the agents' user in the sandbox. This keeps its switches, also the one for package installs:
+   ```sh
+   sudo sh /home/ubuntu/personal-agent/current/ops/server-actions/install.sh
+   ```
+7. **Later, optional: remove the old copies**, when you are sure you will not go back to a release from before #130 (it cannot start any
+   agent without them), and after step 6:
+   ```sh
+   sudo rm -r /var/lib/cchan-agents/bin
+   ```
+
+If you skip all of this, everything works as before, the log says `agent programs NOT protected`, and gap 6 stays open.
+
+To update the Claude CLI later: update the server's own `claude`, then steps 2 and 3.
+
+### Undo (#130)
+
+When no agent is running.
+
+1. Go back to the release from before #130 ([OPERATIONS.md](OPERATIONS.md#release-tool)) and run **its** `setup.sh`:
+   `sudo bash /home/ubuntu/personal-agent/current/ops/sandbox/setup.sh`. It puts the programs in the old place again, also after step 7.
+   If you did step 6, also run its `ops/server-actions/install.sh`.
+2. `sudo systemctl restart cchan-agent-runner`. One small run must finish. Gap 6 is open again.
+
+Do not remove `/usr/local/lib/cchan-sandbox/bin`: the isolated merge check needs its `node`.
+
 ## Steps for the owner (#128)
 
 As `ubuntu` on the server, when no agent is running, after this is merged and deployed. The order matters: the setting comes last.
@@ -358,7 +460,16 @@ As `ubuntu` on the server, when no agent is running, after this is merged and de
    ```
    You see npm's version and `4.39.0`.
 5. **Turn it on.** In `/home/ubuntu/.config/cchan-agent-runner/config.json`, inside `"merge"`: add `"isolated": true,` and set
-   `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]`. Then:
+   `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]` and `"testCommand": ["node", "--test"]`. An older
+   `testCommand` can name a program in the agents' folder; the isolated check hides that folder, so every merge would be refused.
+
+   A repo that needs a browser or Maven needs its own root-owned copy and settings, because the check sees neither the agents' folder
+   nor any HOME. On this server (#136) Pixel Starship uses `/usr/local/lib/cchan-merge-browser` (root-owned, Playwright 1.49.0) through
+   the variables `BROWSER_DIR` and `CHROMIUM`, and `MAVEN_OPTS=-Duser.home=/tmp/home`, so that Maven writes in the check's own HOME.
+   Variables go into that repo's `prepareCommand` and `testCommand` in `merge.repos.<repo>`, in front of the command:
+   `["env", "NAME=value", "<command>", ...]`.
+
+   Then:
    ```sh
    python3 -m json.tool /home/ubuntu/.config/cchan-agent-runner/config.json > /dev/null && echo "config ok"
    sudo systemctl restart cchan-agent-runner; sleep 3
