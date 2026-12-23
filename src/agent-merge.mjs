@@ -3,7 +3,7 @@
 // second worker:
 //   1. clone origin, fetch the reviewed branch from the sandbox clone, and refuse if its head is not the reviewed head
 //   2. merge the branch into the current origin/<base> (no fast-forward: one merge commit) and stop on a conflict
-//   3. run the full suite (`node --test`) on that merge result and stop if it fails
+//   3. run the repo's test command (default `node --test`) on that merge result and stop if it fails
 //   4. push the merge commit to origin as a plain fast-forward (never forced); if main moved meanwhile, start again
 // The result says what happened; on 'conflict' and 'tests_failed' nothing was pushed. Releasing the server (restart,
 // rollout) is not part of this: it stays with the owner.
@@ -27,6 +27,32 @@ const TAIL = 8000;
 const MISSING_DEPS = /ERR_MODULE_NOT_FOUND|Cannot find (package|module) '/;
 
 const tail = value => String(value ?? '').slice(-TAIL);
+
+// Per-repo merge settings (#116). config.merge keeps its old shape for the primary repo (personal-agent): origin, branch
+// (default main), prepareCommand, testCommand (default node --test). Any other repo needs its own entry in
+// config.merge.repos.<name> with origin, testCommand and optionally branch (default main) and prepareCommand; identity and
+// nodePath are shared from config.merge. A repo without settings of its own never falls back to the primary origin.
+// Returns { settings } or { refusal } (a readable reason).
+export const PRIMARY_REPO = 'personal-agent';
+const isCommand = value => Array.isArray(value) && value.length > 0 && value.every(word => typeof word === 'string' && word);
+export function mergeSettingsFor(merge, repo) {
+  if (!merge || typeof merge !== 'object') return { refusal: 'Merging is not enabled on this runner (config.merge).' };
+  const own = merge.repos && typeof merge.repos === 'object' && Object.hasOwn(merge.repos, repo) ? merge.repos[repo] : undefined;
+  const primary = repo === PRIMARY_REPO && !own;
+  const source = primary ? merge : own;
+  if (!source || typeof source !== 'object') {
+    return { refusal: `Merging is not set up for ${repo}: add config.merge.repos.${repo} (origin, branch, testCommand, prepareCommand) on the runner. It never falls back to the ${PRIMARY_REPO} origin.` };
+  }
+  const where = primary ? 'config.merge' : `config.merge.repos.${repo}`;
+  if (typeof source.origin !== 'string' || !source.origin.trim()) return { refusal: `Merging ${repo} has no push target (${where}.origin).` };
+  const branch = source.branch ?? 'main';
+  if (typeof branch !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(branch) || branch.includes('..')) return { refusal: `${where}.branch must be a branch name.` };
+  if (!primary && !isCommand(source.testCommand)) return { refusal: `Merging ${repo} needs its own test command (${where}.testCommand, e.g. ["make","all"]).` };
+  if (source.testCommand != null && !isCommand(source.testCommand)) return { refusal: `${where}.testCommand must be a non-empty array of strings.` };
+  if (source.prepareCommand != null && !isCommand(source.prepareCommand)) return { refusal: `${where}.prepareCommand must be a non-empty array of strings.` };
+  return { settings: { repo, origin: source.origin.trim(), branch, testCommand: source.testCommand ?? ['node', '--test'], prepareCommand: source.prepareCommand ?? null,
+    identity: source.identity ?? merge.identity, nodePath: source.nodePath ?? merge.nodePath, primary: repo === PRIMARY_REPO } };
+}
 // input: a file fed to the command's stdin. The result keeps stdout on its own too (stdout), for commands that answer.
 export function run(binary, args, { cwd, env, timeout = 120_000, input = null } = {}) {
   return new Promise(resolve => {
