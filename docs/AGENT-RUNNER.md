@@ -268,6 +268,9 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
    sudo -u cchan-agents env HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
      /var/lib/cchan-agents/bin/claude auth login
    ```
+   The aliases map to fixed model ids in `src/agent-providers.mjs`; `opus` is `claude-opus-5-6`, which needs Claude Code
+   2.1.354 or later. The sandbox runs its own copy of the CLI, so updating the server's `claude` is not enough: the owner
+   refreshes the copy with `sudo ops/sandbox/setup.sh`. Check it with `/var/lib/cchan-agents/bin/claude --version`.
 5. `sudo systemctl enable --now cchan-agent-runner` and restart the companion.
 6. Check: C-chan's `agents_status` shows the limits and `board.ok: true`.
 

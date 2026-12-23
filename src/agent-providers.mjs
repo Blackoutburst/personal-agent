@@ -21,7 +21,7 @@ export const claude = Object.freeze({
   models: Object.freeze({
     haiku: 'claude-haiku-5-5',
     sonnet: 'claude-sonnet-5-5',
-    opus: 'claude-opus-5-5',
+    opus: 'claude-opus-5-6',
     fable: 'claude-fable-5-1'
   }),
   // The sandbox is the boundary (no credentials, no other users' files, its own unit), so the agent may edit, run

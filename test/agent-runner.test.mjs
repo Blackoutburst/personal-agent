@@ -202,7 +202,7 @@ test('report parsing and the prompt (#72)', () => {
 
 test('provider interface: Claude is enabled with fixed model aliases, Codex is a reserved slot (#72)', () => {
   assert.deepEqual(Object.keys(claude.models), ['haiku', 'sonnet', 'opus', 'fable']);
-  assert.equal(resolveModel('claude', 'opus').model, 'claude-opus-5-5');
+  assert.equal(resolveModel('claude', 'opus').model, 'claude-opus-5-6');
   assert.equal(codex.available, false);
   assert.throws(() => resolveModel('codex', 'x'), e => e.code === 'PROVIDER_UNAVAILABLE');
   assert.deepEqual(claude.parseLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Edit' }] } })),

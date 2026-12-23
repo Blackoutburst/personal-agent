@@ -231,7 +231,7 @@ test('an idea from Blackout becomes tickets, gets built, reviewed and accepted w
   // The stuck ticket was escalated one model up, and delivered there.
   assert.ok(cchan.decisions.some(item => item.kind === 'escalate_model' && item.ticketNumber === ui.number && item.model === 'opus'));
   assert.deepEqual(sandbox.log.filter(item => item.ticket === ui.number && item.kind === 'work').map(item => item.model),
-    ['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5']);
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5', 'claude-opus-5-6']);
   // The return went back to the same coder, whose fix was reviewed again on the new head.
   assert.deepEqual(sandbox.log.filter(item => item.ticket === api1.number).map(item => `${item.kind}:${item.agent}`),
     ['work:coder-t101', 'review:rev-1', 'work:coder-t101', 'review:rev-1']);

@@ -227,7 +227,7 @@ test('Board reporter: a review run reads the ticket without claiming it and post
   const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, title: 'Seven', status: 'review', version: 5 } },
     reserve_execution: new Error('no runtime grant') });
   const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' });
-  const run = { id: 'v1', agent: 'rev-1', role: 'reviewer', ticketId: 'T', provider: 'claude', modelAlias: 'opus', model: 'claude-opus-5-5', maxTurns: 10,
+  const run = { id: 'v1', agent: 'rev-1', role: 'reviewer', ticketId: 'T', provider: 'claude', modelAlias: 'opus', model: 'claude-opus-5-6', maxTurns: 10,
     maxSeconds: 600, branch: 'agent/rev-1/t7', repo: 'personal-agent', turns: 0, mode: 'review', reviewBranch: 'agent/coder-1/t7', reviewHead: 'feed000000001' };
   await reporter.beginReview(run);
   await reporter.started(run);

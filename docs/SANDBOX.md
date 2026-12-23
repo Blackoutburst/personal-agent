@@ -99,3 +99,4 @@ checks that the sandbox can write its root, has no sudo, and can run node, claud
 - World-readable system config under `/etc` (for example Postfix's `main.cf`) stays visible, as on any Linux host.
   Secrets there are root-only and stay unreadable.
 - `claude` is a copy of the server's current version. Re-run `setup.sh` to update it (`DISABLE_AUTOUPDATER=1` inside).
+  Only the owner can run it. The `opus` alias (Claude Opus 5.6) needs 2.1.354 or later.
