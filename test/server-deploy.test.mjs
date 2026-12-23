@@ -407,7 +407,9 @@ exit 1
   const old = spawnSync(node, [runnerScript, 'old'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(old.status, 0, old.stderr);
   assert.ok(!existsSync(join(dataDir, 'done')), 'the old runner exited before the deploy finished');
-  const ok = await waitUntil(() => existsSync(join(dataDir, 'done')), { timeoutMs: 30_000, intervalMs: 100 });
+  // The file exists before its content is written, so wait until it holds the whole JSON, not only until it exists.
+  const doneReady = () => { try { JSON.parse(readFileSync(join(dataDir, 'done'), 'utf8')); return true; } catch { return false; } };
+  const ok = await waitUntil(doneReady, { timeoutMs: 30_000, intervalMs: 100 });
   assert.ok(ok.ok, `guard: ${existsSync(join(base, 'guard.out')) ? readFileSync(join(base, 'guard.out'), 'utf8') : 'no output'}; p2: ${existsSync(join(base, 'p2.out')) ? readFileSync(join(base, 'p2.out'), 'utf8') : 'none'}`);
   const final = JSON.parse(readFileSync(join(dataDir, 'done'), 'utf8'));
   assert.equal(final.status, 'deployed'); assert.equal(final.runner, 'healthy');
