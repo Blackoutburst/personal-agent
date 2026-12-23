@@ -702,19 +702,26 @@ class Guard:
             shutil.rmtree(self.path('failed.new'), ignore_errors=True)
         return True
 
-    def checking_space(self, state):
-        """has_space, where a closed terminal (SIGHUP) or a stop (SIGTERM) ends it like Ctrl-C, so that the caller can tidy up."""
-        def interrupt(number, _):
-            raise KeyboardInterrupt(number)
-        old = [(number, signal.signal(number, interrupt)) for number in (signal.SIGHUP, signal.SIGTERM)]
-        try:
-            return self.has_space(state)
-        finally:
-            for number, handler in old:
-                signal.signal(number, handler)
+    def hold(self):
+        """From here until release(): a closed terminal (SIGHUP), Ctrl-C (SIGINT) or a stop (SIGTERM) is only noted, and let through at one
+        safe point. A signal that was ignored at the start (nohup) stays ignored. Safe to call twice."""
+        if not getattr(self, 'held', None):
+            self.held = Held((signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+        return self.held
 
     def restore(self):
         # Waits for this process's lock and then finishes whatever is left, also when the terminal is closed.
+        # Signals are held back until the lock is gone or the restore is noted (the unit finishes it from there); then the first one is let through.
+        held = self.hold()
+        try:
+            state = self.begin()
+        finally:
+            held.release()  # a held signal ends the process here
+        if not state:
+            raise Refused('INTERRUPTED', 'Stopped before anything was changed. Run the same command again.')
+        return self.steps(state)
+
+    def begin(self):
         started, _ = self.system.systemctl('start', '--no-block', self.conf.guard)
         state, nothing = self.load(), Refused('NO_SPACE', 'The disk is full, so nothing was changed or restarted. Free some space, then run the same command again.')
         going = bool(state) and state['state'] not in FINAL
@@ -729,11 +736,15 @@ class Guard:
             away = state.get('downSince') if state and state['state'] == 'rollback_failed' and not self.system.healthy() else None
             state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': '', 'downSince': away}
         try:
-            space = self.checking_space(state)
-        except BaseException:  # Ctrl-C or a closed terminal: nothing was changed, so the lock taken above must not stay
+            space = self.has_space(state)
+        except BaseException:  # an error in the check: nothing was changed, so the lock taken above must not stay
             if not going:
                 self.attempt(self.owner, drop_lock, self.conf.release_root)
             raise
+        if self.held.got:  # the one safe point: Ctrl-C or a closed terminal until now cancels, and nothing was changed (a countdown's lock is its own)
+            if not going:
+                self.attempt(self.owner, drop_lock, self.conf.release_root)
+            return None
         if not space and not going:
             self.attempt(self.owner, drop_lock, self.conf.release_root)
             raise nothing
@@ -746,7 +757,26 @@ class Guard:
                               'started, so nothing goes on by itself. Free some space, then run the same command again.')
             raise Refused('NO_SPACE', 'The disk is full, so nothing was restarted yet. The countdown has ended. Free some space: the restore then goes on by itself, '
                           'or run the same command again.')
-        return self.steps(state)
+        return state
+
+
+class Held:
+    """Takes over some signals: they are only noted until release(), which gives the old handlers back and then lets the first noted one through
+    (the default action ends the process, Ctrl-C raises KeyboardInterrupt). A signal that is ignored stays ignored and is not taken over."""
+    def __init__(self, numbers):
+        self.old, self.got = {}, []
+        for number in numbers:
+            before = signal.getsignal(number)
+            if before != signal.SIG_IGN:
+                self.old[number] = before
+                signal.signal(number, lambda got, _: self.got.append(got))
+
+    def release(self):
+        old, self.old = self.old, {}
+        for number, before in old.items():
+            signal.signal(number, before)
+        if old and self.got:
+            signal.raise_signal(self.got[0])
 
 
 def say(text):
@@ -771,6 +801,7 @@ def main(args):
     by_hand = args in (['restore'], ['restore', 'old'])
     if by_hand:  # stops the unit first; that ends its lock
         guard.may_restore(len(args) == 2)
+        guard.hold()  # from before the first change
         guard.system.systemctl('stop', conf.guard)
     with open(guard.path('lock'), 'w') as lock:
         try:

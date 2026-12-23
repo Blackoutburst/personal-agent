@@ -1,6 +1,6 @@
 # The fake machine for test/self-restart-guard.test.mjs (#122): systemd, the companion and the clock. One scenario comes in as
 # JSON on stdin, the outcome goes out as JSON. Time only moves when the guard sleeps, so a busy server changes nothing.
-import importlib.machinery, importlib.util, json, os, sys
+import importlib.machinery, importlib.util, json, os, signal, sys
 
 loader = importlib.machinery.SourceFileLoader('guard', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'ops', 'server-actions', 'cchan-companion-restart'))
 sys.dont_write_bytecode = True
@@ -70,6 +70,64 @@ for name in ('open', 'mkdir', 'symlink'):
     needs_space(name)
 
 
+class Signalled(BaseException):
+    """A signal whose default action ends the process (a closed terminal, a stop): the process ends here."""
+
+
+def ends(number, _):
+    raise Signalled(number)
+
+
+def point(name):
+    """The step's `signals` come at this moment of a restore by hand: {at: <moment>, names: ['HUP', 'TERM', ...]}, once."""
+    plan = machine and machine.signals
+    if plan and plan['at'] == name and not plan.get('done'):
+        plan['done'] = True
+        for each in plan['names']:
+            os.kill(os.getpid(), getattr(signal, 'SIG' + each))
+
+
+def spaced(files):
+    point('check')
+    return real_take_space(files)
+
+
+def locked(*args):
+    taken = real_take_lock(*args)
+    point('lock')
+    return taken
+
+
+def unlocked(*args):
+    dropped = real_drop_lock(*args)
+    point('unlocked')
+    return dropped
+
+
+real_save, real_steps = guard.Guard.save, guard.Guard.steps
+
+
+def saved(self, state, /, **changes):
+    noting = changes.get('state') == 'rolling_back'
+    if noting:
+        point('after_check')
+    kept = real_save(self, state, **changes)
+    if noting:
+        point('noted')
+    return kept
+
+
+def stepped(self, state):
+    point('released')
+    if machine.signals:
+        machine.signals['done'] = True  # the later lock drops are the restore's own end
+    return real_steps(self, state)
+
+
+real_take_lock, real_drop_lock = guard.take_lock, guard.drop_lock
+guard.take_space, guard.take_lock, guard.drop_lock, guard.Guard.save, guard.Guard.steps = spaced, locked, unlocked, saved, stepped
+
+
 class Cut(BaseException):
     """The guard's process ends here: killed, or the server went down."""
 
@@ -78,7 +136,7 @@ class Fake:
     def __init__(self, conf, plan):
         self.conf, self.plan, self.clock, self.boots, self.run, self.calls = conf, plan, 1000.0, 1, 1, []
         self.running, self.events, self.codes, self.start = True, [], [], self.time()
-        self.fault, self.room = None, 0
+        self.fault, self.room, self.signals = None, 0, None
         self.stamp()
 
     def time(self):
@@ -111,6 +169,8 @@ class Fake:
 
     def systemctl(self, *args):
         self.calls.append(' '.join(args))
+        if args[0] == 'start':
+            point('before_lock')
         if args[0] == 'restart':
             if self.plan.get('restart_fails', 0) > 0:
                 self.plan['restart_fails'] -= 1
@@ -212,12 +272,20 @@ def main():
                     def interrupted(files):
                         raise KeyboardInterrupt()
                     guard.take_space = interrupted
+                machine.signals = step.get('signals') and dict(step['signals'])
+                for number in (signal.SIGHUP, signal.SIGTERM):  # what the default does: the process ends. `ignored`: as under nohup.
+                    signal.signal(number, signal.SIG_IGN if signal.Signals(number).name[3:] in step.get('ignored', []) else ends)
                 try:
                     watched.restore()
                 except KeyboardInterrupt:
                     result['interrupted'] = True
+                except Signalled as error:
+                    result['signalled'] = signal.Signals(error.args[0]).name
                 finally:
-                    guard.take_space = real_take_space
+                    guard.take_space = spaced
+                    machine.signals = None
+                    for number in (signal.SIGHUP, signal.SIGTERM):
+                        signal.signal(number, signal.SIG_DFL)
             elif step['do'] == 'deploy':  # another release, started by the release tool or by hand
                 link = os.path.join(conf.release_root, 'current')
                 os.unlink(link)
@@ -229,7 +297,7 @@ def main():
         except guard.Refused as error:
             result['refused'], result['message'] = error.code, str(error)
         state = watched.load() or {}
-        result.update(state=state.get('state'), reason=state.get('reason'), restarts=machine.calls.count('restart ' + conf.unit), calls=machine.calls,
+        result.update(lock=os.path.lexists(os.path.join(conf.release_root, '.release-lock')), state=state.get('state'), reason=state.get('reason'), restarts=machine.calls.count('restart ' + conf.unit), calls=machine.calls,
                       waited=machine.clock - getattr(machine, 'since', machine.clock), config=machine.files(), codes=list(machine.codes))
         out.append(result)
     print(json.dumps(out))

@@ -305,6 +305,53 @@ test('restore by hand interrupted during the space check: nothing is changed and
   assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD]); assert.ok(!existsSync(c.p.lock));
 });
 
+// Signals during a restore by hand (#137): held from before the first change; before the check is over they cancel (no change, no lock), after that
+// the restore is noted and the unit finishes it. Either way no lock is left without an owner. Each moment is a point in the real code, see `point` in the fixture.
+const CANCELS = ['before_lock', 'lock', 'check'], NOTED = ['after_check', 'noted', 'released'];
+const SETS = [['HUP'], ['TERM'], ['INT'], ['HUP', 'HUP'], ['HUP', 'TERM'], ['TERM', 'INT'], ['INT', 'HUP']];
+function signalled(t, at, names, extra = {}, count = 1) {
+  const m = machine(t); m.run(arm({ at: [confirm()] }));
+  return { m, steps: m.run({ do: 'restore', old: true, signals: { at, names }, edit: { [m.p.owners]: BAD }, ...extra }, { do: 'restore', old: true }).slice(0, 2) };
+}
+
+test('restore by hand, SIGHUP, SIGTERM, Ctrl-C and pairs of them at every moment: cancelled with nothing changed, or noted and finished; never a stale lock', t => {
+  for (const at of [...CANCELS, ...NOTED]) for (const names of SETS) {
+    const label = `${at} ${names}`, { m, steps: [r, again] } = signalled(t, at, names);
+    assert.equal(names[0] === 'INT' ? r.interrupted : r.signalled, names[0] === 'INT' ? true : 'SIG' + names[0], label); // the first signal decides how the process ends
+    if (CANCELS.includes(at)) {
+      assert.deepEqual([r.state, r.restarts, r.calls.filter(call => call === `restart ${UNIT}`).length], ['confirmed', 0, 0], label);
+      assert.deepEqual([again.refused, again.state, again.config], [undefined, 'rolled_back', GOOD], `${label}: the next try is not answered with RELEASE_RUNNING`);
+    } else {
+      assert.deepEqual([r.state, r.lock], ['rolling_back', true], `${label}: noted, and the lock is the restore's until it ends`);
+      assert.deepEqual([again.refused, again.state, again.config], [undefined, 'rolled_back', GOOD], `${label}: the same command goes on with it`);
+    }
+    assert.ok(!existsSync(m.p.lock), `${label}: no lock at the end`);
+  }
+});
+
+test('restore by hand: a signal after the space check refused leaves no lock, and during a countdown it leaves the countdown\'s own', t => {
+  const hit = [];
+  for (let room = 0; room < 14; room++) for (const names of [['HUP'], ['TERM', 'HUP']]) {
+    const m = machine(t), r = m.run(arm({ at: [confirm()] }), { do: 'restore', old: true, fault: 'disk', room, plan: { at: [fault(null, 60, 1)] }, signals: { at: 'unlocked', names }, edit: { [m.p.owners]: BAD } })[1];
+    if (r.signalled) hit.push(room);
+    assert.ok(!existsSync(m.p.lock), `room ${room}: no lock`); if (r.signalled) assert.deepEqual([r.state, r.config], ['confirmed', BAD], `room ${room}: nothing changed`);
+  }
+  assert.ok(hit.length > 0, 'the moment after a refused check was reached');
+  for (const at of ['before_lock', 'check']) { // a countdown takes no lock of its own
+    const c = machine(t), [, , cut, end] = c.run(...broken(c.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', signals: { at, names: ['HUP', 'TERM'] } }, { do: 'drive' });
+    assert.deepEqual([cut.signalled, cut.state, cut.restarts], ['SIGHUP', 'waiting', 0], at); assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD], at); assert.ok(!existsSync(c.p.lock));
+  }
+});
+
+test('restore by hand under nohup: a signal that was ignored at the start stays ignored', t => {
+  for (const at of [...CANCELS, ...NOTED]) {
+    const { m, steps: [r] } = signalled(t, at, ['HUP'], { ignored: ['HUP'] });
+    assert.deepEqual([r.signalled, r.interrupted, r.state, r.config], [undefined, undefined, 'rolled_back', GOOD], at); assert.ok(!existsSync(m.p.lock));
+  }
+  // Ignoring one does not ignore the other.
+  const { steps: [r] } = signalled(t, 'check', ['HUP', 'TERM'], { ignored: ['HUP'] }); assert.deepEqual([r.signalled, r.state], ['SIGTERM', 'confirmed']);
+});
+
 test('restore by hand while the state is armed: the saved state comes back, one restart, no lock left', t => {
   const m = machine(t), busy = join(m.p.data, 'companion-activity.json'); // a running turn keeps the restart waiting
   const [, armed, done] = m.run(arm({ at: [confirm()] }), arm({ at: [{ do: 'kill_guard', after: 0, run: 2 }], stays_stopped: true }, { later: 11 * MINUTE, edit: { [m.p.owners]: BAD, [busy]: JSON.stringify({ busy: 1, pid: process.pid }) } }), { do: 'restore' });
