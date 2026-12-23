@@ -135,6 +135,32 @@ the run fails with `POLICY`, whatever the agent reported.
   thread says why, and the Manager line is `merge_failed`. Retrying after an interruption is safe: a head that is
   already part of `main` is reported as merged.
 
+**Other repos (#116).** The top-level `config.merge` (`origin`, `prepareCommand`, `testCommand`, optional `branch`, default
+`main`) is the settings of `personal-agent` and works unchanged. Every other repo needs its own entry,
+`config.merge.repos.<repo>`: `origin` (required), `testCommand` (required; no `node --test` default for another repo),
+`branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity` and `nodePath` are shared from
+`config.merge`. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
+`personal-agent` origin. The merge, the push and the `base` of its work and review launches use that repo's target branch
+(an explicit `base` on a work launch still wins); `main` is not touched when another branch is configured. The server
+deploy and the desktop release after a merge only ever run for `personal-agent`.
+
+**Add a repo (example: uhcos, UnholyC OS, on branch `dev`).** The owner runs these once; agents never get GitHub credentials.
+
+1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)): add `"uhcos": "https://github.com/Blackoutburst/uhcos.git"` to
+   `/var/lib/cchan-agents/repos.json` (keep the `personal-agent` and `agent-board` entries), then
+   then clone it with the `sync --repo uhcos` command from SANDBOX.md.
+2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/dev` from a clone of uhcos,
+   then fetch it into the sandbox clone (`sudo -u cchan-agents git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`).
+3. Install what its build and tests need for the sandbox user, system-wide, as root (it has no sudo and no writable
+   system): `sudo apt-get install -y build-essential make nasm xorriso mtools grub-pc-bin grub-common qemu-system-x86 qemu-utils`
+   (adjust to uhcos' own README; QEMU is for its boot tests).
+4. Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
+   `"merge": { ..., "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "dev", "testCommand": ["make", "test"] } } }`.
+   Add `"prepareCommand": [...]` only if the repo needs a step before its tests.
+5. Restart the runner (`sudo systemctl restart cchan-agent-runner`), then check with a work launch on `uhcos`: its
+   worktree should be based on `origin/dev`.
+6. Make sure the agents' roster entries allow the repo (merger and coders have no repo limit by default).
+
 `config.merge` (see `ops/agent-runner/config.example.json`): `identity`, `nodePath` (optional; the node binary that runs a leading `node` in `prepareCommand`/`testCommand`. Default: `/var/lib/cchan-agents/bin/node` (the root-owned node that is also first on the sandbox PATH), passed as an explicit argv word through `cchan-sandbox-run`, so a bare `node` is never used, and `null`/empty in the config means the default, not bare `node` (#92). It must be visible inside the sandbox: `ops/sandbox/properties` hides `/opt` (and the rest of `/var/lib` except the bound `/var/lib/cchan-agents`), so the runner's own `process.execPath` under `/opt/...` does not work there; a custom path must live under `/var/lib/cchan-agents` and be executable by the sandbox user. Before any step the merge runs `node --version` in the test copy and refuses with a readable `MERGE_ERROR` naming the version found if it is older than `package.json` `engines.node`, or cannot be run), `testCommand` (default `["node","--test"]`),
 `prepareCommand` (runs before the tests; the example config uses `["node","ops/sandbox/install-deps.mjs"]` to link
 `node_modules`; its failure is `MERGE_ERROR`, not a test failure. Without it, a test run that cannot start because
