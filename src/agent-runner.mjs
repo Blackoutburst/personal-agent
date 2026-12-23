@@ -362,6 +362,7 @@ export class AgentRunner extends EventEmitter {
     try { ({ review } = checkReview(this.#state.runs, { ticketId, reviewRunId: decision.reviewRunId, verdict: 'approve' })); }
     catch (error) { if (error instanceof ManagerError) throw new AgentRunnerError(error.code, error.message); throw error; }
     if (!review.reviewHead) throw new AgentRunnerError('STALE_REVIEW', `Review ${review.id} recorded no head commit; review the current work again.`);
+    if (review.repo !== repo) throw new AgentRunnerError('INVALID', `Review ${review.id} was for ${review.repo}, not ${repo}; review the ${repo} work first.`);
     if (review.reviewBranch !== branch) throw new AgentRunnerError('INVALID', `${branch} is not the reviewed branch (${review.reviewBranch}).`);
     if (this.#state.runs.some(run => run.ticketId === ticketId && run.mode === 'merge' && run.state === 'succeeded' && run.mergeHead === review.reviewHead)) {
       throw new AgentRunnerError('ALREADY_MERGED', 'This reviewed head was already merged.');

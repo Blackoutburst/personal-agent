@@ -38,10 +38,13 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
    (keep the existing entries; the file replaces the defaults). Public HTTPS URLs only; the sandbox holds no credentials.
 2. Clone it: `sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs sync --repo uhcos` (creates `repos/uhcos.git`; a work launch would also do it).
 3. Install the repo's build tools for everyone, as root, since the sandbox user has no sudo and a read-only system. For
-   uhcos: `sudo apt-get install -y build-essential make nasm xorriso mtools grub-pc-bin grub-common qemu-system-x86 qemu-utils`
-   (check its README for the exact list). QEMU runs inside the sandbox (no KVM needed: tests run under TCG, slower).
+   uhcos (network branch): `sudo apt-get install -y build-essential make nasm clang lld xorriso mtools gdisk curl git qemu-system-x86`
+   (the reason for each package is in [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos"). QEMU runs inside the sandbox
+   (no KVM needed: it runs under TCG, slower); `make all` itself does not start it.
+   uhcos also needs the separate `unholyc` tool on the sandbox PATH. The sandbox hides `/home` and `/opt`, so install it
+   system-wide, not under a home directory: the steps are in AGENT-RUNNER.md, step 5.
 4. Set its merge target in the runner config (`config.merge.repos.uhcos`): see
-   [AGENT-RUNNER.md](AGENT-RUNNER.md#other-repos-116).
+   [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos".
 
 ## How to run something in it
 

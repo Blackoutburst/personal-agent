@@ -37,7 +37,7 @@ export const PRIMARY_REPO = 'personal-agent';
 const isCommand = value => Array.isArray(value) && value.length > 0 && value.every(word => typeof word === 'string' && word);
 export function mergeSettingsFor(merge, repo) {
   if (!merge || typeof merge !== 'object') return { refusal: 'Merging is not enabled on this runner (config.merge).' };
-  const own = merge.repos && typeof merge.repos === 'object' ? merge.repos[repo] : undefined;
+  const own = merge.repos && typeof merge.repos === 'object' && Object.hasOwn(merge.repos, repo) ? merge.repos[repo] : undefined;
   const primary = repo === PRIMARY_REPO && !own;
   const source = primary ? merge : own;
   if (!source || typeof source !== 'object') {
@@ -47,7 +47,7 @@ export function mergeSettingsFor(merge, repo) {
   if (typeof source.origin !== 'string' || !source.origin.trim()) return { refusal: `Merging ${repo} has no push target (${where}.origin).` };
   const branch = source.branch ?? 'main';
   if (typeof branch !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(branch) || branch.includes('..')) return { refusal: `${where}.branch must be a branch name.` };
-  if (!primary && !isCommand(source.testCommand)) return { refusal: `Merging ${repo} needs its own test command (${where}.testCommand, e.g. ["make","test"]).` };
+  if (!primary && !isCommand(source.testCommand)) return { refusal: `Merging ${repo} needs its own test command (${where}.testCommand, e.g. ["make","all"]).` };
   if (source.testCommand != null && !isCommand(source.testCommand)) return { refusal: `${where}.testCommand must be a non-empty array of strings.` };
   if (source.prepareCommand != null && !isCommand(source.prepareCommand)) return { refusal: `${where}.prepareCommand must be a non-empty array of strings.` };
   return { settings: { repo, origin: source.origin.trim(), branch, testCommand: source.testCommand ?? ['node', '--test'], prepareCommand: source.prepareCommand ?? null,
