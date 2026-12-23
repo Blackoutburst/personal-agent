@@ -340,6 +340,12 @@ test('the store is only objects and refs: links in it are refused, work from an 
   rmSync(join(store, 'objects'), { recursive: true }); renameSync(away, join(store, 'objects'));
   assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next); step('remove', 'u'); assert.equal(resume('v', next).head, next);
 
+  // An index without its pack in the store: the pack is written again.
+  const packs = join(store, 'objects', 'pack'), lone = readdirSync(packs), third = w.git(join(w.root, 'runs', 'v.git'), 'commit-tree', '-p', next, '-m', 'THIRD', 'HEAD^{tree}');
+  w.git(join(w.root, 'runs', 'v.git'), 'update-ref', `refs/heads/${branch}`, third); assert.equal(step('save', 'v', 'demo', w.origin, branch).head, third);
+  const [pack] = readdirSync(packs).filter(name => !lone.includes(name) && name.endsWith('.pack')); rmSync(join(packs, pack)); writeFileSync(join(store, 'refs', 'heads', branch), next + '\n'); // so the same pack is made again
+  assert.equal(step('save', 'v', 'demo', w.origin, branch).head, third); assert.ok(existsSync(join(packs, pack))); assert.equal(w.git(store, 'log', '-1', '--format=%s', branch), 'THIRD');
+
   // One damaged file of an earlier commit, which a fetch of the new commit alone does not notice: the run's work is not deleted when it cannot be read back.
   const again = join(w.root, 'runs', 'v.git'), last = w.git(again, 'commit-tree', '-p', next, '-m', 'LAST', 'HEAD^{tree}'); w.git(again, 'update-ref', `refs/heads/${branch}`, last);
   renameSync(join(store, 'objects', 'pack'), away); mkdirSync(join(store, 'objects', 'pack'));

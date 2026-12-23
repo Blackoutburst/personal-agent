@@ -34,7 +34,8 @@ fresh() { git init --quiet --bare --template= "$1" && clean "$1" "$2" "$3"; } # 
 fetch() { local into=$1; shift; git --git-dir="$into" -c fetch.unpackLimit=1 fetch --quiet --no-tags --no-write-fetch-head "$@" >&2; }
 at() { git --git-dir="$1" rev-parse --verify --quiet "refs/heads/$2^{commit}"; }
 # What somebody left in a repository, as data: a new repository with copies of its objects and its agent and origin refs, and nothing
-# else. Fails when something in there is not a real file or folder. A ref without its commit is left out: it would stop every fetch. Refs first: then the objects of each of them are there too.
+# else. Fails when something in there is not a real file or folder. A ref without its commit is left out: it would stop every fetch.
+# Refs first: then the objects of each of them are there too.
 view() { # repository, new folder
   local ref='refs/(heads/agent|remotes/origin)(/[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)*)+' object='[.]/([0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}[.](pack|idx))'
   [ ! -L "$1" ] && [ -d "$1/objects" ] && [ -z "$(find "$1/objects" "$1/refs" "$1/packed-refs" ! -type f ! -type d -print -quit 2>/dev/null)" ] && fresh "$2" true /nonexistent || return 1
@@ -59,7 +60,7 @@ packs() ( # those V has and the store has not; the index last, as git does it
   cd "$V/objects/pack" || exit 1
   for idx in pack-*.idx; do
     pack=$(basename "$idx" .idx).pack
-    [ ! -f "$pack" ] || [ -f "$store/objects/pack/$idx" ] || { give "$PWD/$pack" "objects/pack/$pack" && give "$PWD/$idx" "objects/pack/$idx"; } || exit 1
+    [ ! -f "$pack" ] || { [ -f "$store/objects/pack/$pack" ] && [ -f "$store/objects/pack/$idx" ]; } || { give "$PWD/$pack" "objects/pack/$pack" && give "$PWD/$idx" "objects/pack/$idx"; } || exit 1
   done
 )
 setref() { printf '%s\n' "$2" > "$T/ref" && give "$T/ref" "$1"; } # ref, commit: only after packs
