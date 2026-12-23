@@ -28,9 +28,11 @@ function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
 }
 
 export class SandboxOps {
-  #exec; #spawn; #sudo; #root; #program;
-  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram } = {}) {
+  #exec; #spawn; #sudo; #root; #program; #tmpTries; #tmpWait;
+  // tmpTries, tmpWait (ms): how long to wait for systemd to delete a unit's /tmp; the tests use small ones.
+  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram, tmpTries = 50, tmpWait = 200 } = {}) {
     this.#exec = execImpl; this.#spawn = spawnImpl; this.#sudo = sudo; this.#root = root; this.#program = program;
+    this.#tmpTries = tmpTries; this.#tmpWait = tmpWait;
   }
 
   async #worktree(args) {
@@ -94,13 +96,13 @@ export class SandboxOps {
   }
 
   // systemd deletes a unit's /tmp in the background when the unit ends, however it ended. Looks for the folder's name only. The
-  // runner has a private /tmp of its own, so it looks through PID 1's root, which needs sudo. If it cannot look, it is not confirmed.
+  // runner has a private /tmp of its own, so it looks through PID 1's root, which needs sudo. A failed look is tried again; if none works, it is not confirmed.
   async #tmpGone(unit) {
-    for (let tries = 0; tries < 50; tries++) {
+    for (let tries = 0; tries < this.#tmpTries; tries++) {
+      if (tries) await new Promise(resolve => setTimeout(resolve, this.#tmpWait));
       const left = await run(this.#exec, this.#sudo, ['-n', '/usr/bin/find', '/proc/1/root/tmp', '/proc/1/root/var/tmp', '-maxdepth', '1',
-        '-name', `systemd-private-*-${unit}.service-*`], { timeout: 10_000 });
-      if (!left.trim()) return true;
-      await new Promise(resolve => setTimeout(resolve, 200));
+        '-name', `systemd-private-*-${unit}.service-*`], { timeout: 10_000 }).catch(() => null);
+      if (left !== null && !left.trim()) return true;
     }
     return false;
   }

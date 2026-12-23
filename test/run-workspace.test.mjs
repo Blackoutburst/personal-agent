@@ -36,7 +36,7 @@ child.on('exit', code => { clearTimeout(timer); try { process.kill(-child.pid, '
 `;
 
 // answer(body): a shell command to run, or the final text. Called for every model request.
-async function world(t, { deadline = null, keep = false } = {}) {
+async function world(t, { deadline = null, keep = false, ops: options = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'run-141-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { dir, root: join(dir, 'agents'), units: join(dir, 'units'), calls: join(dir, 'calls'), origin: join(dir, 'origin'), deadline, keep, seen: [], script: {}, logs: [] };
   for (const path of [w.root, w.units, w.origin, ...['home', 'claude', 'repos', 'worktrees'].map(name => join(w.root, name))]) mkdirSync(path);
@@ -63,7 +63,7 @@ async function world(t, { deadline = null, keep = false } = {}) {
   const sudo = join(dir, 'sudo');
   const settings = JSON.stringify({ calls: w.calls, units: w.units, root: w.root, url: w.url, deadline, keep });
   writeFileSync(join(dir, 'wrapper.cjs'), WRAPPER); writeFileSync(sudo, `#!/bin/sh\nW141='${settings}' exec '${process.execPath}' '${join(dir, 'wrapper.cjs')}' "$@"\n`, { mode: 0o755 });
-  const ops = new SandboxOps({ sudo, root: w.root }), numbers = new Map();
+  const ops = new SandboxOps({ sudo, root: w.root, ...options }), numbers = new Map();
   ops.unitActive = async unit => existsSync(join(w.units, unit + '.pid')); // systemctl is-active, without sudo
   const ticket = run => { if (!numbers.has(run.ticketId)) numbers.set(run.ticketId, numbers.size + 1); return { number: numbers.get(run.ticketId), title: 'T', description: 'd', acceptanceCriteria: 'a' }; };
   const reporter = { begin: async run => ticket(run), beginReview: async run => ticket(run), started: async () => {}, heartbeat: async () => null, finish: async () => {} };
@@ -148,9 +148,19 @@ test('cleanup after a stop, a timeout and a runner restart: the folders are gone
   }));
 });
 
-test('cleanup is not confirmed while the unit\'s /tmp is still there (#141)', { ...cli, timeout: 60_000 }, async t => {
-  const w = await world(t, { keep: true }), run = await w.end(w.launch('a', 'T', {}));
+test('cleanup is not confirmed while the unit\'s /tmp is still there (#141)', cli, async t => {
+  const w = await world(t, { keep: true, ops: { tmpTries: 3, tmpWait: 1 } }), run = await w.end(w.launch('a', 'T', {}));
   assert.equal(run.state, 'succeeded'); assert.deepEqual(run.cleanup, { unitGone: true, worktreeRemoved: false });
+});
+
+test('one failed look for the unit\'s /tmp is tried again; if no look works, cleanup is not confirmed (#141)', async () => {
+  const removal = async fails => {
+    let looks = 0;
+    const execImpl = (binary, args, options, done) => { if (!args.includes('/usr/bin/find')) return done(null, '{"ok":true,"removed":true}\n', ''); return ++looks <= fails ? done(new Error('find failed'), '', '') : done(null, '', ''); };
+    const { removed } = await new SandboxOps({ execImpl, tmpTries: 3, tmpWait: 1 }).removeWorktree({ unit: 'cchan-agent-a', repo: 'personal-agent', agent: 'a', ticket: '1' });
+    return [removed, looks];
+  };
+  assert.deepEqual(await removal(1), [true, 2]); assert.deepEqual(await removal(9), [false, 3]);
 });
 
 test('a runner restart while a run is being prepared cleans up too, and a refused start says why (#141)', async t => {
