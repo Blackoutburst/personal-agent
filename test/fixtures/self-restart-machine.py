@@ -21,6 +21,9 @@ def write_file(path, *args):
         raise OSError(guard.errno.ENOSPC, 'full')
     if machine and machine.fault == 'broken' and path.endswith('state.json'):
         raise OSError(guard.errno.EIO, 'broken')
+    if machine and path.endswith(machine.plan.get('kill_arm_at', '-')):
+        del machine.plan['kill_arm_at']
+        raise Cut()
     if machine and path.endswith('status.json') and guard.FINAL.count(json.loads(guard.base64.b64decode(args[0]))['state']):
         if machine.plan.get('final_status_fails', 0) > 0:
             machine.plan['final_status_fails'] -= 1
@@ -147,7 +150,12 @@ def main():
         result = {}
         try:
             if step['do'] == 'arm':
-                watched.arm(step.get('seconds', 180), JOB % format(number, 'x'))
+                try:
+                    watched.arm(step.get('seconds', 180), JOB % format(number, 'x'))
+                except Cut:
+                    result['killed'] = True
+                    if not any(call.startswith('start') for call in machine.calls):
+                        raise SystemExit('killed with no unit to tidy up')
                 machine.fault = 'full' if machine.plan.get('full_when_armed') else None
                 for path, text in step.get('edit_after_arm', {}).items():
                     write(path, text)

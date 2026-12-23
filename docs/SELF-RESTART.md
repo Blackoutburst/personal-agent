@@ -56,7 +56,8 @@ Often the configuration was edited just before the restart. Copying it at that m
 
 1. Checks: no other restart, at least 10 minutes since the last one ended, the companion is running, no release in progress. The
    release tool's own lock (`~/personal-agent/.release-lock`) is taken until the end, so a deploy in between fails with `LOCKED` and has to be repeated.
-2. The state is saved, the code and `state.json` are written, the guard's unit is started. **Armed.**
+2. The guard's unit is started; it waits for the arming process to end. The state is saved, the code and `state.json` are written.
+   **Armed.** If the arming process is killed in between, the unit calls the restart off and gives the release lock back.
 3. The companion holds new messages: they are stored and wait. The guard waits at most 2 minutes until no turn is running
    (C-chan's own turn has to end too). Otherwise nothing is restarted (`TURN_RUNNING`).
 4. `daemon-reload`, restart. The countdown starts: 180 seconds, or `confirmSeconds` from 60 to 600.

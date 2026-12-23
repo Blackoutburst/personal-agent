@@ -148,6 +148,16 @@ test('the final result reaches the companion: its write failed, or the guard was
   }
 });
 
+test('arm is killed: the unit, started before anything is taken, gives the lock back; the next restart is possible at once', t => {
+  for (const at of ['manifest.json', 'wake.json']) {
+    const m = machine(t), [r, next] = m.run(arm({ kill_arm_at: at }), arm({ at: [confirm()] }));
+    assert.deepEqual([r.killed, r.state, r.reason, r.restarts], [true, 'refused', 'NOT_STARTED', 0], at); assert.equal(next.state, 'confirmed');
+    assert.ok(!existsSync(m.p.lock)); assert.equal(m.share('wake.json'), null);
+  }
+  // Killed as its last step: everything is stored and the unit is there, so the restart simply goes on.
+  const m = machine(t), [r] = m.run(arm({ kill_arm_at: 'status.json', at: [confirm()] })); assert.deepEqual([r.killed, r.state], [true, 'confirmed']);
+});
+
 test('a full disk before the restart: nothing is restarted', t => {
   const m = machine(t), [, r] = m.run(arm({ at: [confirm()] }), arm({ full_when_armed: true }, { later: 11 * MINUTE }));
   assert.deepEqual([r.state, r.reason, r.restarts], ['refused', 'FILES', 0]); assert.ok(!existsSync(m.p.lock));
@@ -174,7 +184,7 @@ test('a rollback that fails stops there: not healthy, not startable, or a damage
 
 test('which state is the working one: an edit without a known good copy is refused by name, before anything happens', t => {
   const { p, run } = machine(t), [r] = run(arm({}, { edit: { [p.owners]: BAD } }));
-  assert.equal(r.refused, 'NO_WORKING_STATE'); assert.match(r.message, /owners\.json/); assert.ok(!r.message.includes('secret')); assert.deepEqual(r.calls, []); assert.ok(!existsSync(p.lock));
+  assert.equal(r.refused, 'NO_WORKING_STATE'); assert.match(r.message, /owners\.json/); assert.ok(!r.message.includes('secret')); assert.equal(r.restarts, 0); assert.equal(r.state, null, 'no trace of the refused one'); assert.ok(!existsSync(p.lock));
   // After a rollback the running process belongs to the saved state again, so the next edit is covered too.
   const m = machine(t), steps = m.run(...broken(m.p, {}), arm({}, { later: 11 * MINUTE, edit: { [m.p.owners]: BAD } }));
   assert.deepEqual(steps.map(step => step.state), ['confirmed', 'rolled_back', 'rolled_back']); assert.equal(steps[2].config, GOOD);

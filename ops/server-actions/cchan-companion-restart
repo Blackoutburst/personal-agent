@@ -432,9 +432,14 @@ class Guard:
         service = system.service()
         if not service['active'] or not service['invocation']:
             raise Refused('NOT_RUNNING', 'The companion is not running normally.')
+        # The unit first: it waits for this process's lock. If this process is killed below, the unit finds the state and tidies up.
+        if not system.systemctl('start', '--no-block', conf.guard)[0]:
+            raise Refused('NOT_STARTED', 'The countdown could not be started, so nothing was restarted.')
         if not self.owner(take_lock, conf.release_root):
             raise Refused('RELEASE_RUNNING', 'A release is in progress, or its lock was left behind.')
         try:
+            started = {'id': job, 'seconds': seconds, 'boot': system.boot(), 'lastEnd': ended or None}
+            store(self.path('state.json'), {**started, 'state': 'arming'})
             now, saved = self.current(), self.manifest()
             changed = self.changed(now, service['started'])
             if not changed:
@@ -446,15 +451,18 @@ class Guard:
             for name in ('confirm.json', 'report.json'):
                 self.share(name, None)
             self.share('wake.json', {'id': job, 'code': code})
-            self.save({'id': job, 'seconds': seconds, 'code': hashlib.sha256(code.encode()).hexdigest(), 'boot': system.boot(),
-                       'before': service['invocation'], 'idleUntil': system.now() + conf.idle_wait, 'lastEnd': ended or None}, state='armed')
-        except BaseException:
-            self.owner(drop_lock, conf.release_root)
-            raise
-        started, _ = system.systemctl('start', '--no-block', conf.guard)
-        if not started:
-            self.end(self.load(), 'refused', 'NOT_STARTED')
-            raise Refused('NOT_STARTED', 'The countdown could not be started, so nothing was restarted.')
+            if not self.save({**started, 'code': hashlib.sha256(code.encode()).hexdigest(), 'before': service['invocation'],
+                              'idleUntil': system.now() + conf.idle_wait}, state='armed'):
+                raise Refused('FILES', 'The restart could not be stored, so nothing was restarted.')
+        except (Refused, OSError) as error:  # as if nothing had been asked
+            for name in ('wake.json', 'status.json'):  # the unit writes the status of the last restart again
+                self.attempt(self.share, name, None)
+            self.attempt(self.owner, drop_lock, conf.release_root)
+            if last:
+                self.attempt(store, self.path('state.json'), last)
+            else:
+                self.attempt(os.unlink, self.path('state.json'))
+            raise error if isinstance(error, Refused) else Refused('FILES', 'Nothing was restarted: %s.' % type(error).__name__)
 
     # ---------- Drive ----------
 
@@ -485,11 +493,14 @@ class Guard:
 
     def steps(self, state):
         self.resumed = state['state']
-        steps = {'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'confirming': self.confirmed,
+        steps = {'arming': self.not_armed, 'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'confirming': self.confirmed,
                  'rolling_back': self.roll_back, 'checking': self.check}
         while state['state'] not in FINAL:
             steps[state['state']](state)
         return state['state']
+
+    def not_armed(self, state):
+        return self.end(state, 'refused', 'NOT_STARTED')
 
     def after_reboot(self, state):
         boot = self.system.boot()
@@ -598,7 +609,7 @@ class Guard:
     def fits(self, manifest):
         """Whether saved/ is about now: a restart in progress or just failed, the running process, or exactly what is on disk."""
         state = self.load()
-        if state and state['state'] not in FINAL:
+        if state and state['state'] not in FINAL + ('arming',):
             return True
         if manifest['invocation'] and manifest['invocation'] == self.system.service()['invocation']:
             return True
