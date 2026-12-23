@@ -80,7 +80,7 @@ installed package, it is refused; the owner does that one.
 Nothing connects the unit to the runner, so an install goes on when the runner stops or restarts. The unit writes its result to
 `/var/lib/cchan-server-actions/package.json` (root-owned, the last install only) with the id of the runner's record; the runner,
 or the one started after it, reads it from there. While the unit runs, every other change is refused with `BUSY`. If the unit is gone
-without a result (a reboot, for example), the action ends as `INTERRUPTED`.
+without a result (a reboot, for example), the action ends as `INTERRUPTED` (see [Recovery](#recovery-blackout)).
 
 The result lists every added package and every new service, socket or timer. What to know:
 
@@ -105,7 +105,7 @@ Two files in `~/personal-agent-data/agent-runner/`, both with time, input, origi
 
 - `server-actions.json`: every change that reached the helper. Nothing is ever dropped from it, because it is also what makes a
   `requestId` run only once and what says that an action is still running. If it is damaged, all tools answer `LOG_UNREADABLE` until
-  the owner has looked at it. Removing it makes every old `requestId` usable again.
+  the owner has looked at it (see [Recovery](#recovery-blackout)). Removing it makes every old `requestId` usable again.
 - `server-actions-reads.json`: log reads and refusals by the runner, the last 500.
 
 The Ops app shows the last 50 of each in one list by time, under "Actions serveur" (web; the Android tab does not show them
@@ -136,6 +136,48 @@ after a merge that changes `ops/server-actions/`; the deploy does not do or anno
 The tests use fake `systemd-run`, `apt-get` and `systemctl`. After the install, once: ask C-chan for a small package that is not
 installed yet, run `sudo systemctl restart cchan-agent-runner` while it installs, and check that Ops shows the install as done and
 `dpkg --audit` prints nothing.
+
+## Recovery (Blackout)
+
+**An install never reports a result.** Look first whether it still runs:
+
+```sh
+systemctl status cchan-server-package
+sudo tail -n 50 /var/log/apt/term.log                 # what apt and the install scripts printed
+```
+
+- **It is still active.** Every other change answers `BUSY` until it ends; there is no time limit. If apt or an install script
+  really hangs, `sudo systemctl stop cchan-server-package` ends it. That can cut dpkg off halfway, so do the next step too.
+- **It is gone** (after a reboot, or stopped). The runner ends the action as `INTERRUPTED` within seconds, also when it starts
+  again later. That only says there is no result: the package can be missing, half installed or complete. Check and repair:
+
+```sh
+sudo dpkg --audit                                     # prints nothing when no package is half installed
+sudo dpkg --configure -a                              # finishes what was cut off
+sudo apt-get check
+dpkg -s <package> | grep Status                       # "install ok installed" when it is there
+```
+
+  If `dpkg --audit` still prints something, repair that before the next install. If the package is missing, C-chan can ask
+  again with a new `requestId`; the old one only shows `INTERRUPTED`. The new services of a cut-off install were not reported:
+  look at `systemctl list-unit-files` and `ss -tlnp` yourself.
+
+**The tools answer `LOG_UNREADABLE`.** `server-actions.json` exists but cannot be read, or is not a JSON list. Nothing runs, not
+even `server_logs`. The runner reads the file only when it starts, so a repair counts after a restart.
+
+```sh
+cd ~/personal-agent-data/agent-runner
+systemctl is-active cchan-server-package cchan-server-change      # wait until neither is active
+ls -l server-actions.json                             # must be readable by ubuntu
+python3 -m json.tool server-actions.json > /dev/null  # says where the JSON is damaged
+```
+
+1. Wrong owner or mode: `sudo chown ubuntu: server-actions.json && chmod 600 server-actions.json`.
+2. Damaged: copy it, then repair the original by hand into a valid list (`[...]`). This keeps every `requestId`.
+3. Beyond repair: `mv server-actions.json server-actions.json.damaged`. The log then starts empty and every old `requestId` can
+   run again, so tell C-chan to check what is already done before she repeats an action.
+4. When no agent is running (a restart interrupts them): `sudo systemctl restart cchan-agent-runner`. Ops then shows the actions
+   as on.
 
 ## Remove
 

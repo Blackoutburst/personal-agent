@@ -331,7 +331,7 @@ test('the real runner service comes back with the added project (own process, te
 
 // ---------- Secrets ----------
 
-test('redact: tokens, keys, cookies and passwords go; ordinary log text stays; hostile lines stay fast', () => {
+test('redact: tokens, keys, cookies and passwords go; ordinary log text stays', () => {
   const secrets = ['Authorization: Bearer abc.def', 'Cookie: a=1; __Secure-blackout_session=' + 'A'.repeat(43), 'token=hunter2', '"password": "hun ter2"', "api_key='hunter2'", 'https://user:hunter2@host/x', 'GET /x?access_token=hunter2&a=1',
     'ghp_' + 'a1B2'.repeat(9), 'sk-ant-api03-' + 'aB3-'.repeat(8), 'eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM', 'key ' + 'deadbeef'.repeat(8), 'x ' + 'Ab1/'.repeat(8), 'client_secret: hunter2', 'COMPANION_SCHEDULER_TOKEN=' + 'f'.repeat(64), 'Basic aHVudGVyMg=='];
   for (const line of secrets) {
@@ -342,10 +342,22 @@ test('redact: tokens, keys, cookies and passwords go; ordinary log text stays; h
   assert.doesNotMatch(key, /MIIabc|xyz/); assert.match(key, /e after$/);
   const plain = '2026-12-23T07:07:01+0000 node[12]: event 42 run.ended coder-1-20261223 #121 succeeded at /home/ubuntu/personal-agent/current/src/agent-runner.mjs:12:5';
   assert.equal(redact(plain), plain); assert.equal(redact('\x1b[31mred\x1b[0m \u202eabc\x07'), 'red abc ');
-  const started = Date.now();
-  for (const piece of ['a', 'token', 'token=', 'sk-', 'a://', '"token":"\\', '-----BEGIN ', 'cookie ', 'aB1_', 'a:', 'key ', 'key', '?a=', 'token="\n', 'a1B2c3\n', 'token\n', '@a:', 'key  '.padEnd(20)]) redact(piece.repeat(262_144 / piece.length));
-  redact('a://'.repeat(60_000) + '@');
-  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+  assert.doesNotMatch(redact('token=' + '\u0300\u0327'.repeat(100) + 'hunter2'), /hunter2/);
+});
+
+test('redact: the time for a hostile line grows with its length, not faster', () => {
+  // CPU time of this thread, so a busy server does not count. Four times the text may take 8 times as long (quadratic: 16),
+  // plus 100 ms for the clock's coarse steps; one retry, for a pause in the measurement.
+  const cpu = text => { const from = process.threadCpuUsage(); redact(text); const used = process.threadCpuUsage(from); return (used.user + used.system) / 1000; };
+  let total = 0;
+  const check = (name, make) => {
+    let short, long;
+    for (let i = 0; i < 2; i++) { short = cpu(make(65_536)); long = cpu(make(262_144)); if (long <= 8 * short + 100) break; }
+    total += long; assert.ok(long <= 8 * short + 100, `${name}: ${short} ms of CPU for 64k characters, ${long} ms for 256k`);
+  };
+  for (const piece of ['a', 'token', 'token=', 'sk-', 'a://', '"token":"\\', '-----BEGIN ', 'cookie ', 'aB1_', 'a:', 'key ', 'key', '?a=', 'token="\n', 'a1B2c3\n', 'token\n', '@a:', 'key  '.padEnd(20), '\u0300\u0327', '\uff9e\u0327']) check(JSON.stringify(piece), size => piece.repeat(size / piece.length));
+  check('a://...@', size => 'a://'.repeat(size / 4 - 1) + '@');
+  assert.ok(total < 5000, `took ${total} ms of CPU`);
 });
 
 // Each holds hunter2; every part of it must go. 37 of these came through before round 2.

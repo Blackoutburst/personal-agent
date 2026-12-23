@@ -53,7 +53,9 @@ const looksSecret = run => /^[A-Za-z0-9]{32,}$/.test(run) || (/^[A-Za-z0-9]{20,}
   || (run.length >= 24 && /[0-9]/.test(run) && /[a-z]/.test(run) && /[A-Z]/.test(run));
 // Without the time and "name[pid]:" that journalctl and the runner put in front.
 const bodyOf = line => line.replace(/^(?:\d{4}-\d\d-\d\dT\S{1,40}\s+)?(?:\S{1,60}\[\d+\]:\s?)?(?:\d{4}-\d\d-\d\dT\S{1,40}\s+)?/, '').trim();
-const clean = text => String(text).normalize('NFKC').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\p{Cf}/gu, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+// Sorting a long run of combining marks takes normalize() quadratic time (256k of them: 27 s), so a run is cut to 30 first, the
+// limit of Unicode's stream-safe format. The two halfwidth kana marks only become combining marks in normalize().
+const clean = text => String(text).replace(/([\p{M}\uff9e\uff9f]{30})[\p{M}\uff9e\uff9f]+/gu, '$1').normalize('NFKC').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\p{Cf}/gu, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
 // How a value after a name goes on: a RegExp for the line that ends it, or null.
 function opened(rest) {
   if (NO_VALUE.test(rest) && !/[[({]\s*$/.test(rest)) return /\S/;
