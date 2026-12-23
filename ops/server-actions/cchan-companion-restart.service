@@ -1,0 +1,17 @@
+# The countdown of C-chan's self-restart (#122, docs/SELF-RESTART.md). Installed by ops/server-actions/install.sh.
+# Enabled, so a restart that a reboot cut off is finished after the boot. Without one in progress it ends at once.
+[Unit]
+Description=C-chan self-restart: countdown and rollback of the companion
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/cchan-companion-restart drive
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

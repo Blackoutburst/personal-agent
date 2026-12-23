@@ -1,0 +1,566 @@
+#!/usr/bin/python3 -I
+"""/usr/local/sbin/cchan-companion-restart (#122, docs/SELF-RESTART.md): restarts the companion with a countdown.
+
+Installed root:root 0755 by install.sh. Not in sudoers: C-chan reaches it only through `cchan-server-action restart-companion`.
+
+  arm <seconds> <id>   checks, saves the last working state, writes the code, starts the unit cchan-companion-restart
+  drive                that unit: restarts the companion, waits for the code, else puts the saved state back. Also runs at
+                       every boot and continues what a reboot or a crash cut off; without a restart in progress it ends at once
+  restore              by hand: ends a countdown and puts the last working state back now
+  status               where things are (no secrets)
+
+Root owns the state and does systemctl and the unit file. Everything in the companion account's folders is read and written
+by a child process with that account's rights. File contents and the code never go to the output.
+"""
+import base64, fcntl, hashlib, hmac, json, os, re, secrets, shutil, stat, subprocess, sys, time, urllib.request
+
+FINAL = ('confirmed', 'rolled_back', 'rollback_failed', 'refused')
+SECONDS = (60, 600)
+JOB = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+RELEASE = r'releases/[0-9a-f]{40}'
+# What the companion may report about a failed confirmation turn. It only chooses the words of the message.
+REPORTS = ('USAGE_LIMIT', 'PROVIDER_DOWN', 'NOT_SIGNED_IN', 'TURN_FAILED', 'NOT_CALLED')
+MAX_FILE = 1 << 20
+
+
+class Conf:
+    owner = 'ubuntu'
+    root = '/var/lib/cchan-self-restart'
+    release_root = '/home/ubuntu/personal-agent'
+    data = '/home/ubuntu/personal-agent-data'
+    files = ['/home/ubuntu/personal-agent-config/pilot.json', '/home/ubuntu/.config/personal-agent/owners.json']
+    units = '/etc/systemd/system'
+    unit = 'personal-agent-account.service'
+    guard = 'cchan-companion-restart.service'
+    health = 'http://127.0.0.1:4318/api/status'
+    systemctl = '/usr/bin/systemctl'
+    min_delay = 600     # between the end of one restart and the next
+    idle_wait = 120     # for running turns to end
+    health_wait = 60
+    poll = 1
+
+
+class Refused(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------- The companion account's files ----------
+
+def as_owner(conf, work, *args):
+    """work(*args) in a child with the companion account's rights; its JSON result. Root never opens a path in there."""
+    read, write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(read)
+            if os.geteuid() == 0:
+                import pwd
+                who = pwd.getpwnam(conf.owner)
+                os.setgroups([])
+                os.setresgid(who.pw_gid, who.pw_gid, who.pw_gid)
+                os.setresuid(who.pw_uid, who.pw_uid, who.pw_uid)
+            os.umask(0o077)
+            try:
+                answer = {'ok': work(*args)}
+            except Refused as error:
+                answer = {'refused': [error.code, str(error)]}
+            except Exception as error:  # the type only: a message could hold content
+                answer = {'refused': ['FILES', '%s failed: %s' % (work.__name__, type(error).__name__)]}
+            with os.fdopen(write, 'w') as out:
+                json.dump(answer, out)
+        finally:
+            os._exit(0)
+    os.close(write)
+    with os.fdopen(read) as source:
+        text = source.read()
+    os.waitpid(child, 0)
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        raise Refused('FILES', 'The companion\'s files could not be used.')
+    if 'refused' in answer:
+        raise Refused(*answer['refused'])
+    return answer['ok']
+
+
+def read_file(path, limit=MAX_FILE):
+    """A regular file as a record, or None. Links and files of another account are refused."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused('UNSAFE', '%s is a link or cannot be opened.' % os.path.basename(path))
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > limit:
+            raise Refused('UNSAFE', '%s is not a plain file of its account.' % os.path.basename(path))
+        data = source.read(limit + 1)
+    return {'path': path, 'data': base64.b64encode(data).decode(), 'uid': info.st_uid, 'gid': info.st_gid,
+            'mode': stat.S_IMODE(info.st_mode), 'ctime': info.st_ctime}
+
+
+def write_file(path, data, mode, gid=None):
+    """Replaces a file by rename, with this mode: readers see the old or the new content."""
+    fresh = '%s.restart-%s' % (path, secrets.token_hex(6))
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(base64.b64decode(data))
+            if gid is not None and os.fstat(out.fileno()).st_gid != gid:
+                os.fchown(out.fileno(), -1, gid)
+            os.fchmod(out.fileno(), mode)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(fresh, path)
+    except BaseException:
+        os.unlink(fresh)
+        raise
+    folder = os.open(os.path.dirname(path), os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+    return True
+
+
+def read_config(files, release_root):
+    link = os.path.join(release_root, 'current')
+    target = os.readlink(link)
+    # The release tool writes a relative link; an absolute one to the same folder means the same.
+    release = os.path.relpath(os.path.join(release_root, target), release_root)
+    if not re.fullmatch(RELEASE, release) or not os.path.isfile(os.path.join(release_root, release, 'server.mjs')):
+        raise Refused('RELEASE', 'The active release cannot be read.')
+    return {'release': release, 'releaseTime': os.lstat(link).st_ctime, 'files': [[path, read_file(path)] for path in files]}
+
+
+def write_config(release_root, release, files):
+    if not os.path.isfile(os.path.join(release_root, release, 'server.mjs')):
+        raise Refused('RELEASE', 'The saved release is gone.')
+    for item in files:
+        write_file(item['path'], item['data'], item['mode'], item['gid'])
+    link = os.path.join(release_root, 'current')
+    if os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) != release:
+        fresh = '%s/.link-restart-%s' % (release_root, secrets.token_hex(6))
+        os.symlink(release, fresh)
+        os.rename(fresh, link)
+    return True
+
+
+def take_lock(release_root):
+    try:
+        os.mkdir(os.path.join(release_root, '.release-lock'), 0o700)
+        return True
+    except FileExistsError:
+        return False
+
+
+def drop_lock(release_root):
+    try:
+        os.rmdir(os.path.join(release_root, '.release-lock'))
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def is_idle(data):
+    """No turn is running: the companion says so, or the process that said otherwise is gone."""
+    note = read_json(os.path.join(data, 'companion-activity.json'))
+    if not isinstance(note, dict) or not isinstance(note.get('busy'), int) or note['busy'] <= 0:
+        return True
+    return not (isinstance(note.get('pid'), int) and os.path.exists('/proc/%d' % note['pid']))
+
+
+def read_json(path):
+    try:
+        record = read_file(path, 4096)
+        return json.loads(base64.b64decode(record['data'])) if record else None
+    except (ValueError, Refused):
+        return None
+
+
+def share(folder, name, value):
+    """One file for the companion; value None removes it."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
+    if value is not None:
+        return write_file(path, base64.b64encode(json.dumps(value).encode()).decode(), 0o600)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return True
+
+
+# ---------- The machine (replaced by a fake one in the tests) ----------
+
+class System:
+    def __init__(self, conf):
+        self.conf = conf
+
+    now = staticmethod(lambda: time.clock_gettime(time.CLOCK_BOOTTIME))  # never jumps; starts at 0 with each boot
+    wall = staticmethod(time.time)
+    sleep = staticmethod(time.sleep)
+
+    def boot(self):
+        with open('/proc/sys/kernel/random/boot_id') as source:
+            return source.read().strip()
+
+    def systemctl(self, *args):
+        try:
+            done = subprocess.run([self.conf.systemctl, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  encoding='utf-8', errors='replace', timeout=120, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+            return done.returncode == 0, done.stdout
+        except (subprocess.TimeoutExpired, OSError):
+            return False, ''
+
+    def service(self):
+        ok, text = self.systemctl('show', self.conf.unit, '-p', 'ActiveState', '-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic')
+        shown = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+        started = int(shown.get('ExecMainStartTimestampMonotonic') or 0) / 1e6
+        return {'active': ok and shown.get('ActiveState') == 'active', 'invocation': shown.get('InvocationID') or None,
+                'started': time.time() - (time.clock_gettime(time.CLOCK_MONOTONIC) - started)}
+
+    def healthy(self):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_):
+                return None
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+            with opener.open(self.conf.health, timeout=2) as answer:
+                body = json.loads(answer.read(65536))
+            return body['service']['mode'] == 'account' and body['storage']['state'] == 'ready'
+        except Exception:
+            return False
+
+
+# ---------- The guard ----------
+
+class Guard:
+    def __init__(self, conf, system):
+        self.conf, self.system = conf, system
+        self.folder = os.path.join(conf.data, 'self-restart')
+        os.makedirs(conf.root, mode=0o700, exist_ok=True)
+
+    def path(self, *names):
+        return os.path.join(self.conf.root, *names)
+
+    def owner(self, work, *args):
+        return as_owner(self.conf, work, *args)
+
+    def share(self, name, value):
+        return self.owner(share, self.folder, name, value)
+
+    def load(self):
+        try:
+            with open(self.path('state.json')) as source:
+                return json.load(source)
+        except FileNotFoundError:
+            return None
+
+    def save(self, state, **changes):
+        state.update(changes)
+        write_file(self.path('state.json'), base64.b64encode(json.dumps(state).encode()).decode(), 0o600)
+        shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'message', 'restartedAt', 'attempt')}
+        try:
+            self.share('status.json', {**shown, 'at': self.system.wall()})
+        except Refused as error:  # the countdown does not depend on the companion's folder
+            say('status not shared: %s' % error)
+        if 'state' in changes:
+            say('%s: %s%s' % (state['id'], state['state'], ' (%s)' % state['reason'] if state.get('reason') else ''))
+
+    # ---------- Saved states ----------
+
+    def system_files(self):
+        base = os.path.join(self.conf.units, self.conf.unit)
+        names = sorted(name for name in os.listdir(base + '.d') if name.endswith('.conf')) if os.path.isdir(base + '.d') else []
+        return [[path, read_file(path)] for path in [base] + [os.path.join(base + '.d', name) for name in names]]
+
+    def current(self):
+        """What is on disk now, with the names of the required files that are missing."""
+        config, system = self.owner(read_config, self.conf.files, self.conf.release_root), self.system_files()
+        found = [{**record, 'system': kind} for kind, group in ((False, config['files']), (True, system)) for _, record in group if record]
+        missing = [os.path.basename(path) for path, record in config['files'] + system if not record]
+        return {'release': config['release'], 'releaseTime': config['releaseTime'], 'files': found, 'missing': missing}
+
+    def changed(self, state, started):
+        """Names of what changed after the running process started. A second of tolerance for the clock conversion."""
+        names = [os.path.basename(item['path']) for item in state['files'] if item['ctime'] > started + 1]
+        if state['releaseTime'] > started + 1:
+            names.append('current')
+        drop_ins = os.path.join(self.conf.units, self.conf.unit + '.d')
+        if os.path.isdir(drop_ins) and os.stat(drop_ins).st_ctime > started + 1 and not any(name.endswith('.conf') for name in names):
+            names.append(os.path.basename(drop_ins))
+        return state['missing'] + names
+
+    def keep(self, name, state, invocation):
+        fresh, target, old = self.path(name + '.new'), self.path(name), self.path(name + '.old')
+        shutil.rmtree(fresh, ignore_errors=True)
+        os.mkdir(fresh, 0o700)
+        files = []
+        for index, item in enumerate(state['files']):
+            data = base64.b64decode(item['data'])
+            fd = os.open(os.path.join(fresh, str(index)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as out:
+                out.write(data)
+                if os.geteuid() == 0:
+                    os.fchown(out.fileno(), item['uid'], item['gid'])
+                os.fchmod(out.fileno(), item['mode'])
+                out.flush()
+                os.fsync(out.fileno())
+            files.append({**{key: item[key] for key in ('path', 'uid', 'gid', 'mode', 'system')}, 'sha256': hashlib.sha256(data).hexdigest()})
+        manifest = {'release': state['release'], 'files': files, 'invocation': invocation, 'savedAt': self.system.wall()}
+        write_file(os.path.join(fresh, 'manifest.json'), base64.b64encode(json.dumps(manifest).encode()).decode(), 0o600)
+        self.swap(fresh, target, old)
+
+    def swap(self, fresh, target, old):
+        if os.path.isdir(target):
+            shutil.rmtree(old, ignore_errors=True)
+            os.rename(target, old)
+        os.rename(fresh, target)
+        shutil.rmtree(old, ignore_errors=True)
+
+    def manifest(self, name='saved'):
+        """(folder, manifest) or None. `.old` is there only when a swap was cut off."""
+        for folder in (self.path(name), self.path(name + '.old')):
+            try:
+                with open(os.path.join(folder, 'manifest.json')) as source:
+                    return folder, json.load(source)
+            except FileNotFoundError:
+                continue
+        return None
+
+    def belongs(self, invocation):
+        folder, manifest = self.manifest()
+        manifest['invocation'] = invocation
+        write_file(os.path.join(folder, 'manifest.json'), base64.b64encode(json.dumps(manifest).encode()).decode(), 0o600)
+
+    def put_back(self):
+        found = self.manifest()
+        if not found:
+            raise Refused('NO_WORKING_STATE', 'There is no saved state.')
+        folder, manifest = found
+        files = []
+        for index, item in enumerate(manifest['files']):
+            with open(os.path.join(folder, str(index)), 'rb') as source:
+                data = source.read()
+            if hashlib.sha256(data).hexdigest() != item['sha256']:
+                raise Refused('DAMAGED', 'The saved copy of %s is damaged.' % os.path.basename(item['path']))
+            files.append({**item, 'data': base64.b64encode(data).decode()})
+        try:
+            self.keep('failed', self.current(), None)
+        except Refused as error:  # e.g. a config file that became a link: the rollback matters more
+            say('replaced files not kept: %s' % error)
+        self.owner(write_config, self.conf.release_root, manifest['release'], [item for item in files if not item['system']])
+        system = [item for item in files if item['system']]
+        for item in system:
+            os.makedirs(os.path.dirname(item['path']), mode=0o755, exist_ok=True)
+            write_file(item['path'], item['data'], item['mode'], item['gid'])
+        base = os.path.join(self.conf.units, self.conf.unit + '.d')
+        for name in os.listdir(base) if os.path.isdir(base) else []:  # drop-ins added since; their copy is in failed/
+            path = os.path.join(base, name)
+            if name.endswith('.conf') and path not in [item['path'] for item in system]:
+                os.unlink(path)
+
+    # ---------- Arm ----------
+
+    def arm(self, seconds, job):
+        conf, system = self.conf, self.system
+        last = self.load()
+        if last and last['state'] not in FINAL:
+            raise Refused('BUSY', 'A restart is already in progress.')
+        since = system.wall() - last['endedAt'] if last and last.get('endedAt') and last['state'] != 'refused' else None
+        if since is not None and 0 <= since < conf.min_delay:
+            raise Refused('TOO_SOON', 'The last restart ended less than %d minutes ago.' % (conf.min_delay // 60))
+        service = system.service()
+        if not service['active'] or not service['invocation']:
+            raise Refused('NOT_RUNNING', 'The companion is not running normally.')
+        if not self.owner(take_lock, conf.release_root):
+            raise Refused('RELEASE_RUNNING', 'A release is in progress, or its lock was left behind.')
+        try:
+            now, saved = self.current(), self.manifest()
+            changed = self.changed(now, service['started'])
+            if not changed:
+                self.keep('saved', now, service['invocation'])
+            elif not saved or saved[1]['invocation'] != service['invocation']:
+                raise Refused('NO_WORKING_STATE', 'Changed since the companion started, and no copy that is known to work: %s. '
+                              'The owner restarts it once by hand.' % ', '.join(sorted(set(changed))))
+            self.keep('next', now, None)
+            code = secrets.token_hex(16)
+            for name in ('confirm.json', 'report.json'):
+                self.share(name, None)
+            self.share('wake.json', {'id': job, 'code': code})
+            self.save({'id': job, 'seconds': seconds, 'code': hashlib.sha256(code.encode()).hexdigest(), 'boot': system.boot(),
+                       'before': service['invocation'], 'idleUntil': system.now() + conf.idle_wait}, state='armed')
+        except BaseException:
+            self.owner(drop_lock, conf.release_root)
+            raise
+        started, _ = system.systemctl('start', '--no-block', conf.guard)
+        if not started:
+            self.end(self.load(), 'refused', 'NOT_STARTED')
+            raise Refused('NOT_STARTED', 'The countdown could not be started, so nothing was restarted.')
+
+    # ---------- Drive ----------
+
+    def end(self, state, result, reason=None):
+        # Everything is tidied before the final state is written: a crash in between runs this again.
+        for step in (lambda: self.share('wake.json', None), lambda: self.owner(drop_lock, self.conf.release_root)):
+            try:
+                step()
+            except Refused as error:
+                say('tidying up: %s' % error)
+        shutil.rmtree(self.path('next'), ignore_errors=True)
+        self.save(state, state=result, reason=reason, endedAt=self.system.wall())
+        return result
+
+    def drive(self):
+        state = self.load()
+        if not state or state['state'] in FINAL:
+            return None
+        if state['boot'] != self.system.boot():
+            self.after_reboot(state)
+        steps = {'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'rolling_back': self.roll_back, 'checking': self.check}
+        while state['state'] not in FINAL:
+            steps[state['state']](state)
+        return state['state']
+
+    def after_reboot(self, state):
+        boot = self.system.boot()
+        if state['state'] in ('armed', 'restarting', 'waiting'):
+            # The boot started the companion with the state being tried. One full new countdown, once.
+            if state.get('rebooted'):
+                self.save(state, boot=boot, state='rolling_back', reason='REBOOTED')
+            else:
+                self.save(state, boot=boot, rebooted=True, state='waiting', deadline=self.system.now() + state['seconds'], restartedAt=self.system.wall())
+        elif state['state'] == 'checking':  # the saved state was in place before the reboot, and the boot started it
+            self.save(state, boot=boot, before=None, healthUntil=self.system.now() + self.conf.health_wait)
+        else:
+            self.save(state, boot=boot)
+
+    def wait_idle(self, state):
+        while not self.owner(is_idle, self.conf.data):
+            if self.system.now() >= state['idleUntil']:
+                return self.end(state, 'refused', 'TURN_RUNNING')
+            self.system.sleep(self.conf.poll)
+        self.save(state, state='restarting', before=self.system.service()['invocation'], restartedAt=self.system.wall())
+
+    def start_again(self, state):
+        """The one restart. After a crash of this process it is not repeated when systemd already did it."""
+        service = self.system.service()
+        if service['invocation'] and service['invocation'] != state['before']:
+            return True
+        self.system.systemctl('daemon-reload')
+        self.system.systemctl('reset-failed', self.conf.unit)
+        return self.system.systemctl('restart', self.conf.unit)[0]
+
+    def restart(self, state):
+        if self.start_again(state):
+            self.save(state, state='waiting', deadline=self.system.now() + state['seconds'])
+        else:
+            self.save(state, state='rolling_back', reason='RESTART_FAILED')
+
+    def wait_code(self, state):
+        while self.system.now() < state['deadline']:
+            given = self.owner(read_json, os.path.join(self.folder, 'confirm.json'))
+            attempt = given.get('attempt') if isinstance(given, dict) else None
+            if isinstance(attempt, str) and len(attempt) <= 64 and attempt != (state.get('attempt') or {}).get('id'):
+                code = given.get('code')
+                right = given.get('id') == state['id'] and isinstance(code, str) and hmac.compare_digest(
+                    hashlib.sha256(code.encode('utf-8', 'replace')).hexdigest(), state['code'])
+                state['attempt'] = {'id': attempt, 'ok': right}
+                if right:
+                    return self.confirmed(state)
+                self.save(state)
+            self.system.sleep(self.conf.poll)
+        report = self.owner(read_json, os.path.join(self.folder, 'report.json'))
+        known = isinstance(report, dict) and report.get('id') == state['id'] and report.get('code') in REPORTS
+        self.save(state, state='rolling_back', reason=report['code'] if known else 'NO_ANSWER')
+
+    def confirmed(self, state):
+        if os.path.isdir(self.path('next')):
+            self.swap(self.path('next'), self.path('saved'), self.path('saved.old'))
+        self.belongs(self.system.service()['invocation'])
+        shutil.rmtree(self.path('failed'), ignore_errors=True)
+        self.end(state, 'confirmed')
+
+    def roll_back(self, state):
+        try:
+            self.put_back()
+        except (Refused, OSError) as error:
+            say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
+            return self.end(state, 'rollback_failed', state['reason'])
+        self.save(state, state='checking', before=self.system.service()['invocation'], restartedAt=self.system.wall(), healthUntil=None)
+
+    def check(self, state):
+        if state['healthUntil'] is None:
+            if not self.start_again(state):
+                return self.end(state, 'rollback_failed', state['reason'])
+            self.save(state, healthUntil=self.system.now() + self.conf.health_wait)
+        while not self.system.healthy():
+            if self.system.now() >= state['healthUntil']:
+                return self.end(state, 'rollback_failed', state['reason'])
+            self.system.sleep(self.conf.poll)
+        self.belongs(self.system.service()['invocation'])
+        return self.end(state, 'rolled_back', state['reason'])
+
+    # ---------- By hand ----------
+
+    def restore(self):
+        if not self.manifest():
+            raise Refused('NO_WORKING_STATE', 'There is no saved state yet.')
+        self.system.systemctl('stop', self.conf.guard)
+        state = self.load()
+        if not state or state['state'] in FINAL:
+            if not self.owner(take_lock, self.conf.release_root):
+                raise Refused('RELEASE_RUNNING', 'A release is in progress. If none is, remove %s/.release-lock first.' % self.conf.release_root)
+            state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': ''}
+        self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND')
+        return self.drive()
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def main(args):
+    conf = Conf()
+    if os.geteuid() != 0:  # tests only: root always uses the paths above
+        fake = os.environ.get('CCHAN_RESTART_TEST')
+        if not fake:
+            sys.exit('run with sudo')
+        for key, value in json.loads(fake).items():
+            setattr(conf, key, value)
+    os.umask(0o077)
+    guard = Guard(conf, System(conf))
+    if args == ['status']:
+        state, saved = guard.load() or {}, guard.manifest()
+        print(json.dumps({'restart': {key: state.get(key) for key in ('id', 'state', 'reason')},
+                          'saved': saved and {'release': saved[1]['release'], 'savedAt': saved[1]['savedAt'], 'files': [item['path'] for item in saved[1]['files']]}}))
+        return 0
+    if args == ['restore']:  # stops the unit first; that ends its lock
+        guard.system.systemctl('stop', conf.guard)
+    with open(guard.path('lock'), 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise Refused('BUSY', 'A restart is already in progress.')
+        if args == ['drive']:
+            guard.drive()
+        elif args == ['restore']:
+            result = guard.restore()
+            print(json.dumps({'ok': result == 'rolled_back', 'state': result}))
+            return 0 if result == 'rolled_back' else 2
+        elif len(args) == 3 and args[0] == 'arm' and re.fullmatch(r'[0-9]{2,3}', args[1]) and SECONDS[0] <= int(args[1]) <= SECONDS[1] and re.fullmatch(JOB, args[2]):
+            guard.arm(int(args[1]), args[2])
+            print(json.dumps({'ok': True, 'state': 'started'}))
+        else:
+            raise Refused('UNKNOWN', 'usage: cchan-companion-restart arm <seconds> <id> | drive | restore | status')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refused as error:
+        print(json.dumps({'ok': False, 'code': error.code, 'message': str(error)}))
+        sys.exit(2)
