@@ -77,6 +77,10 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    for them: their test runs decide nothing. The tampered-cache test is `test/install-deps.test.mjs`.
    **Owner step:** the runner config must say `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]`; see
    "Steps for the owner (#128)" below. Until then merges still use the cache and this gap is open.
+8. **A queued launch re-checks the waiver at start (#128).** A work or review launch that skipped the word check (#120) is
+   asked again right before it starts: the Board must still say the ticket is in that project and the manager must still hold
+   the approval. If not, or if the Board cannot be read, today's check applies: the run fails with `HARD_LIMIT` and a Needs-you
+   is raised. No owner step.
 
 ## The login relay (#129)
 

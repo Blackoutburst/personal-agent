@@ -177,3 +177,38 @@ test('BLOCKED from a waived run still raises a Needs-you for the owner, and the 
   assert.deepEqual(parseReport('BLOCKED: x?'), { kind: 'blocked', question: 'x?' });
   for (const mode of ['work', 'review']) assert.ok(agentPrompt({ agent: 'a', mode, repo: 'r', branch: 'b', base: 'main', reviewBranch: 'b' }, { number: 1, title: 't' }).includes(AGENT_HARD_LIMITS));
 });
+
+// #128: a queued launch that skipped the word check is checked again right before it starts. The first projectOf call is the
+// launch's own; the second is the re-check, where `between` plays what happens while the launch waited in the queue.
+const WORDS = 'Write the docs for the security of the merge step and the deployment notes.';
+async function waived(t, between) {
+  const s = setup(t); let calls = 0;
+  s.reporter.projectOf = async () => { calls++; if (calls === 1) return P; await between(s); return s.projectNow ?? P; };
+  const run = await s.r.launchWithApproval({ agent: 'coder-1', ticketId: 'ticket-116', repo: 'personal-agent', model: 'sonnet', instructions: WORDS });
+  assert.equal(run.state, 'queued'); assert.ok(run.waivedLimit);
+  return { s, run, state: () => s.r.list().find(item => item.id === run.id) };
+}
+
+test('queued waived launch: approval withdrawn before it starts -> today\'s check applies, Needs-you raised, nothing starts (#128)', async t => {
+  const { s, state } = await waived(t, s => s.m.revoke({ projectId: P }));
+  await until(() => state().state === 'failed');
+  assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.children.length, 0);
+  await until(() => s.needsYou.length === 1);
+});
+
+test('queued waived launch: ticket moved to another project before it starts -> today\'s check applies (#128)', async t => {
+  const { s, state } = await waived(t, s => { s.projectNow = OTHER; });
+  await until(() => state().state === 'failed');
+  assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.children.length, 0);
+  await until(() => s.needsYou.length === 1);
+});
+
+test('queued waived launch: the Board cannot be read at the re-check -> today\'s check applies (#128)', async t => {
+  const { s, state } = await waived(t, () => { throw new Error('Board down'); });
+  await until(() => state().state === 'failed'); assert.equal(s.children.length, 0);
+});
+
+test('queued waived launch: nothing changed -> it starts as before, no Needs-you (#128)', async t => {
+  const { s } = await waived(t, () => {});
+  await until(() => s.children.length === 1); assert.equal(s.needsYou.length, 0);
+});

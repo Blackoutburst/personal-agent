@@ -499,10 +499,24 @@ export class AgentRunner extends EventEmitter {
     return this.#finish(run, outcome);
   }
 
+  async #waiverHolds(run) {
+    if (typeof this.#reporter.projectOf !== 'function') return false;
+    try { const projectId = await this.#reporter.projectOf(run.ticketId); return projectId === run.waivedLimit.projectId && Boolean(this.#manager?.approved(projectId)); }
+    catch (error) { this.#log(`project re-read for ${run.ticketId} failed, the word check applies: ${error?.message}`); return false; }
+  }
+
   async #start(run) {
     if (run.mode === 'merge') return this.#startMerge(run);
     let ticket;
     try {
+      // #128: a launch that skipped the word check (#120) is checked again now, after the wait in the queue: the project must
+      // still be approved and the ticket must still be in it. Otherwise today's check applies: refused, Needs-you raised.
+      if (run.waivedLimit && !(await this.#waiverHolds(run))) {
+        const limit = hardLimit(run.instructions) ?? { id: run.waivedLimit.id, label: run.waivedLimit.id };
+        Promise.resolve(this.#reporter.hardLimit?.({ ticketId: run.ticketId, agent: run.agent, limit, instructions: run.instructions, requestId: run.requestId, mode: run.mode }))
+          .catch(error => this.#log(`hard-limit Needs-you for ${run.agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
+        throw new AgentRunnerError('HARD_LIMIT', `Refused at start: ${limit.label} is a hard limit, and the owner's approval of the project no longer covers this ticket. A Needs-you for the owner was raised on the ticket.`);
+      }
       // Claim the ticket on the Board and read it; the reporter refuses tickets C-chan's agents may not take.
       // A review run (#73) only reads the ticket: the ticket stays in review, the reviewer never claims it.
       ticket = run.mode === 'review' ? await this.#reporter.beginReview(run) : await this.#reporter.begin(run);
