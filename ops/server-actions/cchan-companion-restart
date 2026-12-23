@@ -12,7 +12,7 @@ Installed root:root 0755 by install.sh. Not in sudoers: C-chan reaches it only t
 Root owns the state and does systemctl and the unit file. Everything in the companion account's folders is read and written
 by a child process with that account's rights. File contents and the code never go to the output.
 """
-import base64, errno, fcntl, hashlib, hmac, json, os, re, secrets, shutil, stat, subprocess, sys, time, urllib.request
+import base64, errno, fcntl, hashlib, hmac, json, os, re, secrets, shutil, signal, stat, subprocess, sys, time, urllib.request
 
 FINAL = ('confirmed', 'rolled_back', 'rollback_failed', 'refused')
 SECONDS = (60, 600)
@@ -702,9 +702,19 @@ class Guard:
             shutil.rmtree(self.path('failed.new'), ignore_errors=True)
         return True
 
-    def restore(self):
-        # Waits for this process's lock and then finishes whatever is left, also when the terminal is closed.
-        self.system.systemctl('start', '--no-block', self.conf.guard)
+    def restore(self, started=True):
+        """With this process's lock held; `started`: whether the unit waits for it, to finish whatever is left when this process ends.
+        Signals are held back from before the release lock is taken until it is given back or the restore is noted; then the first one acts."""
+        self.held = Held((signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+        try:
+            state = self.begin(started)
+        finally:
+            self.held.release()  # a held signal ends the process here
+        if not state:
+            raise Refused('INTERRUPTED', 'Stopped before anything was changed. Run the same command again.')
+        return self.steps(state)
+
+    def begin(self, started):
         state, nothing = self.load(), Refused('NO_SPACE', 'The disk is full, so nothing was changed or restarted. Free some space, then run the same command again.')
         going = bool(state) and state['state'] not in FINAL
         if not going:
@@ -717,15 +727,48 @@ class Guard:
             # After a failed rollback the companion was away since then, unless it came up later and has read what it missed.
             away = state.get('downSince') if state and state['state'] == 'rollback_failed' and not self.system.healthy() else None
             state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': '', 'downSince': away}
-        space = self.has_space(state)
+        try:
+            space = self.has_space(state)
+        except BaseException:  # an error in the check: nothing was changed, so the lock taken above must not stay
+            if not going:
+                self.attempt(self.owner, drop_lock, self.conf.release_root)
+            raise
+        if self.held.got:  # the one safe point: Ctrl-C or a closed terminal until now cancels, and nothing was changed (a countdown's lock is its own)
+            if not going:
+                self.attempt(self.owner, drop_lock, self.conf.release_root)
+            return None
         if not space and not going:
             self.attempt(self.owner, drop_lock, self.conf.release_root)
             raise nothing
         self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND', downSince=state.get('downSince') or self.system.wall())
         if not space:  # in a countdown the wish is noted, or the new setup could still be confirmed before the owner is back
+            if not self.stored:
+                raise nothing
+            if not started:
+                raise Refused('NO_SPACE', 'The disk is full, so nothing was restarted yet. The countdown has ended. The unit that would finish the restore could not be '
+                              'started, so nothing goes on by itself. Free some space, then run the same command again.')
             raise Refused('NO_SPACE', 'The disk is full, so nothing was restarted yet. The countdown has ended. Free some space: the restore then goes on by itself, '
-                          'or run the same command again.') if self.stored else nothing
-        return self.steps(state)
+                          'or run the same command again.')
+        return state
+
+
+class Held:
+    """Takes over some signals: they are only noted until release(), which gives the old handlers back and then lets the first noted one through
+    (the default action ends the process, Ctrl-C raises KeyboardInterrupt). A signal that is ignored stays ignored and is not taken over."""
+    def __init__(self, numbers):
+        self.old, self.got = {}, []
+        for number in numbers:
+            before = signal.getsignal(number)
+            if before != signal.SIG_IGN:
+                self.old[number] = before
+                signal.signal(number, lambda got, _: self.got.append(got))
+
+    def release(self):
+        old, self.old = self.old, {}
+        for number, before in old.items():
+            signal.signal(number, before)
+        if old and self.got:
+            signal.raise_signal(self.got[0])
 
 
 def say(text):
@@ -748,18 +791,32 @@ def main(args):
                           'saved': saved and {'release': saved[1]['release'], 'savedAt': saved[1]['savedAt'], 'files': [item['path'] for item in saved[1]['files']]}}))
         return 0
     by_hand = args in (['restore'], ['restore', 'old'])
-    if by_hand:  # stops the unit first; that ends its lock
+    if by_hand:
         guard.may_restore(len(args) == 2)
-        guard.system.systemctl('stop', conf.guard)
+    # Two locks. The folder's own (no new file, so it works on a full disk) is a restore by hand's until it ends; the unit only passes through it
+    # at its start. So one `restart` of the unit is enough to take over: it ends the countdown's process, and the new one waits behind this
+    # one. Whenever this process ends, however it ends, the unit is there and goes on. Until restore() a signal can therefore simply end it.
+    turn, started = os.open(conf.root, os.O_RDONLY), True
+    if by_hand or args == ['drive']:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+    if by_hand:
+        started = guard.system.systemctl('restart', '--no-block', conf.guard)[0]
+    else:
+        os.close(turn)
     with open(guard.path('lock'), 'w') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] or by_hand else fcntl.LOCK_NB))  # by hand: an arm takes moments
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] or by_hand and started else fcntl.LOCK_NB))  # by hand: the old process or an arm takes moments
         except BlockingIOError:
+            if by_hand:
+                raise Refused('NOT_STOPPED', 'The restart in progress could not be interrupted, because systemctl failed. Nothing was changed, and it goes on. Run the same '
+                              'command again. If that does not help: sudo systemctl stop %s, then the same command again.' % conf.guard)
             raise Refused('BUSY', 'A restart is already in progress.')
+        if not started:
+            say('the unit that finishes a restore that is cut off could not be started: leave this running until it answers. If it is cut off, run the same command again')
         if args == ['drive']:
             guard.drive()
         elif by_hand:
-            result = guard.restore()
+            result = guard.restore(started)
             print(json.dumps({'ok': result == 'rolled_back', 'state': result}))
             return 0 if result == 'rolled_back' else 2
         elif len(args) == 3 and args[0] == 'arm' and re.fullmatch(r'[0-9]{2,3}', args[1]) and SECONDS[0] <= int(args[1]) <= SECONDS[1] and re.fullmatch(JOB, args[2]):

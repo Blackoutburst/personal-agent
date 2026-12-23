@@ -128,10 +128,33 @@ whether everything fits. What happened depends on whether a restart was in progr
 
 - No restart in progress: nothing was changed, the service was not touched, and no lock is left. Nothing goes on by itself.
 - During a countdown: the countdown has ended and the restore is noted, so the new setup can no longer be confirmed. Nothing was restarted yet.
-  As soon as there is space the unit finishes the restore by itself; the same command does it too. If not even that could be noted, the
+  As soon as there is space the unit finishes the restore by itself; the same command does it too. If the unit could not be started, the
+  answer says so: nothing goes on by itself then, and the same command is the way. If not even that could be noted, the
   answer is the first one and the countdown goes on.
 
-If the disk fills up in the moment after that check, the command says so and waits for space. If the terminal is closed in the middle, the unit finishes the restore.
+If the disk fills up in the moment after that check, the command says so and waits for space.
+
+**Closed terminal (SIGHUP), Ctrl-C or a stop (SIGTERM) during a restore by hand.** It makes no difference whether the signal reaches only the
+command or, as from a terminal, also the `systemctl` it started. The command ends without an answer. What else happens depends on when it comes:
+
+| When | What happens |
+| --- | --- |
+| It waits: for `systemctl`, for another restore by hand (which can wait for disk space without a limit), or for the lock of a restart that is just being asked for | Ends at once. Nothing was changed; a countdown goes on with the same deadline |
+| It checks the space | **Cannot be stopped at once:** the signal is noted until the check is over. That is normally a moment, but as long as the disk takes if it hangs. Then it ends, nothing was changed, no release lock is left; a countdown goes on and keeps its own lock |
+| The restore is noted | Ends as soon as the note is written. The unit finishes the restore, with the same release lock, and gives the lock back at the end. The same command finishes it too |
+
+- Several signals during the check count as one: the first decides how the command ends.
+- A signal that was ignored when the command started (`nohup sudo cchan-companion-restart restore`) stays ignored; the restore goes on
+  when the terminal closes.
+- If the unit could not be started, the command says so at the start: nothing finishes the restore then if it is cut off. Leave it running, or run the same command again.
+
+This works because the command never stops the unit, it only restarts it: the new process of the unit waits until the command has ended, however
+that happens, and then goes on with what is noted. So a countdown is never without its unit, only paused; its deadline does not move.
+If the command takes longer than the deadline and is then stopped before the restore is noted, the countdown ends with its rollback right away.
+
+If it answers `NOT_STOPPED`, `systemctl` failed and the countdown could not be interrupted. Nothing was changed and the countdown goes on. Run the same command
+again. If that does not help: `sudo systemctl stop cchan-companion-restart.service`, then the same command again. After that `stop` the countdown stands still until the
+command has restored, the unit is started again, or the next boot.
 
 If it answers `RELEASE_RUNNING` and no release is running, a lock was left behind: `rmdir ~/personal-agent/.release-lock`, then again.
 Before the first restart by C-chan there is no saved state (`NO_WORKING_STATE`); use `ops/release.mjs rollback` then.
@@ -166,14 +189,17 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
   then does its one restart. Until then the tried setup stays, releases answer `LOCKED`, and the journal says that the disk is full. A confirmation
   needs a little space too, because the companion has to write a file. The copy in `failed/` is left out if it is what does not fit for more than a minute.
 - **A step that cannot be stored at all** (for example a read-only disk): the guard goes on from memory. Only if it is also killed just then
-  could the rollback restart happen twice.
+  could the rollback restart happen twice. A restore by hand that is stopped then is not finished by the unit: run it again, after removing the lock if it answers `RELEASE_RUNNING`.
 - After 30 minutes without an end (a disk that stays full) the runner's log says `UNCONFIRMED`; the guard goes on and the owner is still told.
 - If the arming process is killed in the instant between taking the release lock and noting it, the lock stays: see `RELEASE_RUNNING` above.
+  The same holds for a restore by hand without a restart in progress that is killed without a chance to tidy up (`kill -9`, power loss) between taking
+  the lock and noting the restore, which is as long as the space check takes. A countdown goes on also after `kill -9`.
+  Ctrl-C, a closed terminal and a plain `kill` leave the lock only if the restore could not be noted at all (the read-only disk above).
 - Discord messages are read afterwards up to 100 per outage. If the companion went down by itself, without a restart of hers, a restore by
   hand only reads those from the moment of the restore.
 - On her own wakes the tool needs a ticket in an approved project, like the other server actions.
 
 ## Not covered by the tests
 
-They use a fake systemd, clock, provider and Discord. Not tried: root dropping to the companion's account, real `systemctl` and its
+They use a fake systemd, clock, provider and Discord; the signals during a restore by hand are tried with real processes and a fake `systemctl`. Not tried: root dropping to the companion's account, real `systemctl` and its
 unit (also its new start after a signal), a disk that is really full, a real reboot, a real model turn.
