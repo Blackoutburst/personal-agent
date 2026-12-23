@@ -346,18 +346,25 @@ test('redact: tokens, keys, cookies and passwords go; ordinary log text stays', 
 });
 
 test('redact: the time for a hostile line grows with its length, not faster', () => {
-  // CPU time of this thread, so a busy server does not count. Four times the text may take 8 times as long (quadratic: 16),
-  // plus 100 ms for the clock's coarse steps; one retry, for a pause in the measurement.
+  // The same amount of text twice: 16 short lines, then one line 16 times as long. Linear takes the same time for both,
+  // quadratic 16 times as long for the second; twice as long is allowed, plus 100 ms for the clock's coarse steps. It is CPU
+  // time of this thread, but on a busy server even that varies by five times from one moment to the next. So there is no
+  // limit in seconds, and the best of up to six measurements counts for each side. The short sizes come first, so that a
+  // very slow version fails soon.
   const cpu = text => { const from = process.threadCpuUsage(); redact(text); const used = process.threadCpuUsage(from); return (used.user + used.system) / 1000; };
-  let total = 0;
   const check = (name, make) => {
-    let short, long;
-    for (let i = 0; i < 2; i++) { short = cpu(make(65_536)); long = cpu(make(262_144)); if (long <= 8 * short + 100) break; }
-    total += long; assert.ok(long <= 8 * short + 100, `${name}: ${short} ms of CPU for 64k characters, ${long} ms for 256k`);
+    for (const size of [16_384, 65_536, 262_144]) {
+      const small = make(size / 16), large = make(size); let short = Infinity, long = Infinity;
+      for (let i = 0; i < 6; i++) {
+        let sum = 0; for (let j = 0; j < 16; j++) sum += cpu(small);
+        short = Math.min(short, sum); long = Math.min(long, cpu(large));
+        if (long <= 2 * short + 100) break;
+      }
+      assert.ok(long <= 2 * short + 100, `${name}: ${short} ms of CPU for 16 x ${size / 16} characters, ${long} ms for ${size}`);
+    }
   };
   for (const piece of ['a', 'token', 'token=', 'sk-', 'a://', '"token":"\\', '-----BEGIN ', 'cookie ', 'aB1_', 'a:', 'key ', 'key', '?a=', 'token="\n', 'a1B2c3\n', 'token\n', '@a:', 'key  '.padEnd(20), '\u0300\u0327', '\uff9e\u0327']) check(JSON.stringify(piece), size => piece.repeat(size / piece.length));
   check('a://...@', size => 'a://'.repeat(size / 4 - 1) + '@');
-  assert.ok(total < 5000, `took ${total} ms of CPU`);
 });
 
 // Each holds hunter2; every part of it must go. 37 of these came through before round 2.
