@@ -128,10 +128,13 @@ whether everything fits. What happened depends on whether a restart was in progr
 
 - No restart in progress: nothing was changed, the service was not touched, and no lock is left. Nothing goes on by itself.
 - During a countdown: the countdown has ended and the restore is noted, so the new setup can no longer be confirmed. Nothing was restarted yet.
-  As soon as there is space the unit finishes the restore by itself; the same command does it too. If not even that could be noted, the
+  As soon as there is space the unit finishes the restore by itself; the same command does it too. If the unit could not be started, the
+  answer says so: nothing goes on by itself then, and the same command is the way. If not even that could be noted, the
   answer is the first one and the countdown goes on.
 
-If the disk fills up in the moment after that check, the command says so and waits for space. If the terminal is closed in the middle, the unit finishes the restore.
+If the disk fills up in the moment after that check, the command says so and waits for space. If the terminal is closed or Ctrl-C is pressed
+during the check itself, nothing was changed and no lock is left (without a restart in progress); run the same command again. During a
+countdown the countdown simply goes on and ends as it would have. Once the restore is noted (after the check), the unit finishes it if the terminal is closed.
 
 If it answers `RELEASE_RUNNING` and no release is running, a lock was left behind: `rmdir ~/personal-agent/.release-lock`, then again.
 Before the first restart by C-chan there is no saved state (`NO_WORKING_STATE`); use `ops/release.mjs rollback` then.
@@ -169,6 +172,7 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
   could the rollback restart happen twice.
 - After 30 minutes without an end (a disk that stays full) the runner's log says `UNCONFIRMED`; the guard goes on and the owner is still told.
 - If the arming process is killed in the instant between taking the release lock and noting it, the lock stays: see `RELEASE_RUNNING` above.
+  The same holds for a restore by hand killed without a chance to tidy up (`kill -9`, power loss) during its space check; Ctrl-C, a closed terminal and a plain `kill` are handled.
 - Discord messages are read afterwards up to 100 per outage. If the companion went down by itself, without a restart of hers, a restore by
   hand only reads those from the moment of the restore.
 - On her own wakes the tool needs a ticket in an approved project, like the other server actions.

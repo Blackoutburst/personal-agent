@@ -323,6 +323,12 @@ test('restore by hand on a full disk during a countdown: the countdown ends, and
   }
 });
 
+test('restore by hand on a full disk during a countdown, and the unit cannot be started: the answer says nothing goes on by itself', t => {
+  const m = machine(t), r = m.run(...broken(m.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', fault: 'disk', plan: { guard_starts: false } })[2];
+  assert.deepEqual([r.refused, r.state, r.restarts, r.config], ['NO_SPACE', 'rolling_back', 0, BAD]); assert.deepEqual(r.calls, ['start --no-block cchan-companion-restart.service']);
+  assert.match(r.message, /could not be started, so nothing goes on by itself\. Free some space, then run the same command again/); assert.ok(!r.message.includes('goes on by itself,'));
+});
+
 test('command line: restore by hand with a real process; bounds; nothing without root', t => {
   const { p, conf, run } = machine(t), bin = join(p.config, 'systemctl'), log = join(p.config, 'calls'); run(arm({ at: [confirm()] }));
   writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${log}\n[ "$1" != show ] || printf 'ActiveState=active\\nInvocationID=x\\nExecMainStartTimestampMonotonic=1\\n'\n`); chmodSync(bin, 0o755);
