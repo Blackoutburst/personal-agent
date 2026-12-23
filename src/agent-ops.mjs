@@ -103,12 +103,14 @@ export function pipelineOf(tickets) {
 
 // manager (#76): with it, C-chan's explicit decisions are merged into the log (newest first) and the standing approvals
 // and budget are shown.
-export function buildOps({ runs, events, tickets = null, manager = null, now = Date.now() }) {
+// serverActions (#121): { state: on | off | not_installed, actions: newest first }.
+export function buildOps({ runs, events, tickets = null, manager = null, serverActions = null, now = Date.now() }) {
   const sorted = [...runs].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   let decisions = decisionLog(runs, events);
   if (manager) decisions = [...decisions, ...explicitDecisions(manager.decisions({ limit: 60 }))].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, 90);
   return { at: now, agents: sorted.slice(0, 40).map(run => agentRow(run, now)),
     pipeline: tickets === null ? null : pipelineOf(tickets), decisions, usage: usageSummary(runs, now),
+    ...(serverActions ? { serverActions } : {}),
     ...(manager ? { manager: { approvals: manager.approvals().map(item => ({ projectId: item.projectId, direction: clip(item.direction, 600), approvedAt: item.approvedAt })),
       budget: manager.usage() } } : {}) };
 }

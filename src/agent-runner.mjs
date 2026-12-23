@@ -167,7 +167,7 @@ export function reviewPrompt(run, ticket) {
 }
 
 export class AgentRunner extends EventEmitter {
-  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
+  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
   // file: JSON state file. ops: sandbox operations (see SandboxOps). reporter: Board hooks (see BoardReporter).
   // roster: C-chan's agent roster (#73); with it, every launch must name an active roster agent and follows its policy.
@@ -455,8 +455,13 @@ export class AgentRunner extends EventEmitter {
 
   #runningCount() { return this.#state.runs.filter(run => ['preparing', 'running', 'stopping'].includes(run.state)).length; }
 
+  // For a restart asked for as a server action (#121): is anything running that it would cut off (a run, its wrap-up with
+  // a release or a deploy, the deploy guard)? Queued runs do not count: they stay queued across the restart.
+  busy() { return this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
+  hold(on) { this.#actionHold = on === true; if (!on) this.#pump(); }
+
   #pump() {
-    if (this.#pumping || this.#deployHold) return; // a runner restart for a deploy is coming: queued runs wait for it
+    if (this.#pumping || this.#deployHold || this.#actionHold) return; // a runner restart is coming: queued runs wait for it
     this.#pumping = true;
     try {
       while (this.#runningCount() < this.#limits.maxConcurrent) {
@@ -483,10 +488,12 @@ export class AgentRunner extends EventEmitter {
       this.#set(run, { state: 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
       const { settings, refusal } = mergeSettingsFor(this.#merge, run.repo);
       if (!settings) throw Object.assign(new Error(refusal), { code: 'FORBIDDEN' });
-      const { origin, identity, testCommand, prepareCommand, nodePath } = settings;
+      const { origin, identity, testCommand, prepareCommand, nodePath, isolated } = settings;
       const result = await this.#ops.merge({ repo: run.repo, branch: run.mergeBranch, base: settings.branch, expectedHead: run.mergeHead,
-        ticketNumber: run.ticketNumber, origin, identity, testCommand, prepareCommand, nodePath });
-      const kept = { status: result.status, mergeCommit: result.mergeCommit ?? null, output: text(result.output, 8000) };
+        ticketNumber: run.ticketNumber, origin, identity, testCommand, prepareCommand, nodePath, isolated });
+      // check (#128): whether the test run was isolated from the agents; in the result, on the thread and in the log.
+      const kept = { status: result.status, mergeCommit: result.mergeCommit ?? null, output: text(result.output, 8000), check: result.check ?? null };
+      if (kept.check) this.#log(`merge ${run.id}: ${kept.check}`);
       if (['merged', 'already_merged'].includes(result.status)) outcome = { state: 'succeeded', mergeResult: kept };
       else {
         const code = { conflict: 'MERGE_CONFLICT', tests_failed: 'TESTS_FAILED', moved: 'BRANCH_MOVED' }[result.status] ?? 'MERGE_ERROR';
@@ -499,10 +506,44 @@ export class AgentRunner extends EventEmitter {
     return this.#finish(run, outcome);
   }
 
+  // null: the waiver still holds. Otherwise why it does not, in words for the refusal.
+  async #waiverLost(run) {
+    let projectId;
+    try { projectId = await this.#reporter.projectOf(run.ticketId); }
+    catch (error) {
+      this.#log(`project re-read for ${run.ticketId} failed, the word check applies: ${error?.message}`);
+      return 'the Board could not be read to confirm that the approved project still covers this ticket';
+    }
+    return projectId === run.waivedLimit.projectId && this.#manager?.approved(projectId) ? null
+      : "the owner's approval of the project no longer covers this ticket";
+  }
+
   async #start(run) {
     if (run.mode === 'merge') return this.#startMerge(run);
     let ticket;
     try {
+      // #128: a launch that skipped the word check (#120) is checked again now, after the wait in the queue: the project must
+      // still be approved and the ticket must still be in it. Otherwise today's check applies: an owner's "yes" on the ticket
+      // admits it (and is spent), anything else is refused and a Needs-you is raised.
+      const lost = run.waivedLimit ? await this.#waiverLost(run) : null;
+      if (lost) {
+        const limit = hardLimit(run.instructions) ?? { id: run.waivedLimit.id, label: run.waivedLimit.id };
+        const approval = await Promise.resolve(this.#reporter.ownerApproval?.({ ticketId: run.ticketId, limit, used: [...this.#state.approvals] }))
+          .catch(error => { this.#log(`owner approval check for ${run.ticketId} failed: ${error?.message}`); return null; });
+        if (typeof approval?.requestId === 'string' && !this.#state.approvals.includes(approval.requestId)) {
+          this.#state.approvals.push(approval.requestId);
+          this.#set(run, { ownerApproval: approval.requestId, waivedLimit: null });
+          this.#log(`hard limit ${limit.id} on ${run.ticketId}: owner approval ${approval.requestId} admits run ${run.id}`);
+        } else {
+          let asked = 'A Needs-you for the owner was raised on the ticket.';
+          try { await this.#reporter.hardLimit({ ticketId: run.ticketId, agent: run.agent, limit, instructions: run.instructions, requestId: run.requestId, mode: run.mode }); }
+          catch (error) {
+            this.#log(`hard-limit Needs-you for ${run.agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`);
+            asked = 'The Needs-you for the owner could NOT be raised (see the runner log).';
+          }
+          throw new AgentRunnerError('HARD_LIMIT', `Refused at start: ${limit.label} is a hard limit, and ${lost}. ${asked}`);
+        }
+      }
       // Claim the ticket on the Board and read it; the reporter refuses tickets C-chan's agents may not take.
       // A review run (#73) only reads the ticket: the ticket stays in review, the reviewer never claims it.
       ticket = run.mode === 'review' ? await this.#reporter.beginReview(run) : await this.#reporter.begin(run);
@@ -588,6 +629,11 @@ export class AgentRunner extends EventEmitter {
 
   // Cleanup is confirmed only when the unit is gone and the worktree removed; the Board is told which.
   async #finish(run, outcome) {
+    this.#finishing += 1;
+    try { return await this.#wrapUp(run, outcome); } finally { this.#finishing -= 1; }
+  }
+
+  async #wrapUp(run, outcome) {
     let unitGone = false, worktreeRemoved = run.worktree === null;
     if (run.mode === 'merge') unitGone = true; // no unit and no worktree: the merge works in a throw-away clone
     else try { unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }

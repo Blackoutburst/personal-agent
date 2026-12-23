@@ -15,10 +15,10 @@ One headless `claude` per run, as user `cchan-agents`, in its own transient syst
 
 | Reach | What the code and configuration say |
 |---|---|
-| Files | `ProtectSystem=strict`, `ProtectHome=yes`, `TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro`, `InaccessiblePaths` for logs, mail, backups, `/root`, `/etc/letsencrypt` and `/etc/ssl/private`. The one writable tree is `BindPaths=/var/lib/cchan-agents`. It holds **every** agent's worktrees, the bare clones (`repos/*.git`), `home`, `deps`, `merge`, `release` and `claude` (the agents' Claude Code config). All agents share one Unix user, so one agent can read and write another's worktree and any bare clone. The owner's home is not visible. |
+| Files | `ProtectSystem=strict`, `ProtectHome=yes`, `TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro`, `InaccessiblePaths` for logs, mail, backups, `/root`, `/etc/letsencrypt` and `/etc/ssl/private`. The one writable tree is `BindPaths=/var/lib/cchan-agents`. It holds **every** agent's worktrees, the bare clones (`repos/*.git`), `home`, `deps`, `merge` (test copies of merges, only while the isolated merge check is off), `release` and `claude` (the agents' Claude Code config). All agents share one Unix user, so one agent can read and write another's worktree and any bare clone. The owner's home is not visible. |
 | Network | `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` and nothing else: **unrestricted outbound TCP and UDP**, including loopback. There is no `IPAddressDeny`, no `PrivateNetwork`. `docs/SANDBOX.md` says so ("Network: allowed") and lists the loopback services (companion on 4318, Postgres, Dovecot, game servers) as reachable, each behind its own login. |
 | Credentials | None are written into the sandbox for GitHub, SSH, the Board or the owner (`docs/SANDBOX.md`: "the sandbox holds no credentials"; bare clones use public HTTPS; the agent gets no MCP servers: `--strict-mcp-config` with `{"mcpServers":{}}`). The prompt tells the agent not to look for credentials, but that is a prompt, not a mechanism. The sandbox's **own Claude login** is under `CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`, inside the writable tree, readable by every agent, **until the login relay is turned on** (#129, below). With the relay on, no login is inside the sandbox. |
-| Privilege | `NoNewPrivileges=yes`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `RestrictNamespaces`, no sudo. |
+| Privilege | `NoNewPrivileges=yes`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `RestrictNamespaces`, no sudo. C-chan's server actions ([SERVER-ACTIONS.md](SERVER-ACTIONS.md)) are out of reach too: they need sudo or the runner's socket under `/home`. |
 | Tools | `--permission-mode bypassPermissions`: the sandbox is the only boundary. Review and read-only agents get `Edit,MultiEdit,Write,NotebookEdit` denied, but their Bash is not restricted (the runner checks afterwards that the branch did not change). |
 | Resources | The slice caps CPU (400%), memory (6 GB), tasks (1024); each run has `maxTurns` and `maxSeconds` (config limits). |
 
@@ -63,6 +63,78 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    folder in its place, so an agent could swap the `claude` or `node` of later runs. Read from the permissions, not tried.
    With the relay on, a swapped CLI still finds no login, but it can falsify other runs. A fix would make the root folder
    root-owned.
+   **The same ownership made `setup.sh` dangerous (fixed in #128).** It ran `install -d -o cchan-agents` as root on `home`, `repos`,
+   `worktrees`, `claude` and `logs`, so an agent that put a link to a system folder there would have been given that folder; and root
+   wrote `node` and `claude` through `bin`. **Now** it refuses, before it changes anything, if `/var/lib/cchan-agents` or one of these
+   entries is a symbolic link. For a link that appears after that look: the five folders are made as `cchan-agents`, and root enters
+   `bin`, checks where it really is, and then works only inside the folder it entered. If it says `refused: ...`, find out who made
+   the link before you remove it. Tested without root (`test/sandbox-setup.test.mjs`); a run as root was not tried.
+7. **Agents could influence the check that decides a merge (found in #120, built in #128, closed once the owner turns it on).**
+   See [The merge check](#the-merge-check-128) below.
+8. **A queued launch re-checks the waiver at start (#128).** A work or review launch that skipped the word check (#120) is
+   asked again right before it starts: the Board must still say the ticket is in that project and the manager must still hold
+   the approval. If not, or if the Board cannot be read, today's check applies: an owner's "yes" on the ticket admits the run and is
+   spent; otherwise it fails with `HARD_LIMIT` and a Needs-you is raised. The error says which of the two it was, and whether the
+   Needs-you could be raised. No owner step.
+9. **Git ran as the owner inside the agents' clone (found and fixed in #128).** The runner read branch heads with `git rev-list`
+   in `repos/<repo>.git` as the owner account. Agents can write that clone's `config`, and git runs commands named there: with
+   the server's git 2.34.1, a "promisor remote" with a missing commit made that `rev-list` run a command of the agent's choice.
+   Tried on throw-away repositories, not on the server's. The owner account holds the push credentials. **Now** these reads run
+   as the sandbox user, and the reviewed branch reaches the merge as a bundle that user makes; the owner's git only reads the
+   bundle, and the reviewed commit's hash decides whether the content is right. No owner step. By hand: do not run git as
+   yourself in `/var/lib/cchan-agents/repos/` or in a worktree, and not as `cchan-agents` outside the sandbox either: a fetch can run commands
+   named in that clone's config. Use `sudo cchan-sandbox-run -- git -C /var/lib/cchan-agents/repos/<repo>.git ...`. The
+   `Review: git fetch ...` line on the tickets still names that clone; to get a branch out safely, let
+   `sudo cchan-sandbox-run -- git -C ... bundle create - <branch> > <file>` write a bundle and fetch from that file.
+10. **The desktop release build still runs as the agents' user (seen in #128, not changed).** `src/desktop-release.mjs` builds the
+   installer in `/var/lib/cchan-agents/release` with the agents' HOME and npm cache, so gap 7's routes exist there too. It is off
+   by default (`config.release.desktop`). Suggested follow-up: the same kind of unit.
+
+## The merge check (#128)
+
+**State: built and tested without the real unit, off by default. The owner turns it on with the steps below.**
+
+The merge check makes a copy of the merge result, installs its packages, runs its tests, and so decides whether it is pushed.
+Until #128 it did that as `cchan-agents`, in the agents' folders.
+
+**With `config.merge.isolated: true`** each check is one systemd unit (`cchan-sandbox-run --merge`, `ops/sandbox/properties-merge`,
+`ops/sandbox/merge-check.sh`):
+
+- It has a user of its own that systemd makes for this unit and drops afterwards (`DynamicUser`, as for the login relay).
+- It can write only its private `/tmp` and `/var/tmp`. They start empty, other users cannot enter them, and they are deleted with
+  the unit. HOME, the npm cache, the copy and `node_modules` are all in there, so every check installs from nothing and leaves
+  nothing for the next one.
+- `/var/lib/cchan-agents`, `/home` (push credentials) and `/dev/shm` do not exist or cannot be opened in there.
+- `node` and the script are root-owned copies in `/usr/local/lib/cchan-sandbox`. **The check no longer depends on
+  `/var/lib/cchan-agents/bin`** (gap 6, #130); `config.merge.nodePath` is ignored. Without isolation it still depends on it.
+- The merged commit comes in on stdin from the runner. The script looks at its own isolation before any merged code runs and stops
+  if it is not isolated. A pass needs exit 0 **and** a line with a random word made for this check.
+
+| Route for an agent | With isolation |
+|---|---|
+| Shared `deps/` cache, npm download cache | Not visible; installed from the lock file with an empty cache |
+| `node_modules` in a folder above the copy, or in HOME | The folders above are root's or the unit's own, and empty |
+| `.npmrc`, `.gitconfig` (hooks) in HOME | HOME is new and empty |
+| Editing the copy during the run | Another user, a folder the agents cannot enter |
+| Replacing `bin/node` | Not used |
+| Config or hooks in the agents' bare clone | Read only by the sandbox user; the content is checked by commit hash (gap 9) |
+| Something left behind by an earlier merge | Deleted with its unit; a folder that is not empty is refused |
+
+**Off (the state until the steps are done):** merges work as before, and the merge result, the ticket thread and the runner log say
+`CHECK NOT ISOLATED`. **On:** if the unit, the user, the script or the profile is missing or broken, the merge is refused
+(`MERGE_ERROR`, "Check refused: ..." and "Refused: the isolated merge check could not run" with the reason) and the ticket stays in
+review. `Check isolated` appears only after the script confirmed its isolation and came to a result. It never falls back.
+
+**What stays open with isolation on:**
+
+- The network is shared, because npm needs it. An agent can listen on a loopback port, so a test that talks to a *fixed* local port
+  could meet an agent's server. It can also occupy the CPU and memory both share (one slice), which can fail a check, not pass it.
+- The unit also shares abstract Unix sockets (names without a file) with the agents, because it shares their network. A test that
+  connects to a *fixed* abstract name could meet an agent's server. Sockets that are files are not visible.
+- The tests are the branch's own. A branch whose tests always pass gets past any check; that is what the review is for.
+
+**Time added per merge: about 5 s, more under load.** Measured with an empty npm cache: 4.6 to 5.7 s for the install, and once 10 s
+under light load. Linking the old cache took under 0.1 s.
 
 ## The login relay (#129)
 
@@ -258,3 +330,68 @@ The sandbox then holds a login that agents can read again: gap 4 is open.
   server (step 4 does that), a real model answer through the relay (step 7), and the provider accepting and reporting usage for a
   `setup-token` login (step 9). The steps were checked against the code, the deploy scripts and the installed runner unit, but
   not run as a whole.
+
+## Steps for the owner (#128)
+
+As `ubuntu` on the server, when no agent is running, after this is merged and deployed. The order matters: the setting comes last.
+
+1. **Check that the new release is live:**
+   ```sh
+   ls /home/ubuntu/personal-agent/current/ops/sandbox/merge-check.sh
+   ```
+   You see the path. `No such file`: deploy first.
+2. **Install.** This is the normal sandbox setup. It also refreshes the agents' `node` and `claude` with the server's current ones.
+   ```sh
+   sudo bash /home/ubuntu/personal-agent/current/ops/sandbox/setup.sh
+   ls -l /usr/local/lib/cchan-sandbox/{bin/node,merge-check.sh,properties-merge}
+   ```
+   You see `cchan sandbox installed: ...`, then three files that belong to `root root`.
+3. **Check the isolation:**
+   ```sh
+   sudo -n /usr/local/sbin/cchan-sandbox-run --merge -- /usr/local/lib/cchan-sandbox/merge-check.sh --self-check; echo "exit $?"
+   ```
+   You see `merge check: isolated as run-u...` (the name and number differ each time), the node version,
+   `merge check: isolation PASS` and `exit 0`. Anything else: stop here. Nothing has changed for merges yet.
+4. **Check that npm works in there:**
+   ```sh
+   sudo -n /usr/local/sbin/cchan-sandbox-run --merge -- sh -c 'NODE_PATH=/usr/share/nodejs npm --version && NODE_PATH=/usr/share/nodejs npm view mineflayer@4.39.0 version'
+   ```
+   You see npm's version and `4.39.0`.
+5. **Turn it on.** In `/home/ubuntu/.config/cchan-agent-runner/config.json`, inside `"merge"`: add `"isolated": true,` and set
+   `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]`. Then:
+   ```sh
+   python3 -m json.tool /home/ubuntu/.config/cchan-agent-runner/config.json > /dev/null && echo "config ok"
+   sudo systemctl restart cchan-agent-runner; sleep 3
+   sudo journalctl -u cchan-agent-runner --since -1min -o cat | grep -o 'merge check.*'
+   ```
+   You see `config ok` and `merge check isolated`. `NOT isolated`: the setting is not inside `"merge"`.
+6. **Check the first merge.** Its ticket thread says `Check isolated: ...`. If it says `Check refused: ...`, nothing was merged; send the
+   text to C-chan or undo. The switch covers every repo, so look at the first `uhcos` merge as well: its `make all` was not
+   tried in this unit.
+
+If you skip all of this, merges keep working and say `CHECK NOT ISOLATED`. Setting `--fresh` alone (step 5) already closes the
+shared `deps/` cache, but none of the other routes.
+
+Later: a server release does not update these root-owned files. After a change in `ops/sandbox/` run steps 2 and 3 again. Rolling the
+server back to a release from before #128 makes the runner ignore the setting: merges then run without isolation and do not say so.
+
+### Undo (#128)
+
+1. In the runner config set `"isolated": false` inside `"merge"`, or remove the line. `--fresh` can stay.
+2. `sudo systemctl restart cchan-agent-runner`. The check from step 5 now shows `merge check NOT isolated`.
+3. Optional: `sudo rm -r /usr/local/lib/cchan-sandbox/{bin,merge-check.sh,properties-merge}`. There is no user to remove.
+
+### Checked, and not checked (#128)
+
+- **Checked here** (`test/merge-check.test.mjs`), with the real `merge-check.sh` in a stand-in for the unit (clean environment, new
+  empty temp folder, same Unix user): each route in the table except the `bin/node` swap and the shared `deps/` link was tried
+  against the old check, where it works, and against the new one, where it does not. The `deps/` link has its own test
+  (`test/install-deps.test.mjs`). Also: every refusal, two checks at once, the wrapper's `--merge` profile with a fake `systemd-run`,
+  the clone-config attack, and the whole suite
+  inside the script, as four checks at once. In that run three Minecraft timing tests (`t70`) failed from load; that file passes on
+  its own in the script, and two of the three also fail on the old `main` when eight copies run at once.
+- **Not checked here**, because the sandbox has no root and no second user: that systemd starts `properties-merge` on this server
+  (step 3); that the running copy cannot be opened by `cchan-agents`, that `/home` and `/var/lib/cchan-agents` are gone and that
+  `/tmp` is deleted afterwards (systemd's documented behaviour; step 3 checks the first two from the inside, nothing checks the
+  deletion except that the next check refuses a folder that is not empty); npm's download from inside the unit (step 4); that the
+  owner's sudo rule accepts `--merge` (step 3); a real isolated merge with its push (step 6).

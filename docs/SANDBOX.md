@@ -109,7 +109,11 @@ browser used to operate the app is set up by `node ops/verify/verify.mjs setup`;
 ```sh
 sudo ops/sandbox/setup.sh                                    # idempotent; also refreshes node/claude/tools
 sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/verify.sh
+sudo cchan-sandbox-run --merge -- /usr/local/lib/cchan-sandbox/merge-check.sh --self-check   # the merge check's own unit (#128)
 ```
+
+`--merge` is a second profile (`properties-merge`) for the merge check only, with its own user and no access to
+`/var/lib/cchan-agents`: [AGENT-REACH.md](AGENT-REACH.md#the-merge-check-128).
 
 `verify.sh` prints one line per check, never any file content. It checks that the owners' homes and credentials,
 other services' data, TLS keys, logs, mail, `/root`, `/etc/shadow` and other users' processes are unreadable. It also

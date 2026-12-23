@@ -1212,7 +1212,7 @@ export class Conversations {
         .filter(Boolean).join('\n')).filter(Boolean).join('\n');
       if (spoken.some(list => list.length)) this.#tx(() => burst.forEach((item, index) => { if (spoken[index].length) this.#append(threadId, { type: 'message', messageId: item.user_message_id }); }));
       const incoming = received.flat().filter(file => !file.voice);
-      fileTools = this.#fileToolsForTurn(companionId, { threadId, requestId, ownerText:user.text, current: live, attach: file => {
+      fileTools = this.#fileToolsForTurn(companionId, { threadId, requestId, ownerText:user.text, tokenApi: fromTokenApi(burst), current: live, attach: file => {
         if (!live()) throw new FileError('FILE_TURN_ENDED', 409);
         this.#tx(() => {
           if (!live()) throw new FileError('FILE_TURN_ENDED', 409);
