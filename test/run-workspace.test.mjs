@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -184,6 +184,25 @@ test('many runs that start and end at once share one store without errors, also 
     }
   }));
   assert.deepEqual(readdirSync(join(w.root, 'repos', 'demo.git')).filter(name => name.startsWith('config')), ['config']);
+});
+
+test('cleanup keeps a damaged repository and does not follow a link in its place (#141)', async t => {
+  const w = await world(t), repo = join(w.root, 'runs', 'u.git'), aside = join(w.dir, 'aside.git'), branch = 'agent/a/t1';
+  const step = (...args) => JSON.parse(spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }).stdout);
+  const finish = () => step('finish', w.root, 'u', 'demo', w.origin, branch), prepare = () => assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, branch, 'main').ok, true);
+  prepare(); const head = readFileSync(join(repo, 'HEAD'));
+  rmSync(join(repo, 'HEAD')); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no HEAD: kept'); writeFileSync(join(repo, 'HEAD'), head);
+  w.git(repo, 'update-ref', '-d', `refs/heads/${branch}`); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no branch: kept');
+  for (const target of [aside, join(w.dir, 'nothing')]) {
+    if (target === aside) renameSync(repo, aside);
+    const before = existsSync(aside) && readdirSync(aside); symlinkSync(target, repo);
+    assert.equal(finish().code, 'LINK'); assert.ok(lstatSync(repo).isSymbolicLink()); assert.deepEqual(readdirSync(aside), before); rmSync(repo);
+  }
+  prepare(); assert.equal(finish().removed, true); assert.ok(!existsSync(repo));
+});
+
+test('the script has nothing that systemd would change in an argument (#141)', () => {
+  assert.doesNotMatch(readFileSync(SCRIPT, 'utf8'), /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\$/);
 });
 
 test('the start step refuses a /tmp that is used or shared, and a branch that moved (#141)', async t => {

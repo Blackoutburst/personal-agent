@@ -2,10 +2,13 @@
 # release, which agents cannot see, and passes the text to `bash -c` inside the sandbox (src/agent-sandbox-ops.mjs).
 #   prepare ROOT ID REPO URL BRANCH BASE [REVIEW_BRANCH]   a new repository for this run: ROOT/runs/ID.git
 #   start   ROOT ID TMP NAME BRANCH HEAD command...        in the run's own unit: new HOME, config and checkout, then the command
-#   finish  ROOT ID REPO URL BRANCH                        the run's branch goes back to the store, its repository is deleted
+#   finish  ROOT ID REPO URL BRANCH                        the run's branch goes back to the store, its repository is deleted;
+#                                                          BRANCH - : the run never started, there is nothing to save
 # ROOT/repos/REPO.git is only a store for agent branches. Earlier runs can write there, so nothing in it is used but the
 # branches: a fetch computes every object's hash again. TMP is the unit's private /tmp, which systemd deletes with the unit.
 # prepare and finish print one JSON line; start prints nothing on stdout unless it refuses.
+# This text is an argument of a systemd unit, and systemd changes arguments: a variable written as dollar, brace, name, brace is
+# replaced by the unit's environment, and two dollar signs become one. So write $name, and BASHPID for the process number. Tested.
 set -uo pipefail
 umask 027
 what=$1 ROOT=$2 ID=$3; shift 3
@@ -57,9 +60,11 @@ start)
 finish)
   repo=$1 url=$2 branch=$3 store=$ROOT/repos/$1.git
   cd / || exit 2
+  [ ! -L "$G" ] || stop LINK "the repository of this run was replaced by a link; nothing was saved or deleted"
   if [ -d "$G" ]; then
     clean "$G" false "$url" && clean "$store" true "$url" || stop FAILED "no branch store"
-    if has "$G" "refs/heads/$branch"; then
+    if [ "$branch" != - ]; then
+      has "$G" "refs/heads/$branch" || stop NOT_SAVED "the repository of this run is damaged or its branch is gone; it is kept"
       git --git-dir="$store" fetch --quiet --no-tags --no-write-fetch-head "$G" "+refs/heads/$branch:refs/heads/$branch" >&2 || stop NOT_SAVED "the branch could not be saved; the repository of this run is kept"
     fi
     chmod -R u+rwX "$G" 2>/dev/null; rm -rf "$G"

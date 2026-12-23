@@ -86,12 +86,12 @@ export class SandboxOps {
   }
 
   // After the unit is gone: keep the branch, delete the run's repository, and see that systemd deleted its private /tmp.
-  // A run that started before #141 has a worktree in the agents' folder.
+  // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
   async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
     if (worktree?.startsWith(this.#root + '/worktrees/')) return this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
-    await this.#workspace('finish', unit, repo, this.#url(repo, origin), branch);
+    await this.#workspace('finish', unit, repo, this.#url(repo, origin), worktree ? branch : '-');
     return { removed: await this.#tmpGone(unit) };
   }
 
