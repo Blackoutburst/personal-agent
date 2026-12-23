@@ -144,6 +144,6 @@ notifications and the iOS client remain separate unfinished parts of that ticket
 > **Restructured 2 November 2026.** The current plan is [docs/PLAN.md](docs/PLAN.md); the original v1 plan is archived in [docs/PLAN-V1-CODEX-ARCHIVE.md](docs/PLAN-V1-CODEX-ARCHIVE.md). Retained foundation interfaces and prototype pages are distinguished below from the current companion.
 
 
-A private Blackoutburst companion with web and Android clients, authenticated conversations and each owner's own Claude Code or Codex runtime. See [the companion](docs/COMPANION.md), [runtime configuration](docs/RUNTIME.md) and the current [operations runbook](docs/OPERATIONS.md).
+A private Blackoutburst companion with web and Android clients, authenticated conversations and each owner's own Claude Code or Codex runtime. See [the companion](docs/COMPANION.md), [runtime configuration](docs/RUNTIME.md) and the current [operations runbook](docs/OPERATIONS.md). Small native clients can chat through a revocable chat-only token: see the [chat client API](docs/CHAT-API.md).
 
 The default mode is `unavailable`. An explicit `demo` mode displays synthetic preview data and labels the account and Board adapters `development-double`. Neither mode contacts an account authority. Explicit `account` mode enables fresh platform-session checks, invited-user provisioning, private APIs and native turns when an owner runtime is configured. Missing runtime configuration remains explicitly unavailable. Local startup does not deploy or sign anyone into a provider.

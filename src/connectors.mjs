@@ -10,13 +10,13 @@ export class ConnectorError extends Error {
 }
 
 export class Connectors {
-  #db; #now; #discord; #boardConfigured; #github; #x; #mail; #studioMember; #minecraft;
+  #db; #now; #discord; #boardConfigured; #github; #x; #mail; #studioMember; #minecraft; #chatTokens;
   // discord: () => the DiscordBridge or null (created after the conversations it serves).
   // studioMember(companionId), when given: whether this owner belongs to a Studio, so their companion gets the shared Studio calendar (#65).
   // minecraft: () => the MinecraftConnector (#68) or null; shown only to owners the admin set it up for.
-  constructor({ store, now = Date.now, discord = () => null, boardConfigured = () => false, github = () => null, x = () => null, mail = () => null, studioMember = null, minecraft = () => null }) {
+  constructor({ store, now = Date.now, discord = () => null, boardConfigured = () => false, github = () => null, x = () => null, mail = () => null, studioMember = null, minecraft = () => null, chatTokens = null }) {
     this.#db = store.db; this.#now = now; this.#discord = discord; this.#boardConfigured = boardConfigured; this.#github = github; this.#x = x; this.#mail = mail; this.#studioMember = studioMember;
-    this.#minecraft = minecraft;
+    this.#minecraft = minecraft; this.#chatTokens = chatTokens;
     this.#db.exec(`CREATE TABLE IF NOT EXISTS connector_settings(companion_id TEXT NOT NULL, connector TEXT NOT NULL,
       enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(companion_id, connector))`);
   }
@@ -95,6 +95,14 @@ export class Connectors {
           : x.key ? `FxTwitter first, then your own X API key (added ${day(x.keyAddedAt)}).` : 'Through FxTwitter (free, no key). Optional: add your own X API key as a backup.') + last,
         actions: x.key ? ['replace', 'remove'] : ['add'] });
     }
+    // Chat client (#118): chat-only tokens for small native clients (docs/CHAT-API.md). Only an id, a label and times are listed.
+    if (this.#chatTokens) {
+      const tokens = this.#chatTokens.list(companionId);
+      items.push({ id: 'chat', name: 'Chat client', purpose: 'Let a small app of yours (an OS, a gadget) talk with me in our main chat. Its token can only send and read chat messages: nothing else, and you can revoke it at any time.',
+        state: tokens.length ? 'connected' : 'not_connected',
+        detail: tokens.length ? `${tokens.length} token${tokens.length === 1 ? '' : 's'} active` : null,
+        tokens, actions: ['create'] });
+    }
     return { connectors: items };
   }
 
@@ -107,6 +115,18 @@ export class Connectors {
     this.#db.prepare(`INSERT INTO connector_settings(companion_id, connector, enabled, updated_at) VALUES(?,?,?,?)
       ON CONFLICT(companion_id, connector) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at`)
       .run(companionId, connector, enabled ? 1 : 0, this.#now());
+    return this.list(companionId);
+  }
+
+  // Chat client tokens (#118). The new token is returned once, next to the refreshed list; it is never stored or listed.
+  chatTokenCreate(companionId, label) {
+    if (!this.#chatTokens) throw new ConnectorError('CONNECTOR_UNAVAILABLE', 409);
+    const { id, token } = this.#chatTokens.create(companionId, label);
+    return { ...this.list(companionId), created: { id, token } };
+  }
+  chatTokenRevoke(companionId, id) {
+    if (!this.#chatTokens) throw new ConnectorError('CONNECTOR_UNAVAILABLE', 409);
+    this.#chatTokens.revoke(companionId, id);
     return this.list(companionId);
   }
 

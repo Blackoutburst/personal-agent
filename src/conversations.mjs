@@ -533,6 +533,56 @@ export class Conversations {
     return this.#write(companionId, op);
   }
 
+  // #118: the chat-only client surface (src/chat-api.mjs). Both calls are bound to the owner's main (ongoing) conversation;
+  // there is no thread argument. The retry key becomes the request id ("cl-" keeps it apart from the apps' own ids), so
+  // sending the same key and text again returns the first result and posts nothing.
+  clientSend(companionId, key, text) {
+    const threadId = this.ongoingThread(companionId);
+    const op = parseRequest({ action: 'submit', requestId: 'cl-' + key, threadId, text });
+    const duplicate = Boolean(this.#db.prepare('SELECT 1 FROM conv_requests WHERE companion_id=? AND request_id=?').get(companionId, op.requestId));
+    const { accepted } = this.#write(companionId, op);
+    const row = this.#db.prepare('SELECT rowid AS r FROM conv_messages WHERE id=?').get(accepted.messageId);
+    return { id: row?.r ?? 0, duplicate };
+  }
+  // Messages of the main conversation after `after` ('0', 'now', or a cursor returned before). Only the owner's and the
+  // companion's own messages: no peer cards, no Board notes. Feeling tags are removed. At most `maxMessages` and about
+  // `maxBytes` of text per call; `more` says another call is needed right away.
+  // A cursor is "<first 8 hex of the thread id>-<row number>". Deleting the main chat starts a new thread whose row numbers
+  // begin again, so an old cursor (other thread) is detected and reads from the start of the new conversation.
+  // A reply is saved while it is still being written and updated in place: the cursor never moves past a reply whose turn
+  // is still running (nor past anything after it), so the finished text is delivered. A turn that ends in any state
+  // (complete, error, cancelled) releases it; one that has run longer than `holdMs` is released too.
+  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
+    const threadId = this.ongoingThread(companionId), prefix = threadId.slice(0, 8);
+    const match = /^([0-9a-f]{8})-(0|[1-9][0-9]{0,15})$/.exec(String(after));
+    const from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
+    const cursorOf = row => `${prefix}-${row}`;
+    return this.#tx(() => {
+      const now = this.#now();
+      const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
+      const open = this.#db.prepare(`SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
+        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`).get(threadId, now - holdMs).r;
+      const stop = open ?? latest + 1;   // first row that may still change
+      if (from === 'now') return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
+      if (from > latest) return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
+      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
+        .all(threadId, from, stop, maxMessages * 3 + 1);
+      const messages = []; let used = 0, cursor = from, more = false;
+      for (const [index, row] of rows.entries()) {
+        const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
+        const text = clientText(full, LIMITS.assistantChars, messageBytes);
+        const cut = text.length < clientText(full, LIMITS.assistantChars, LIMITS.assistantBytes).length;
+        const body = text.trim() ? text : '';
+        if (body && messages.length && (messages.length >= maxMessages || used + Buffer.byteLength(body) > maxBytes)) { more = true; break; }
+        if (index === rows.length - 1 && rows.length > maxMessages * 3) { more = true; break; }
+        cursor = row.r;
+        if (body) { messages.push({ id: row.r, sender: row.role === 'user' ? 'you' : 'companion', at: Math.floor(row.created_at / 1000), text: body, cut }); used += Buffer.byteLength(body); }
+      }
+      if (!more) cursor = Math.max(cursor, Math.min(latest, stop - 1));
+      return { cursor: cursorOf(cursor), more, messages };
+    });
+  }
+
   #board(companionId, op) {
     if (!this.#boardInbox) {
       if (op.action === 'boardInbox') return { version: 1, synthetic: false, threads: [], unread: 0, any: false };
