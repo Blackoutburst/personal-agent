@@ -104,7 +104,12 @@ def unlocked(*args):
     return dropped
 
 
-real_save, real_steps = guard.Guard.save, guard.Guard.steps
+real_save, real_steps, real_begin = guard.Guard.save, guard.Guard.steps, guard.Guard.begin
+
+
+def begun(self, started):
+    point('before_lock')
+    return real_begin(self, started)
 
 
 def saved(self, state, /, **changes):
@@ -125,7 +130,7 @@ def stepped(self, state):
 
 
 real_take_lock, real_drop_lock = guard.take_lock, guard.drop_lock
-guard.take_space, guard.take_lock, guard.drop_lock, guard.Guard.save, guard.Guard.steps = spaced, locked, unlocked, saved, stepped
+guard.take_space, guard.take_lock, guard.drop_lock, guard.Guard.save, guard.Guard.steps, guard.Guard.begin = spaced, locked, unlocked, saved, stepped, begun
 
 
 class Cut(BaseException):
@@ -169,9 +174,7 @@ class Fake:
 
     def systemctl(self, *args):
         self.calls.append(' '.join(args))
-        if args[0] == 'start':
-            point('before_lock')
-        if args[0] == 'restart':
+        if args == ('restart', self.conf.unit):
             if self.plan.get('restart_fails', 0) > 0:
                 self.plan['restart_fails'] -= 1
                 return False, ''
@@ -182,7 +185,7 @@ class Fake:
                 open(shared, 'w').close()
             if self.plan.get('cut_after_restart') == self.calls.count(self.calls[-1]):
                 raise Cut()
-        return self.plan.get('guard_starts', True) or args[0] != 'start', ''
+        return self.plan.get('guard_starts', True) or args[-1] != self.conf.guard, ''
 
     def boot_companion(self):
         self.run += 1
@@ -276,7 +279,7 @@ def main():
                 for number in (signal.SIGHUP, signal.SIGTERM):  # what the default does: the process ends. `ignored`: as under nohup.
                     signal.signal(number, signal.SIG_IGN if signal.Signals(number).name[3:] in step.get('ignored', []) else ends)
                 try:
-                    watched.restore()
+                    watched.restore(machine.systemctl('restart', '--no-block', conf.guard)[0])  # as main() does
                 except KeyboardInterrupt:
                     result['interrupted'] = True
                 except Signalled as error:

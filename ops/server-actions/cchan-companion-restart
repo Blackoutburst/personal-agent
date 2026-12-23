@@ -702,27 +702,19 @@ class Guard:
             shutil.rmtree(self.path('failed.new'), ignore_errors=True)
         return True
 
-    def hold(self):
-        """From here until release(): a closed terminal (SIGHUP), Ctrl-C (SIGINT) or a stop (SIGTERM) is only noted, and let through at one
-        safe point. A signal that was ignored at the start (nohup) stays ignored. Safe to call twice."""
-        if not getattr(self, 'held', None):
-            self.held = Held((signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
-        return self.held
-
-    def restore(self):
-        # Waits for this process's lock and then finishes whatever is left, also when the terminal is closed.
-        # Signals are held back until the lock is gone or the restore is noted (the unit finishes it from there); then the first one is let through.
-        held = self.hold()
+    def restore(self, started=True):
+        """With this process's lock held; `started`: whether the unit waits for it, to finish whatever is left when this process ends.
+        Signals are held back from before the release lock is taken until it is given back or the restore is noted; then the first one acts."""
+        self.held = Held((signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
         try:
-            state = self.begin()
+            state = self.begin(started)
         finally:
-            held.release()  # a held signal ends the process here
+            self.held.release()  # a held signal ends the process here
         if not state:
             raise Refused('INTERRUPTED', 'Stopped before anything was changed. Run the same command again.')
         return self.steps(state)
 
-    def begin(self):
-        started, _ = self.system.systemctl('start', '--no-block', self.conf.guard)
+    def begin(self, started):
         state, nothing = self.load(), Refused('NO_SPACE', 'The disk is full, so nothing was changed or restarted. Free some space, then run the same command again.')
         going = bool(state) and state['state'] not in FINAL
         if not going:
@@ -799,19 +791,32 @@ def main(args):
                           'saved': saved and {'release': saved[1]['release'], 'savedAt': saved[1]['savedAt'], 'files': [item['path'] for item in saved[1]['files']]}}))
         return 0
     by_hand = args in (['restore'], ['restore', 'old'])
-    if by_hand:  # stops the unit first; that ends its lock
+    if by_hand:
         guard.may_restore(len(args) == 2)
-        guard.hold()  # from before the first change
-        guard.system.systemctl('stop', conf.guard)
+    # Two locks. The folder's own (no new file, so it works on a full disk) is a restore by hand's until it ends; the unit only passes through it
+    # at its start. So one `restart` of the unit is enough to take over: it ends the countdown's process, and the new one waits behind this
+    # one. Whenever this process ends, however it ends, the unit is there and goes on. Until restore() a signal can therefore simply end it.
+    turn, started = os.open(conf.root, os.O_RDONLY), True
+    if by_hand or args == ['drive']:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+    if by_hand:
+        started = guard.system.systemctl('restart', '--no-block', conf.guard)[0]
+    else:
+        os.close(turn)
     with open(guard.path('lock'), 'w') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] or by_hand else fcntl.LOCK_NB))  # by hand: an arm takes moments
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] or by_hand and started else fcntl.LOCK_NB))  # by hand: the old process or an arm takes moments
         except BlockingIOError:
+            if by_hand:
+                raise Refused('NOT_STOPPED', 'The restart in progress could not be interrupted, because systemctl failed. Nothing was changed, and it goes on. Run the same '
+                              'command again. If that does not help: sudo systemctl stop %s, then the same command again.' % conf.guard)
             raise Refused('BUSY', 'A restart is already in progress.')
+        if not started:
+            say('the unit that finishes a restore that is cut off could not be started: leave this running until it answers. If it is cut off, run the same command again')
         if args == ['drive']:
             guard.drive()
         elif by_hand:
-            result = guard.restore()
+            result = guard.restore(started)
             print(json.dumps({'ok': result == 'rolled_back', 'state': result}))
             return 0 if result == 'rolled_back' else 2
         elif len(args) == 3 and args[0] == 'arm' and re.fullmatch(r'[0-9]{2,3}', args[1]) and SECONDS[0] <= int(args[1]) <= SECONDS[1] and re.fullmatch(JOB, args[2]):

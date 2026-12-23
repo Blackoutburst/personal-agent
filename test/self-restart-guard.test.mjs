@@ -283,7 +283,7 @@ test('restore by hand on a full disk, no restart in progress: it works, or nothi
     seen.push(r.refused ?? r.state);
     if (!r.refused) { assert.deepEqual([r.state, r.restarts, r.config], ['rolled_back', 1, GOOD], `${kind}, room ${room}`); assert.ok(!existsSync(m.p.lock)); continue; }
     assert.match(r.message, /nothing was changed or restarted\. Free some space, then run the same command again/);
-    assert.deepEqual([r.state, r.restarts, r.config, r.calls], ['confirmed', 0, BAD, ['start --no-block cchan-companion-restart.service']], `${kind}, room ${room}`);
+    assert.deepEqual([r.state, r.restarts, r.config, r.calls], ['confirmed', 0, BAD, ['restart --no-block cchan-companion-restart.service']], `${kind}, room ${room}`);
     assert.deepEqual(names(m), before, `no lock and no other file is left, ${kind}, room ${room}`);
     const [idle, again] = m.run({ do: 'drive' }, { do: 'restore', old: true });
     assert.deepEqual([idle.state, idle.restarts, idle.config], ['confirmed', 0, BAD], 'nothing goes on by itself'); assert.deepEqual([again.state, again.config], ['rolled_back', GOOD]);
@@ -301,7 +301,7 @@ test('restore by hand interrupted during the space check: nothing is changed and
   assert.deepEqual([again.refused, again.state, again.config], [undefined, 'rolled_back', GOOD], 'the next try is not answered with RELEASE_RUNNING');
   // During a countdown the lock is the countdown's own: the interrupt leaves it, and the countdown goes on to its end.
   const c = machine(t), [, , cut, end] = c.run(...broken(c.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', interrupt: true }, { do: 'drive' });
-  assert.deepEqual([cut.interrupted, cut.state, cut.restarts], [true, 'waiting', 0]);
+  assert.deepEqual([cut.interrupted, cut.state, cut.restarts, cut.lock], [true, 'waiting', 0, true]);
   assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD]); assert.ok(!existsSync(c.p.lock));
 });
 
@@ -339,7 +339,7 @@ test('restore by hand: a signal after the space check refused leaves no lock, an
   assert.ok(hit.length > 0, 'the moment after a refused check was reached');
   for (const at of ['before_lock', 'check']) { // a countdown takes no lock of its own
     const c = machine(t), [, , cut, end] = c.run(...broken(c.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', signals: { at, names: ['HUP', 'TERM'] } }, { do: 'drive' });
-    assert.deepEqual([cut.signalled, cut.state, cut.restarts], ['SIGHUP', 'waiting', 0], at); assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD], at); assert.ok(!existsSync(c.p.lock));
+    assert.deepEqual([cut.signalled, cut.state, cut.restarts, cut.lock], ['SIGHUP', 'waiting', 0, true], at); assert.deepEqual([end.state, end.reason, end.config], ['rolled_back', 'NO_ANSWER', GOOD], at); assert.ok(!existsSync(c.p.lock));
   }
 });
 
@@ -372,7 +372,7 @@ test('restore by hand on a full disk during a countdown: the countdown ends, and
 
 test('restore by hand on a full disk during a countdown, and the unit cannot be started: the answer says nothing goes on by itself', t => {
   const m = machine(t), r = m.run(...broken(m.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', fault: 'disk', plan: { guard_starts: false } })[2];
-  assert.deepEqual([r.refused, r.state, r.restarts, r.config], ['NO_SPACE', 'rolling_back', 0, BAD]); assert.deepEqual(r.calls, ['start --no-block cchan-companion-restart.service']);
+  assert.deepEqual([r.refused, r.state, r.restarts, r.config], ['NO_SPACE', 'rolling_back', 0, BAD]); assert.deepEqual(r.calls, ['restart --no-block cchan-companion-restart.service']);
   assert.match(r.message, /could not be started, so nothing goes on by itself\. Free some space, then run the same command again/); assert.ok(!r.message.includes('goes on by itself,'));
 });
 
@@ -386,9 +386,9 @@ test('command line: restore by hand with a real process; bounds; nothing without
   const r = cli('restore', 'old'); assert.match(r.stderr, /putting back: release a{12}, saved/);
   assert.equal(r.stderr.includes('Traceback'), false, r.stderr);
   assert.equal(readFileSync(p.owners, 'utf8'), GOOD); assert.deepEqual(JSON.parse(r.stdout), { ok: false, state: 'rollback_failed' }, 'no server answers here'); assert.equal(r.status, 2);
-  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter(line => !line.startsWith('show')), ['stop cchan-companion-restart.service', 'start --no-block cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter(line => !line.startsWith('show')), ['restart --no-block cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
   assert.equal(JSON.parse(cli('status').stdout).saved.release, `releases/${A}`);
-  // While an arm holds the lock, restore waits for it: it has just stopped the unit that the arm counts on.
+  // While an arm holds the lock, restore waits for it.
   const holder = 'import fcntl,subprocess,sys,time\nf=open(sys.argv[1],"w");fcntl.flock(f,2)\np=subprocess.Popen(sys.argv[2:],stdout=subprocess.PIPE,text=True,close_fds=True)\ntime.sleep(.5);print(p.poll());f.close();print(p.communicate()[0])';
   const waits = spawnSync('python3', ['-c', holder, join(p.state, 'lock'), GUARD, 'restore', 'old'], { encoding: 'utf8', env: cliEnv }); assert.match(waits.stdout, /^None\n.*"rollback_failed"/);
   for (const args of [[], ['arm'], ['arm', '59', 'x'], ['arm', '59', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '601', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '180', '../x'], ['restart'], ['restore', 'x']]) assert.equal(JSON.parse(cli(...args).stdout).code, 'UNKNOWN', args.join(' '));
