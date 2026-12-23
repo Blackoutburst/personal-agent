@@ -258,10 +258,33 @@ test('restore by hand: a saved state from another time is named with its release
   assert.equal(g.run({ do: 'deploy', sha: B }, { do: 'deploy', sha: B }, { do: 'restore' })[2].refused, 'OLD_STATE');
 });
 
-test('restore by hand on a full disk: says so at once, and the unit finishes it when there is space', t => {
-  const m = machine(t), r = m.run(arm({ at: [confirm()] }), { do: 'restore', fault: 'full', edit: { [m.p.owners]: BAD } }, { do: 'drive', fault: null });
-  assert.deepEqual([r[1].refused, r[1].restarts, r[1].config], ['NO_SPACE', 0, BAD]); assert.match(r[1].message, /Free some space/); assert.ok(r[1].calls.includes('start --no-block cchan-companion-restart.service'));
-  assert.deepEqual([r[2].state, r[2].restarts, r[2].config], ['rolled_back', 1, GOOD]); assert.ok(!existsSync(m.p.lock));
+// The fault 'disk' fails at the file calls themselves, wherever the guard makes them, after `room` more that still work.
+test('restore by hand on a full disk, no restart in progress: it works, or nothing at all is changed', t => {
+  const names = m => [m.p.release, m.p.config, m.p.units, m.p.state].map(dir => readdirSync(dir)), seen = [];
+  const plain = machine(t); plain.run(arm({ at: [confirm()] })); const before = names(plain);
+  for (let n = 0; n < 50; n++) {
+    const kind = n % 2 ? 'disk late' : 'disk', room = n >> 1;
+    const m = machine(t), at = [fault(null, 60, 1)]; // when it waits for space, there is some after a while
+    const r = m.run(arm({ at: [confirm()] }), { do: 'restore', fault: kind, room, edit: { [m.p.owners]: BAD }, plan: { at } })[1];
+    seen.push(r.refused ?? r.state);
+    if (!r.refused) { assert.deepEqual([r.state, r.restarts, r.config], ['rolled_back', 1, GOOD], `${kind}, room ${room}`); assert.ok(!existsSync(m.p.lock)); continue; }
+    assert.match(r.message, /nothing was changed or restarted\. Free some space, then run the same command again/);
+    assert.deepEqual([r.state, r.restarts, r.config, r.calls], ['confirmed', 0, BAD, ['start --no-block cchan-companion-restart.service']], `${kind}, room ${room}`);
+    assert.deepEqual(names(m), before, `no lock and no other file is left, ${kind}, room ${room}`);
+    const [idle, again] = m.run({ do: 'drive' }, { do: 'restore', old: true });
+    assert.deepEqual([idle.state, idle.restarts, idle.config], ['confirmed', 0, BAD], 'nothing goes on by itself'); assert.deepEqual([again.state, again.config], ['rolled_back', GOOD]);
+  }
+  assert.deepEqual([...new Set(seen)], ['NO_SPACE', 'rolled_back']); assert.equal(seen[0], 'NO_SPACE'); assert.equal(seen.at(-1), 'rolled_back');
+});
+
+test('restore by hand on a full disk during a countdown: the countdown ends, and the restore goes on by itself or with the same command', t => {
+  for (const next of [{ do: 'drive', fault: null }, { do: 'restore', fault: null }]) {
+    const m = machine(t), r = m.run(...broken(m.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', fault: 'disk' }, next);
+    assert.equal(r[1].state, 'waiting'); assert.deepEqual([r[2].refused, r[2].state, r[2].restarts, r[2].config], ['NO_SPACE', 'rolling_back', 0, BAD]);
+    assert.match(r[2].message, /nothing was restarted yet.*Free some space: the restore then goes on by itself, or run the same command again/);
+    assert.deepEqual([r[3].state, r[3].reason, r[3].restarts, r[3].config], ['rolled_back', 'BY_HAND', 1, GOOD]); assert.ok(!existsSync(m.p.lock));
+    assert.equal(readFileSync(join(m.p.state, 'failed', '1'), 'utf8'), BAD, 'the edit is kept aside');
+  }
 });
 
 test('command line: restore by hand with a real process; bounds; nothing without root', t => {

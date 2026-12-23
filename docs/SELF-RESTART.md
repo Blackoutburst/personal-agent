@@ -122,7 +122,15 @@ sudo cchan-companion-restart restore old
 No extra word is needed during a countdown, when the saved state belongs to the running process or is exactly what is on disk, and
 after a failed rollback as long as nothing was changed since. To undo only a release, `ops/release.mjs rollback` is the right command.
 
-If it answers `NO_SPACE`, the disk is full: free some space. The unit then finishes the restore by itself; it does so too if the terminal is closed in the middle.
+If it answers `NO_SPACE`, the disk is full: **free some space, then run the same command again.** Before it changes anything it tries out
+whether everything fits. What happened depends on whether a restart was in progress; the answer says which:
+
+- No restart in progress: nothing was changed, the service was not touched, and no lock is left. Nothing goes on by itself.
+- During a countdown: the countdown has ended and the restore is noted, so the new setup can no longer be confirmed. Nothing was restarted yet.
+  As soon as there is space the unit finishes the restore by itself; the same command does it too. If not even that could be noted, the
+  answer is the first one and the countdown goes on.
+
+If the disk fills up in the moment after that check, the command says so and waits for space. If the terminal is closed in the middle, the unit finishes the restore.
 
 If it answers `RELEASE_RUNNING` and no release is running, a lock was left behind: `rmdir ~/personal-agent/.release-lock`, then again.
 Before the first restart by C-chan there is no saved state (`NO_WORKING_STATE`); use `ops/release.mjs rollback` then.

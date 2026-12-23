@@ -187,6 +187,26 @@ def write_config(release_root, release, files):
     return True
 
 
+def take_space(files):
+    """Writes [path, data] next to where a restore will write them, so it is known beforehand that all of them fit."""
+    for path, data in files:
+        fd = os.open(path + '.space', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(base64.b64decode(data))
+            out.flush()
+            os.fsync(out.fileno())
+    return True
+
+
+def give_space(files):
+    for path, _ in files:
+        try:
+            os.unlink(path + '.space')
+        except FileNotFoundError:
+            pass
+    return True
+
+
 def take_lock(release_root):
     try:
         os.mkdir(os.path.join(release_root, '.release-lock'), 0o700)
@@ -280,7 +300,6 @@ class Guard:
     def __init__(self, conf, system):
         self.conf, self.system = conf, system
         self.folder = os.path.join(conf.data, 'self-restart')
-        self.by_hand = False
         os.makedirs(conf.root, mode=0o700, exist_ok=True)
 
     def path(self, *names):
@@ -387,7 +406,8 @@ class Guard:
         folder, manifest = self.manifest(name)
         store(os.path.join(folder, 'manifest.json'), {**manifest, 'invocation': invocation})
 
-    def put_back(self, state, wait_for_copy):
+    def saved_files(self):
+        """(manifest, files with their content); refused when one is not what was saved."""
         found = self.manifest()
         if not found:
             raise Refused('NO_WORKING_STATE', 'There is no saved state.')
@@ -399,6 +419,10 @@ class Guard:
             if hashlib.sha256(data).hexdigest() != item['sha256']:
                 raise Refused('DAMAGED', 'The saved copy of %s is damaged.' % os.path.basename(item['path']))
             files.append({**item, 'data': base64.b64encode(data).decode()})
+        return manifest, files
+
+    def put_back(self, state, wait_for_copy):
+        manifest, files = self.saved_files()
         if not state.get('kept'):  # once: a second try after a crash would keep files that are already restored
             try:
                 self.keep('failed', self.current(), None)
@@ -595,8 +619,6 @@ class Guard:
                 if not is_full(error):
                     say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
                     return self.end(state, 'rollback_failed', state['reason'])
-            if self.by_hand:
-                raise Refused('NO_SPACE', 'The disk is full. Free some space: the restore then goes on by itself (journalctl -fu %s).' % self.conf.guard)
             # Nothing was restarted yet, so trying again is no loop: it goes on as soon as there is space.
             if not waiting:
                 say('the disk is full: free some space. The restore is tried again until it works')
@@ -644,16 +666,50 @@ class Guard:
                           'If you want that: sudo cchan-companion-restart restore old' % what)
         say('putting back: %s' % what)
 
+    def has_space(self, state):
+        """Whether everything a restore writes fits, tried out before it changes anything. The copy in failed/ is made here."""
+        try:
+            files = self.saved_files()[1]
+        except (Refused, OSError):
+            return True  # not about space: the restore itself says what is wrong
+        link = [os.path.join(self.conf.release_root, 'current'), base64.b64encode(bytes(BLOCK)).decode()]
+        own = [link] + [[item['path'], item['data']] for item in files if not item['system']]
+        system = [[os.path.join(self.conf.units, os.path.basename(item['path'])), item['data']] for item in files if item['system']]
+        try:
+            self.owner(take_space, own)
+            take_space(system)
+            if not state.get('kept'):
+                self.keep('failed', self.current(), None)
+                state['kept'] = True
+        except (Refused, OSError) as error:
+            return not is_full(error)
+        finally:
+            self.attempt(self.owner, give_space, own)
+            self.attempt(give_space, system)
+            shutil.rmtree(self.path('failed.new'), ignore_errors=True)
+        return True
+
     def restore(self):
         # Waits for this process's lock and then finishes whatever is left, also when the terminal is closed.
         self.system.systemctl('start', '--no-block', self.conf.guard)
-        state = self.load()
-        if not state or state['state'] in FINAL:
-            if not self.owner(take_lock, self.conf.release_root):
+        state, nothing = self.load(), Refused('NO_SPACE', 'The disk is full, so nothing was changed or restarted. Free some space, then run the same command again.')
+        going = bool(state) and state['state'] not in FINAL
+        if not going:
+            try:
+                locked = self.owner(take_lock, self.conf.release_root)
+            except Refused as error:
+                raise nothing if is_full(error) else error
+            if not locked:
                 raise Refused('RELEASE_RUNNING', 'A release is in progress. If none is, remove %s/.release-lock first.' % self.conf.release_root)
             state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': ''}
-        self.by_hand = True
+        space = self.has_space(state)
+        if not space and not going:
+            self.attempt(self.owner, drop_lock, self.conf.release_root)
+            raise nothing
         self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND')
+        if not space:  # in a countdown the wish is noted, or the new setup could still be confirmed before the owner is back
+            raise Refused('NO_SPACE', 'The disk is full, so nothing was restarted yet. The countdown has ended. Free some space: the restore then goes on by itself, '
+                          'or run the same command again.') if self.stored else nothing
         return self.steps(state)
 
 
