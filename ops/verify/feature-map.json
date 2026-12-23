@@ -52,6 +52,18 @@
       ]
     },
     {
+      "id": "room",
+      "title": "The companion's room",
+      "hash": "room",
+      "ready": "#view-room:not([hidden]) #room-body:not([hidden]) .room-front",
+      "reach": "Room link in the top bar, or click the companion on the stage beside the chat (desktop widths).",
+      "source": [
+        "public/room-ui.mjs",
+        "public/room-view.mjs",
+        "src/room.mjs"
+      ]
+    },
+    {
       "id": "me-profile",
       "title": "Me > Your profile",
       "hash": "me/profile",
