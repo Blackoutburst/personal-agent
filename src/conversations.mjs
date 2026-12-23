@@ -878,14 +878,15 @@ export class Conversations {
   // #122: during the companion's own restart nothing new starts. Messages and wakes are stored as queued, so this process
   // (after release) or the next one (recover) runs them. A turn that is already running goes on.
   hold() { if (!this.#held && !this.#closing) { let open; this.#held = new Promise(resolve => { open = resolve; }); this.#held.open = open; } }
+  // work, or work after the hold; without a hold not one step later than before.
+  #unheld(work) { const start = () => this.#held ? this.#held.then(start) : work(); return start; }
   release() { const held = this.#held; this.#held = null; held?.open(); }
 
   #enqueue(companionId, threadId, requestId, wakeId = null) {
     const previous = this.#queues.get(companionId) ?? Promise.resolve();
-    const free = async () => { while (this.#held) await this.#held; };
-    const next = previous.then(free).then(() => wakeId ? this.#runWake(companionId, wakeId)
-      : this.#gatherMs ? this.#gather(threadId, requestId).then(free).then(() => this.#run(companionId, threadId, requestId))
-        : this.#run(companionId, threadId, requestId)).catch(() => {});
+    const run = () => this.#run(companionId, threadId, requestId);
+    const next = previous.then(this.#unheld(() => wakeId ? this.#runWake(companionId, wakeId)
+      : this.#gatherMs ? this.#gather(threadId, requestId).then(this.#unheld(run)) : run())).catch(() => {});
     this.#queues.set(companionId, next);
     next.finally(() => { if (this.#queues.get(companionId) === next) this.#queues.delete(companionId); });
   }
