@@ -518,9 +518,12 @@ export class AgentRunner extends EventEmitter {
       : "the owner's approval of the project no longer covers this ticket";
   }
 
+  // The repo's address from the owner's own config (#141); null: the sandbox's list decides.
+  #origin(run) { return mergeSettingsFor(this.#merge, run.repo).settings?.origin ?? null; }
+
   async #start(run) {
     if (run.mode === 'merge') return this.#startMerge(run);
-    let ticket;
+    let ticket, startHead;
     try {
       // #128: a launch that skipped the word check (#120) is checked again now, after the wait in the queue: the project must
       // still be approved and the ticket must still be in it. Otherwise today's check applies: an owner's "yes" on the ticket
@@ -548,12 +551,11 @@ export class AgentRunner extends EventEmitter {
       // A review run (#73) only reads the ticket: the ticket stays in review, the reviewer never claims it.
       ticket = run.mode === 'review' ? await this.#reporter.beginReview(run) : await this.#reporter.begin(run);
       this.#set(run, { ticketNumber: ticket.number, ticketTitle: text(ticket.title, 200) });
-      const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base });
-      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed) });
-      if (run.mode === 'review') {
-        const checked = await this.#ops.checkout({ worktree: run.worktree, ref: run.reviewBranch });
-        this.#set(run, { reviewHead: checked.head });
-      }
+      const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base,
+        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null });
+      startHead = workspace.head;
+      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed),
+        ...(run.mode === 'review' ? { reviewHead: workspace.head } : {}) });
       if (run.stopReason) throw new AgentRunnerError('CANCELLED', 'Stopped before it started.');
       await this.#reporter.started(run);
     } catch (error) {
@@ -563,7 +565,7 @@ export class AgentRunner extends EventEmitter {
 
     const { provider } = resolveModel(run.provider, run.modelAlias);
     const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false, loginRelay: this.#loginRelay });
-    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec });
+    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead });
     this.#children.set(run.id, child);
     this.#set(run, { state: run.stopReason ? 'stopping' : 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
     if (run.stopReason) this.#ops.stopUnit(run.unit).catch(() => {});
@@ -640,6 +642,14 @@ export class AgentRunner extends EventEmitter {
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
+    // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
+    if (run.worktree && unitGone) {
+      try {
+        const removed = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
+          unit: run.unit, origin: this.#origin(run), worktree: run.worktree });
+        worktreeRemoved = Boolean(removed?.removed);
+      } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
+    }
     if (run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
       try { Object.assign(run, await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base })); } catch { /* leave unknown */ }
     }
@@ -647,12 +657,6 @@ export class AgentRunner extends EventEmitter {
     if (run.canCommit === false && run.mode !== 'merge' && run.head && ['succeeded', 'blocked'].includes(outcome.state)) {
       const changed = run.mode === 'review' ? run.reviewHead && run.head !== run.reviewHead : run.commits > 0;
       if (changed) outcome = { ...outcome, state: 'failed', error: `${run.agent} may not commit, but its branch changed.`, errorCode: 'POLICY' };
-    }
-    if (run.worktree && unitGone) {
-      try {
-        const removed = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber) });
-        worktreeRemoved = Boolean(removed?.removed);
-      } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
     }
     this.#set(run, { ...outcome, endedAt: this.#now(), cleanup: { unitGone, worktreeRemoved } }, 'run.ended',
       { cleanupConfirmed: unitGone && worktreeRemoved, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,

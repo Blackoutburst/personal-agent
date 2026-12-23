@@ -1,17 +1,22 @@
 // The runner's OS side (#72): everything goes through the sandbox wrapper from #71 (docs/SANDBOX.md). The runner
 // service runs as the owner account (it needs sudo for cchan-sandbox-run, which the companion service cannot use).
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
-import { join } from 'node:path';
+import { lstatSync, readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mergeAccepted, DEFAULT_IDENTITY } from './agent-merge.mjs';
 import { releaseDesktop } from './desktop-release.mjs';
 import { deployServer, DEPLOY_CLI } from './server-deploy.mjs';
 import { OLD_SANDBOX_BIN, sandboxProgram } from './sandbox-programs.mjs';
+import { DEFAULT_REPOS, loadRepos } from './sandbox.mjs';
+import { RUN_TMP } from './agent-providers.mjs';
 
 export const WRAPPER = '/usr/local/sbin/cchan-sandbox-run';
 export const WORKTREE_CLI = '/usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs';
 export const MERGE_CHECK = '/usr/local/lib/cchan-sandbox/merge-check.sh';
 export const SANDBOX_ROOT = '/var/lib/cchan-agents';
+// Read once: the text belongs to this release, and no agent can see or change it.
+const WORKSPACE = readFileSync(new URL('../ops/agent-runner/run-workspace.sh', import.meta.url), 'utf8');
 const UNIT = /^cchan-agent-[a-z0-9-]{1,60}$/;
 
 function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
@@ -39,30 +44,75 @@ export class SandboxOps {
     return JSON.parse(out);
   }
 
-  createWorktree({ repo, agent, ticket, base = 'main' }) {
-    return this.#worktree(['create', '--repo', repo, '--agent', agent, '--ticket', ticket, '--base', base]);
+  // One step of ops/agent-runner/run-workspace.sh inside the sandbox (#141). Its git sees no HOME and no user config.
+  async #workspace(step, ...args) {
+    let out, failed = null;
+    try {
+      out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '300', '--', '/usr/bin/env', 'HOME=/nonexistent',
+        'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_NO_REPLACE_OBJECTS=1', '/bin/bash', '-c', WORKSPACE, 'run-workspace', step, this.#root, ...args], { timeout: 310_000 });
+    } catch (error) { failed = error; out = error.stdout; }
+    let answer = null;
+    try { answer = JSON.parse(String(out ?? '').trim().split('\n').at(-1)); } catch { /* not JSON */ }
+    if (failed || !answer?.ok) throw Object.assign(new Error(answer?.error ?? 'The sandbox workspace command failed.'), { code: answer?.code ?? 'SANDBOX_ERROR' });
+    return answer;
   }
 
-  removeWorktree({ repo, agent, ticket }) {
-    return this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
+  // Where a repo comes from: the owner's merge setting, then the built-in list. repos.json is last, because agents can replace it.
+  #url(repo, origin) {
+    let url = typeof origin === 'string' && origin.trim() ? origin.trim() : Object.hasOwn(DEFAULT_REPOS, repo) ? DEFAULT_REPOS[repo] : null;
+    const file = join(this.#root, 'repos.json');
+    try { if (!url && lstatSync(file).isFile()) url = loadRepos(this.#root)[repo]; } catch { /* no usable list */ }
+    if (typeof url !== 'string') throw Object.assign(new Error(`UNKNOWN_REPO: ${repo}`), { code: 'UNKNOWN_REPO' });
+    if (!/^[A-Za-z/][A-Za-z0-9._~:/@+-]*$/.test(url)) throw Object.assign(new Error(`The address of ${repo} is not usable.`), { code: 'INVALID' });
+    return url;
   }
 
-  // Put another agent's branch into a worktree for review (#73): the worktree's own branch is reset to it, as the
-  // sandbox user. Returns the reviewed head.
-  async checkout({ worktree, ref }) {
-    if (typeof worktree !== 'string' || !worktree.startsWith(this.#root + '/worktrees/') || worktree.includes('..')) throw new Error('bad worktree');
-    if (!/^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/.test(ref)) throw new Error('bad branch');
-    const git = (...args) => run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', worktree, '--', '/usr/bin/git', ...args], { timeout: 60_000 });
-    await git('reset', '--quiet', '--hard', 'refs/heads/' + ref);
-    return { head: (await git('rev-parse', 'HEAD')).trim() };
-  }
-
-  // One headless agent as its own transient unit in cchan-agents.slice. stdin/stdout pass through the wrapper.
-  spawn({ unit, cwd, maxSeconds, spec }) {
+  // The run's own repository (#141). The checkout itself is made in the run's unit, at `path` in its private /tmp. reviewBranch
+  // (#73): the run's branch starts at that branch. Returns the commit the run starts from.
+  async createWorktree({ unit, repo, agent, ticket, base = 'main', origin = null, reviewBranch = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
+    if (reviewBranch !== null && !/^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/.test(reviewBranch)) throw new Error('bad branch');
+    const { branch } = this.#target({ repo, agent, ticket });
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(base) || base.includes('..')) throw new Error('bad base branch');
+    const { resumed, head } = await this.#workspace('prepare', unit, repo, this.#url(repo, origin), branch, base, ...(reviewBranch ? [reviewBranch] : []));
+    return { path: `${RUN_TMP}/${agent}-t${ticket}`, branch, resumed, head };
+  }
+
+  #target({ repo, agent, ticket }) {
+    if (![repo, agent].every(name => /^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) || !/^[a-z0-9]{1,40}$/.test(ticket)) throw new Error('bad repo, agent or ticket');
+    return { branch: `agent/${agent}/t${ticket}` };
+  }
+
+  // After the unit is gone: keep the branch, delete the run's repository, and see that systemd deleted its private /tmp.
+  // A run that started before #141 has a worktree in the agents' folder.
+  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null }) {
+    if (!UNIT.test(unit)) throw new Error('bad unit name');
+    const { branch } = this.#target({ repo, agent, ticket });
+    if (worktree?.startsWith(this.#root + '/worktrees/')) return this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
+    await this.#workspace('finish', unit, repo, this.#url(repo, origin), branch);
+    return { removed: await this.#tmpGone(unit) };
+  }
+
+  // systemd deletes a unit's /tmp in the background when the unit ends, however it ended. Looks for the folder's name only. The
+  // runner has a private /tmp of its own, so it looks through PID 1's root, which needs sudo. If it cannot look, it is not confirmed.
+  async #tmpGone(unit) {
+    for (let tries = 0; tries < 50; tries++) {
+      const left = await run(this.#exec, this.#sudo, ['-n', '/usr/bin/find', '/proc/1/root/tmp', '/proc/1/root/var/tmp', '-maxdepth', '1',
+        '-name', `systemd-private-*-${unit}.service-*`], { timeout: 10_000 });
+      if (!left.trim()) return true;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return false;
+  }
+
+  // One headless agent as its own transient unit in cchan-agents.slice. stdin/stdout pass through the wrapper. The start step
+  // makes HOME, the config folder and the checkout in the unit's private /tmp, then becomes the agent.
+  spawn({ unit, cwd, maxSeconds, spec, branch, head }) {
+    if (!UNIT.test(unit)) throw new Error('bad unit name');
+    if (!/^[a-z0-9-]+$/.test(basename(cwd)) || cwd !== `${RUN_TMP}/${basename(cwd)}`) throw new Error('bad workspace');
     const env = Object.entries(spec.env ?? {}).map(([key, value]) => `${key}=${value}`);
-    const command = env.length ? ['/usr/bin/env', ...env, spec.binary, ...spec.args] : [spec.binary, ...spec.args];
-    return this.#spawn(this.#sudo, ['-n', WRAPPER, '--unit', unit, '--cwd', cwd, '--max-seconds', String(maxSeconds), '--', ...command],
+    return this.#spawn(this.#sudo, ['-n', WRAPPER, '--unit', unit, '--cwd', this.#root, '--max-seconds', String(maxSeconds), '--', '/usr/bin/env', ...env,
+      '/bin/bash', '-c', WORKSPACE, 'run-workspace', 'start', this.#root, unit, RUN_TMP, basename(cwd), branch, head, spec.binary, ...spec.args],
       { stdio: ['pipe', 'pipe', 'pipe'] });
   }
 

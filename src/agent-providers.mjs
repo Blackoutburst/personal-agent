@@ -24,8 +24,20 @@ const LOGIN_REFUSED = /failed to authenticate/i;
 export const LOGIN_RELAY_ENV = Object.freeze({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:879', CLAUDE_CODE_OAUTH_TOKEN: 'held-by-the-login-relay',
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' });
 
-// What a run must not take from the shared claude/.claude.json (#130): its `env` block overrides the environment the runner
-// gives the CLI, and any earlier run can write it. Values in --settings win over it. The CLI cannot unset a variable this way,
+// Every run has its own HOME and Claude config (#141), new, in its unit's private /tmp: no earlier run could write there, and systemd
+// deletes them with the unit. run-workspace.sh makes them. Only the login file is shared: the CLI renews it and keeps its lock in the
+// same folder, so runs at the same time do not fight over a renewal and no copy of the login exists.
+export const RUN_TMP = '/tmp';
+const HOME = `${RUN_TMP}/home`;
+export const runEnv = () => ({
+  HOME, CLAUDE_CONFIG_DIR: `${RUN_TMP}/claude`, CLAUDE_SECURESTORAGE_CONFIG_DIR: '/var/lib/cchan-agents/claude',
+  PATH: `${dirname(sandboxProgram('node'))}:/usr/local/bin:/usr/bin:/bin`, DISABLE_AUTOUPDATER: '1', GIT_TERMINAL_PROMPT: '0',
+  // These look up the user's folder in the system's user list and ignore HOME.
+  MAVEN_OPTS: `-Duser.home=${HOME}`, GRADLE_USER_HOME: `${HOME}/.gradle`, GIT_SSH_COMMAND: 'ssh -F /dev/null'
+});
+
+// The second layer (#130, kept in #141): an `env` block in .claude.json or in the branch's own .claude/settings.json overrides the environment the runner
+// gives the CLI. An earlier run can no longer write the first, but a run that is active at the same moment can. Values in --settings win over it. The CLI cannot unset a variable this way,
 // so '' stands for "not set"; only variables for which that was seen to be harmless are here. The rest, with the reasons, is in
 // docs/AGENT-REACH.md. These values are visible to other processes: never a login or token.
 const EMPTY = [
@@ -52,12 +64,8 @@ export const pinnedEnv = () => ({
   ANTHROPIC_BASE_URL: 'https://api.anthropic.com', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   // Login profiles. The CLI ignores '' here, and the default folder is in HOME, where agents can write; only root can make this one.
   ANTHROPIC_CONFIG_DIR: '/nonexistent',
-  // The same values as ops/sandbox/properties; PATH follows the place the programs are really in.
-  HOME: '/var/lib/cchan-agents/home', CLAUDE_CONFIG_DIR: '/var/lib/cchan-agents/claude',
-  // Where the CLI reads .credentials.json. Always the same folder as CLAUDE_CONFIG_DIR; with '' the CLI gives no answer.
-  CLAUDE_SECURESTORAGE_CONFIG_DIR: '/var/lib/cchan-agents/claude',
-  PATH: `${dirname(sandboxProgram('node'))}:/usr/local/bin:/usr/bin:/bin`, DISABLE_AUTOUPDATER: '1', GIT_TERMINAL_PROMPT: '0',
-  SHELL: '/bin/bash', CLAUDE_CODE_SHELL: '/bin/bash', GIT_SSH_COMMAND: 'ssh', GIT_PAGER: 'cat'
+  ...runEnv(),
+  SHELL: '/bin/bash', CLAUDE_CODE_SHELL: '/bin/bash', GIT_PAGER: 'cat'
 });
 
 export const claude = Object.freeze({
@@ -74,8 +82,7 @@ export const claude = Object.freeze({
   // reports for it.
   // readOnly (#73): an agent without the commit action gets no file-editing tools. Its Bash can still run tests, so the
   // runner also checks afterwards that the branch did not change.
-  // --setting-sources (#130): all runs share one CLAUDE_CONFIG_DIR that agents can write, and its settings can hold hooks,
-  // so the user's settings, skills and CLAUDE.md are not loaded. A read-only run (every review) does not load the repo's
+  // --setting-sources (#130): the user's settings, skills and CLAUDE.md are not loaded; since #141 there are none. A read-only run (every review) does not load the repo's
   // either: the reviewed branch could bring hooks along that run inside its own review. The prompt says to read CLAUDE.md.
   // --settings (#130): see pinnedEnv. `pinned` replaces single values, for tests that run the CLI outside the sandbox.
   command({ model, maxTurns, systemPrompt = null, readOnly = false, loginRelay = false, pinned = {} }) {
@@ -86,7 +93,7 @@ export const claude = Object.freeze({
       '--settings', JSON.stringify({ env: { ...pinnedEnv(), ...(loginRelay ? LOGIN_RELAY_ENV : {}), ...pinned } })];
     if (readOnly) args.push('--disallowedTools', READ_ONLY_DENY);
     if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
-    return { binary: sandboxProgram('claude'), args, env: loginRelay ? { ...LOGIN_RELAY_ENV } : {} };
+    return { binary: sandboxProgram('claude'), args, env: { ...runEnv(), ...(loginRelay ? LOGIN_RELAY_ENV : {}) } };
   },
   parseLine(line) {
     const events = [];
