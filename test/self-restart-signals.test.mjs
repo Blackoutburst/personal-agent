@@ -21,10 +21,11 @@ async function until(what, label, ms = 30_000) {
 
 /** A machine with a saved state; `countdown`: a restart waits for its confirmation, and its unit really runs. */
 async function machine(t, countdown) {
-  const dir = mkdtempSync(join(tmpdir(), 'self-restart-signals-')), at = (...names) => join(dir, ...names), release = `releases/${'a'.repeat(40)}`, own = [];
+  const dir = mkdtempSync(join(tmpdir(), 'self-restart-signals-')), at = (...names) => join(dir, ...names), release = `releases/${'a'.repeat(40)}`, own = [], pipes = [];
   for (const name of ['state/saved', 'data/self-restart', 'units', 'config', `release/${release}`]) mkdirSync(at(name), { recursive: true, mode: 0o700 });
   const web = createServer((req, res) => res.end(JSON.stringify({ service: { mode: 'account' }, storage: { state: 'ready' } }))); await new Promise(done => web.listen(0, '127.0.0.1', done));
   t.after(async () => {
+    for (const pipe of pipes) closeSync(pipe);
     for (const child of own) if (child.exitCode === null && child.signalCode === null) try { process.kill(-child.pid, 'SIGKILL'); } catch {}
     writeFileSync(at('go'), ''); const unit = Number(read(at('unit'))); if (unit && alive(unit)) process.kill(unit, 'SIGKILL');
     web.closeAllConnections(); await new Promise(done => web.close(done)); rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
@@ -55,7 +56,7 @@ async function machine(t, countdown) {
     // The space check hangs on this pipe until somebody reads it.
     block: () => assert.equal(spawnSync('mkfifo', [at('config', 'owners.json.space')]).status, 0),
     checking: () => existsSync(at('release', 'current.space')),
-    unblock: () => closeSync(openSync(at('config', 'owners.json.space'), constants.O_RDONLY | constants.O_NONBLOCK)),
+    unblock: () => pipes.push(openSync(at('config', 'owners.json.space'), constants.O_RDONLY | constants.O_NONBLOCK)), // stays open: the check may still be on its way there
     /** The countdown is alive: it takes the confirmation and ends. */
     async confirms(label) {
       await until(m.unit, `${label}: the countdown has its unit`); assert.deepEqual([m.state(), m.lock(), m.config()], ['waiting', true, BAD], label);
