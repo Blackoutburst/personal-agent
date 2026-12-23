@@ -141,11 +141,12 @@ async function checkNode(exec) {
 }
 
 // sandbox: (command, { cwd, timeoutMs }) => argv, wraps a command to run in the agent sandbox in cwd (see SandboxOps.merge).
-// origin: a Git URL or path. source: the sandbox clone holding the reviewed branch. Returns { status, ... }.
+// origin: a Git URL or path. source: a repository holding the reviewed branch; or bundle: a command that writes that branch as a git
+// bundle to stdout, for a repository git must not run in (#141, SandboxOps.merge). Returns { status, ... }.
 // isolated (#128): (merge-check.sh arguments, { timeoutMs }) => argv; the check then runs there and nowhere else.
 // check in the result: whether the test run was isolated, once one was started.
 // sandboxDir: where the sandbox user makes its test copies (required with sandbox; under the sandbox root).
-export async function mergeAccepted({ origin, source, branch, expectedHead, base = 'main', ticketNumber = null,
+export async function mergeAccepted({ origin, source = null, branch, bundle: create = ['git', '--git-dir', source, 'bundle', 'create', '--quiet', '-', `refs/heads/${branch}`], expectedHead, base = 'main', ticketNumber = null,
   identity = DEFAULT_IDENTITY, testCommand = ['node', '--test'], prepareCommand = null, nodePath = null, sandbox = null, sandboxDir = null, isolated = null, attempts = 3,
   testTimeoutMs = 30 * 60_000, gitTimeoutMs = 120_000, tmp = tmpdir() } = {}) {
   if (sandbox && !(typeof sandboxDir === 'string' && isAbsolute(sandboxDir))) return { status: 'error', output: 'sandboxDir: an absolute path is needed with sandbox.' };
@@ -175,7 +176,7 @@ export async function mergeAccepted({ origin, source, branch, expectedHead, base
   try {
     let step = await git(['clone', '--quiet', '--no-tags', '--branch', base, originUrl, work], { cwd: dir });
     if (!step.ok) return fail('error', `Could not clone origin: ${step.output}`);
-    const candidate = join(dir, 'candidate.bundle'), create = ['git', '--git-dir', source, 'bundle', 'create', '--quiet', '-', `refs/heads/${branch}`];
+    const candidate = join(dir, 'candidate.bundle');
     const [binary, ...args] = sandbox ? sandbox(create, { cwd: dirname(sandboxDir), timeoutMs: gitTimeoutMs }) : create;
     step = await runToFile(binary, args, candidate, { env: process.env, timeout: gitTimeoutMs + 10_000 });
     if (step.ok) step = await git(['fetch', '--quiet', '--no-tags', candidate, `refs/heads/${branch}:refs/heads/candidate`]);

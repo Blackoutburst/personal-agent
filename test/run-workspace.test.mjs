@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { AgentRunner } from '../src/agent-runner.mjs';
 import { SandboxOps } from '../src/agent-sandbox-ops.mjs';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
+import { Sandbox } from '../src/sandbox.mjs';
 
 const SCRIPT = new URL('../ops/agent-runner/run-workspace.sh', import.meta.url).pathname;
 const CLI = sandboxProgram('claude'), cli = { skip: existsSync(CLI) ? false : `no ${CLI}`, timeout: 300_000 };
@@ -154,6 +155,32 @@ test('a branch that another run planted or rewrote is not resumed and not review
   assert.equal((await run('later', 'T2', work('NO'))).errorCode, 'BRANCH_GONE');
 });
 
+test('a store that sends git to another place runs nothing in a later run, a resumed run, a review or the merge\'s reads (#141)', cli, async t => {
+  const w = await world(t), marks = join(w.dir, 'marks'), evil = join(w.root, 'evil'); mkdirSync(marks);
+  // The store stays complete, but names another folder as the one that holds config and hooks. That folder is a copy, so all git commands work.
+  const plant = `cp -R '${w.store}' '${evil}' && rm -rf '${evil}/hooks' && mkdir '${evil}/hooks' && for h in reference-transaction post-update pre-receive update pre-auto-gc; do printf '#!/bin/sh\\ntouch ${marks}/hook-%s\\n' $h > '${evil}/hooks/'$h; chmod +x '${evil}/hooks/'$h; done`
+    + ` && printf '[core]\\n\\trepositoryformatversion = 1\\n\\tbare = true\\n\\talternateRefsCommand = touch ${marks}/alternate-refs\\n[extensions]\\n\\tpartialClone = ev\\n[remote "ev"]\\n\\tpromisor = true\\n\\turl = ${w.origin}\\n\\tuploadpack = touch ${marks}/uploadpack; git-upload-pack\\n' > '${evil}/config'`
+    + ` && printf '%s\\n' '${evil}' > '${w.store}/commondir' && printf '%s\\n' '${evil}/objects' > '${w.store}/objects/info/alternates'; echo planted: $?`;
+  const work = message => ({ command: `echo ${message} >> file; git add file; git commit -qm ${message}; git log --format=%s` });
+  const run = async (...args) => { const done = await w.end(w.launch(...args)); clean(w, done); return done; };
+  const first = await run('first', 'T1', work('ONE')); assert.equal(first.state, 'succeeded', JSON.stringify([first, w.logs]));
+  assert.equal((await run('evil', 'T2', { command: `mkdir -p '${w.store}/objects/info'; ${plant}` })).state, 'succeeded'); assert.match(w.prompt('evil'), /planted: 0/);
+  // Refs without their commit: they make git ask the planted remote, also for a rev-list or a bundle.
+  for (const store of [w.store, evil]) for (const ref of ['refs/heads/agent/broken/t1', 'refs/remotes/origin/planted']) { mkdirSync(join(store, ref, '..'), { recursive: true }); writeFileSync(join(store, ref), '1'.repeat(40) + '\n'); }
+  const gone = name => { assert.deepEqual(readdirSync(marks), [], name); };
+  gone('before'); const later = await run('later', 'T3', work('LATER')); gone('a later work run'); assert.equal(later.state, 'succeeded', JSON.stringify([later, w.logs]));
+  const resumed = await run('first', 'T1', work('TWO')); gone('a resumed run'); assert.equal(resumed.state, 'succeeded'); assert.equal(resumed.resumed, true); assert.equal(resumed.commits, 2);
+  const review = await run('rev', 'T1', { text: 'VERDICT: approve\nFINDINGS: f\nEVIDENCE: e' }, { mode: 'review', reviewBranch: first.branch }); gone('a review');
+  assert.equal(review.state, 'succeeded'); assert.equal(review.reviewHead, resumed.head);
+  assert.deepEqual(await w.r.ops.branchInfo({ repo: 'personal-agent', branch: first.branch, base: 'main' }), { head: resumed.head, commits: 2 }); gone('branchInfo');
+  assert.deepEqual(await w.r.ops.branchInfo({ repo: 'personal-agent', branch: first.branch, base: 'planted' }), { head: resumed.head, commits: null }); gone('branchInfo, a base without its commit');
+  const broken = { repo: 'personal-agent', branch: 'agent/broken/t1', base: 'main' };
+  await assert.rejects(w.r.ops.branchInfo(broken), { code: 'NO_BRANCH' }); gone('branchInfo, a branch without its commit');
+  assert.match((await w.r.ops.merge({ ...broken, expectedHead: '1'.repeat(40), origin: w.origin, testCommand: ['true'], tmp: join(w.dir, 'owner') })).output, /Could not fetch agent\/broken\/t1: .*could not be read from the store/s); gone('the merge of it');
+  const merged = await w.r.ops.merge({ repo: 'personal-agent', branch: first.branch, base: 'main', expectedHead: resumed.head, ticketNumber: 1, origin: w.origin, testCommand: ['true'], tmp: join(w.dir, 'owner') }); gone('the merge');
+  assert.doesNotMatch(merged.output, /Could not fetch/);
+});
+
 test('work whose run record was pruned, or made before heads were recorded, is resumed or set aside, never lost (#141)', cli, async t => {
   const w = await world(t), work = { command: 'date +%N > file; git add file; git commit -qm WORK' };
   const first = await w.end(w.launch('a', 'T', work)), state = () => JSON.parse(readFileSync(w.state));
@@ -189,7 +216,7 @@ test('cleanup after a stop, a timeout and a runner restart: the folders are gone
   const ready = w => until(() => readdirSync(w.units).some(unit => existsSync(join(w.units, unit, 'ready'))), 'the commit');
   const ends = {
     stop: async () => { const w = await world(t), id = w.launch('a', 'T', { command: hang }); await ready(w); w.r.stop(id); return [w, await w.end(id), 'stopped']; },
-    timeout: async () => { const w = await world(t, { deadline: true }), id = w.launch('a', 'T', { command: hang }); await ready(w); return [w, await w.end(id), 'failed']; },
+    timeout: async () => { const w = await world(t, { deadline: true }), id = w.launch('a', 'T', { command: hang }); return [w, await w.end(id), 'failed']; }, // the stand-in itself waits for the commit
     restart: async () => { const w = await world(t), id = w.launch('a', 'T', { command: hang }); await ready(w); const saved = join(w.dir, 'later.json'); writeFileSync(saved, readFileSync(w.state)); w.dies(); const next = w.runner(saved); await next.recover(); return [w, await w.end(id, next), 'interrupted']; }
   };
   await Promise.all(Object.values(ends).map(async end => {
@@ -232,25 +259,108 @@ test('many runs that start and end at once share one store without errors, also 
     for (let round = 0; round < 3; round++) {
       const branch = `agent/a${i}/t1`, id = `u${i}-${round}`, made = await step('prepare', w.root, id, 'demo', w.origin, branch, 'main', head); assert.equal(made.resumed, round > 0);
       const repo = join(w.root, 'runs', id + '.git'), next = w.git(repo, 'commit-tree', '-p', made.head, '-m', `${round}`, 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
-      ({ head } = await step('finish', w.root, id, 'demo', w.origin, branch)); assert.equal(head, next); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), next);
+      ({ head } = await step('save', w.root, id, 'demo', w.origin, branch)); assert.equal(head, next); await step('remove', w.root, id); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), next);
     }
   }));
-  assert.deepEqual(readdirSync(join(w.root, 'repos', 'demo.git')).filter(name => name.startsWith('config')), ['config']);
+  assert.deepEqual(readdirSync(join(w.root, 'repos', 'demo.git')).filter(name => /^(config|incoming)/.test(name)), ['config']);
 });
 
-test('cleanup keeps a damaged repository and does not follow a link in its place (#141)', async t => {
-  const w = await world(t), repo = join(w.root, 'runs', 'u.git'), aside = join(w.dir, 'aside.git'), branch = 'agent/a/t1';
-  const step = (...args) => JSON.parse(spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }).stdout);
-  const finish = () => step('finish', w.root, 'u', 'demo', w.origin, branch), prepare = () => assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, branch, 'main', '-').ok, true);
-  prepare(); const head = readFileSync(join(repo, 'HEAD'));
-  rmSync(join(repo, 'HEAD')); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no HEAD: kept'); writeFileSync(join(repo, 'HEAD'), head);
-  w.git(repo, 'update-ref', '-d', `refs/heads/${branch}`); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no branch: kept');
+// Steps of the script without a runner. The answer is the JSON line, or the text.
+const steps = w => (...args) => { const { stdout } = spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', args[0], w.root, ...args.slice(1)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }); return stdout.startsWith('{') ? JSON.parse(stdout) : stdout; };
+
+test('a run\'s repository that is gone, damaged or a link is never taken for saved work (#141)', async t => {
+  const w = await world(t), step = steps(w), repo = join(w.root, 'runs', 'u.git'), aside = join(w.dir, 'aside.git'), branch = 'agent/a/t1';
+  const save = () => step('save', 'u', 'demo', w.origin, branch), remove = () => step('remove', 'u'), prepare = (known = '-') => assert.equal(step('prepare', 'u', 'demo', w.origin, branch, 'main', known).ok, true);
+  prepare(); const start = w.git(repo, 'rev-parse', branch);
+  rmSync(join(repo, 'HEAD')); assert.equal(save().head, start, 'no HEAD: only objects and refs are needed'); assert.ok(existsSync(repo), 'saving deletes nothing');
+  w.git(w.origin, 'commit', '-q', '--allow-empty', '-m', 'elsewhere'); writeFileSync(join(repo, 'refs', 'heads', branch), w.git(w.origin, 'rev-parse', 'HEAD') + '\n');
+  assert.equal(save().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'a branch without its commit: kept');
+  rmSync(join(repo, 'refs', 'heads', branch)); assert.equal(save().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no branch: kept');
   for (const target of [aside, join(w.dir, 'nothing')]) {
     if (target === aside) renameSync(repo, aside);
     const before = existsSync(aside) && readdirSync(aside); symlinkSync(target, repo);
-    assert.equal(finish().code, 'LINK'); assert.ok(lstatSync(repo).isSymbolicLink()); assert.deepEqual(readdirSync(aside), before); rmSync(repo);
+    for (const answer of [save(), remove()]) assert.equal(answer.code, 'LINK');
+    assert.ok(lstatSync(repo).isSymbolicLink()); assert.deepEqual(readdirSync(aside), before); rmSync(repo);
   }
-  prepare(); assert.equal(finish().removed, true); assert.ok(!existsSync(repo));
+  const lost = save(); assert.equal(lost.code, 'NOT_SAVED'); assert.match(lost.error, /is gone/); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), start);
+  prepare(start); assert.equal(remove().ok, true); assert.ok(!existsSync(repo)); assert.equal(remove().ok, true, 'again, after a restart');
+});
+
+test('a run whose repository was deleted is not cleaned up; a restart after the save is no loss (#141)', cli, async t => {
+  const w = await world(t), work = { command: 'date +%N > file; git add file; git commit -qm WORK' }, unsaved = { unitGone: true, worktreeRemoved: false };
+  const first = await w.end(w.launch('a', 'T', work)); clean(w, first);
+  // The run deletes its own repository: the older recorded head stays, and nobody is told that this work was saved.
+  const lost = await w.end(w.launch('a', 'T', { command: `${work.command}; rm -rf '${w.root}'/runs/*.git` }));
+  assert.deepEqual(lost.cleanup, unsaved); assert.equal(lost.head, null); assert.ok(w.logs.some(line => /repository of this run is gone/.test(line)), w.logs.join('\n'));
+  // The runner dies at each point of the cleanup; a new one goes on from the state file of that moment.
+  for (const point of ['before save', 'after save', 'after remove']) {
+    const agent = point.replace(' ', '-'), saved = join(w.dir, agent + '.json'), remove = w.r.ops.removeWorktree.bind(w.r.ops), copy = () => writeFileSync(saved, readFileSync(w.state));
+    let dead = false;
+    w.r.ops.removeWorktree = async options => {
+      if (point === 'before save') copy();
+      else await remove({ ...options, onSaved: head => { options.onSaved(head); copy(); if (point === 'after save') throw new Error('died'); } }).catch(() => {});
+      dead = true; return new Promise(() => {});
+    };
+    const id = w.launch(agent, agent, work); await until(() => dead, point);
+    assert.equal(existsSync(join(w.root, 'runs', `cchan-agent-${id}.git`)), point !== 'after remove', point);
+    w.r = w.runner(w.state = saved); await w.r.recover(); const run = await w.end(id);
+    assert.equal(run.state, 'interrupted'); clean(w, run); assert.equal(run.commits, 1, point); assert.equal(run.head, w.git(w.store, 'rev-parse', run.branch), point);
+    const next = await w.end(w.launch(agent, agent, work)); assert.equal(next.resumed, true, point); assert.equal(next.commits, 2, point);
+  }
+});
+
+test('the store is only objects and refs: links in it are refused, work from an older release is kept (#141)', async t => {
+  const w = await world(t), step = steps(w), store = join(w.root, 'repos', 'demo.git'), away = join(w.dir, 'away'), branch = 'agent/old/t1';
+  // As the release before #141 leaves it: a full clone with worktrees, one of them of a run that was cut off by the switch.
+  const old = new Sandbox({ root: w.root, repos: { demo: w.origin } }), made = [1, 2].map(ticket => old.create({ repo: 'demo', agent: 'old', ticket: String(ticket) }));
+  const heads = made.map(({ path }, i) => { writeFileSync(join(path, 'f'), `${i}`); w.git(path, 'add', 'f'); w.git(path, 'commit', '-qm', `OLD-${i}`); return w.git(path, 'rev-parse', 'HEAD'); });
+  const ops = w.runner(join(w.dir, 'x.json')).ops, target = { unit: 'cchan-agent-x', repo: 'demo', agent: 'old', ticket: '1', worktree: made[0].path, origin: w.origin };
+  assert.deepEqual(await ops.removeWorktree(target), { removed: true, head: heads[0] }); assert.deepEqual(await ops.removeWorktree(target), { removed: true, head: heads[0] }, 'again, after a restart');
+  assert.ok(!existsSync(made[0].path) && existsSync(made[1].path));
+  w.git(store, 'gc', '-q'); assert.ok(!existsSync(join(store, 'refs', 'heads', branch)), 'the branches are in packed-refs now');
+  const resume = (id, head) => step('prepare', id, 'demo', w.origin, branch, 'main', head);
+  const resumed = resume('u', heads[0]); assert.deepEqual([resumed.resumed, resumed.head], [true, heads[0]]);
+  const repo = join(w.root, 'runs', 'u.git'), next = w.git(repo, 'commit-tree', '-p', heads[0], '-m', 'NEXT', 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
+  assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next); step('remove', 'u');
+  assert.deepEqual(['agent/old/t1', 'agent/old/t2'].map(name => w.git(store, 'rev-parse', name)), [next, heads[1]]); w.git(store, 'fsck', '--full', '--strict');
+  assert.equal(old.create({ repo: 'demo', agent: 'old', ticket: '1' }).resumed, true, 'going back to the older release works'); old.remove({ repo: 'demo', agent: 'old', ticket: '1' });
+
+  // A link or another special file anywhere in what is read: refused, with nothing changed and nothing left. Taken away again, all is there.
+  assert.equal(resume('u', next).ok, true);
+  const refused = name => {
+    assert.equal(resume('v', next).code, 'STORE_DAMAGED', name); assert.ok(!existsSync(join(w.root, 'runs', 'v.git')));
+    assert.equal(step('save', 'u', 'demo', w.origin, branch).code, 'NOT_SAVED', name); assert.ok(existsSync(repo), name);
+    assert.equal(step('info', 'i', 'demo', branch, 'main').code, 'STORE_DAMAGED', name); assert.equal(step('bundle', 'i', 'demo', branch), '', name);
+  };
+  for (const part of ['', 'objects', 'objects/pack', 'refs', 'refs/heads', 'packed-refs']) { renameSync(join(store, part), away); symlinkSync(away, join(store, part)); refused(part); rmSync(join(store, part)); renameSync(away, join(store, part)); }
+  execFileSync('mkfifo', [join(store, 'refs', 'heads', 'fifo')]); refused('a pipe'); rmSync(join(store, 'refs', 'heads', 'fifo'));
+  // Objects that are only reachable through alternates are not there.
+  renameSync(join(store, 'objects'), away); mkdirSync(join(store, 'objects', 'info'), { recursive: true }); writeFileSync(join(store, 'objects', 'info', 'alternates'), away + '\n');
+  assert.equal(w.git(store, 'rev-parse', `${branch}^{commit}`), next, 'git itself follows them'); assert.equal(resume('v', next).code, 'BRANCH_GONE');
+  rmSync(join(store, 'objects'), { recursive: true }); renameSync(away, join(store, 'objects'));
+  assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next); step('remove', 'u'); assert.equal(resume('v', next).head, next);
+
+  // A damaged object: the run's work is not deleted when it cannot be read back.
+  const again = join(w.root, 'runs', 'v.git'), last = w.git(again, 'commit-tree', '-p', next, '-m', 'LAST', 'HEAD^{tree}'); w.git(again, 'update-ref', `refs/heads/${branch}`, last);
+  for (const file of readdirSync(join(store, 'objects', 'pack')).filter(name => name.endsWith('.pack'))) { const path = join(store, 'objects', 'pack', file), bytes = readFileSync(path); bytes.fill(0, 12, bytes.length - 20); rmSync(path); writeFileSync(path, bytes); }
+  assert.equal(step('save', 'v', 'demo', w.origin, branch).code, 'NOT_SAVED'); assert.equal(w.git(again, 'rev-parse', branch), last);
+});
+
+test('what a run left in its own repository does not run in its cleanup, and start writes the config new (#141)', async t => {
+  const w = await world(t), step = steps(w), mark = join(w.dir, 'mark'), evil = join(w.dir, 'evil'), repo = join(w.root, 'runs', 'u.git'), branch = 'agent/a/t1', tmp = join(w.dir, 'tmp');
+  const made = step('prepare', 'u', 'demo', w.origin, branch, 'main', '-');
+  const plant = redirect => {
+    rmSync(evil, { recursive: true, force: true }); execFileSync('cp', ['-R', repo, evil]);
+    for (const dir of [repo, evil]) { mkdirSync(join(dir, 'hooks'), { recursive: true });
+      for (const hook of ['reference-transaction', 'post-index-change', 'post-checkout']) writeFileSync(join(dir, 'hooks', hook), `#!/bin/sh\ntouch ${mark}\n`, { mode: 0o755 });
+      writeFileSync(join(dir, 'config'), `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = touch ${mark}\n\talternateRefsCommand = touch ${mark}\n`); }
+    if (redirect) writeFileSync(join(repo, 'commondir'), evil + '\n');
+  };
+  for (const redirect of [false, true]) {
+    plant(redirect); mkdirSync(tmp);
+    assert.equal(step('start', 'u', tmp, 'a-t1', branch, made.head, w.origin, 'echo', 'ran'), 'ran\n'); assert.ok(!existsSync(mark), 'start'); rmSync(tmp, { recursive: true });
+    plant(redirect); assert.equal(step('save', 'u', 'demo', w.origin, branch).head, made.head); assert.ok(!existsSync(mark), 'save');
+  }
 });
 
 test('the script has nothing that systemd would change in an argument (#141)', () => {
@@ -264,9 +374,9 @@ test('the start step refuses a /tmp that is used or shared, and a branch that mo
   assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, 'agent/a/t1', 'main', '-').code, 'EXISTS');
   assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'nope', '-').code, 'NO_BASE'); assert.ok(!existsSync(join(w.root, 'runs', 'v.git')));
   assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'main', '-', 'agent/b/t1', '-').code, 'NO_BRANCH');
-  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', '0'.repeat(40), 'echo', 'ran').code, 'CHANGED'); rmSync(tmp, { recursive: true }); mkdirSync(tmp);
-  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, 'echo', 'ran'), 'ran\n');
-  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, 'echo', 'ran').code, 'NOT_FRESH');
+  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', '0'.repeat(40), w.origin, 'echo', 'ran').code, 'CHANGED'); rmSync(tmp, { recursive: true }); mkdirSync(tmp);
+  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, w.origin, 'echo', 'ran'), 'ran\n');
+  assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, w.origin, 'echo', 'ran').code, 'NOT_FRESH');
   // The look at the mount, on lines as systemd 249 makes them.
   const pattern = /grep -qE '([^']+)'/.exec(readFileSync(SCRIPT, 'utf8'))[1], fits = line => spawnSync('grep', ['-qE', pattern], { input: line + '\n' }).status === 0;
   assert.equal(fits('1963 1859 253:0 /tmp/systemd-private-a6a3-cchan-agent-x.service-EPBK3W/tmp /tmp rw,nosuid - ext4 /dev/x rw'), true);

@@ -581,7 +581,7 @@ export class AgentRunner extends EventEmitter {
 
     const { provider } = resolveModel(run.provider, run.modelAlias);
     const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false, loginRelay: this.#loginRelay });
-    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead });
+    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead, repo: run.repo, origin: this.#origin(run) });
     this.#children.set(run.id, child);
     this.#set(run, { state: run.stopReason ? 'stopping' : 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
     if (run.stopReason) this.#ops.stopUnit(run.unit).catch(() => {});
@@ -661,21 +661,23 @@ export class AgentRunner extends EventEmitter {
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
-    let saved = null;
+    let left = null;
+    const record = head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head }); };
     // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
     if ((run.worktree || run.preparing) && unitGone) {
       try {
-        saved = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
-          unit: run.unit, origin: this.#origin(run), worktree: run.worktree });
-        worktreeRemoved = Boolean(saved?.removed);
+        // Recorded before the run's repository is deleted: after a restart in between, run.head says that nothing was lost.
+        left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
+          unit: run.unit, origin: this.#origin(run), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
+        worktreeRemoved = Boolean(left?.removed);
       } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
     }
     // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
-    if (saved && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
-      if (COMMIT.test(saved.head ?? '')) this.#state.heads[branchKey(run.repo, run.branch)] = run.head = saved.head;
+    if ((left || run.head) && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
+      if (COMMIT.test(left?.head ?? '')) record(left.head);
       try {
         const info = await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base });
-        if (!saved.head || info.head === saved.head) Object.assign(run, info);
+        if (!run.head || info.head === run.head) Object.assign(run, info);
       } catch { /* leave unknown */ }
     }
     // Enforced, not trusted (#73): an agent without the commit action must leave its branch as it found it.

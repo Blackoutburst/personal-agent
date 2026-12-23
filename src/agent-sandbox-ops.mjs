@@ -12,7 +12,6 @@ import { DEFAULT_REPOS, loadRepos } from './sandbox.mjs';
 import { RUN_TMP } from './agent-providers.mjs';
 
 export const WRAPPER = '/usr/local/sbin/cchan-sandbox-run';
-export const WORKTREE_CLI = '/usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs';
 export const MERGE_CHECK = '/usr/local/lib/cchan-sandbox/merge-check.sh';
 export const SANDBOX_ROOT = '/var/lib/cchan-agents';
 // Read once: the text belongs to this release, and no agent can see or change it.
@@ -36,23 +35,15 @@ export class SandboxOps {
     this.#tmpTries = tmpTries; this.#tmpWait = tmpWait;
   }
 
-  async #worktree(args) {
-    let out;
-    try { out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--', this.#program('node'), WORKTREE_CLI, ...args]); }
-    catch (error) {
-      let detail = null;
-      try { detail = JSON.parse(error.stdout || '{}'); } catch { /* not JSON */ }
-      throw Object.assign(new Error(detail?.error ?? 'The sandbox worktree command failed.'), { code: detail?.code ?? 'SANDBOX_ERROR' });
-    }
-    return JSON.parse(out);
+  // One step of ops/agent-runner/run-workspace.sh inside the sandbox (#141). Its git sees no HOME and no user config.
+  #step(step, ...args) {
+    return ['/usr/bin/env', 'HOME=/nonexistent', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_NO_REPLACE_OBJECTS=1', '/bin/bash', '-c', WORKSPACE, 'run-workspace', step, this.#root, ...args];
   }
 
-  // One step of ops/agent-runner/run-workspace.sh inside the sandbox (#141). Its git sees no HOME and no user config.
-  async #workspace(step, ...args) {
+  async #workspace(...args) {
     let out, failed = null;
     try {
-      out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '300', '--', '/usr/bin/env', 'HOME=/nonexistent',
-        'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_NO_REPLACE_OBJECTS=1', '/bin/bash', '-c', WORKSPACE, 'run-workspace', step, this.#root, ...args], { timeout: 310_000 });
+      out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '300', '--', ...this.#step(...args)], { timeout: 310_000 });
     } catch (error) { failed = error; out = error.stdout; }
     let answer = null;
     try { answer = JSON.parse(String(out ?? '').trim().split('\n').at(-1)); } catch { /* not JSON */ }
@@ -89,17 +80,23 @@ export class SandboxOps {
   }
 
   // After the unit is gone: keep the branch (and return its head, read from the run's own repository), delete the run's repository,
-  // and see that systemd deleted its private /tmp.
+  // and see that systemd deleted its private /tmp. onSaved(head) is called in between, for the runner's record: after a restart it
+  // passes that head as `saved`, and a repository that is gone then is not taken for lost work.
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
-  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null }) {
+  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null, saved = null, onSaved = () => {} }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
     if (worktree?.startsWith(this.#root + '/worktrees/')) {
-      const { removed } = await this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
-      return { removed, head: await this.branchInfo({ repo, branch, base: 'main' }).then(info => info.head, () => null) };
+      await this.#workspace('remove-old', unit, repo, `${agent}-t${ticket}`);
+      return { removed: true, head: await this.branchInfo({ repo, branch, base: 'main' }).then(info => info.head, () => null) };
     }
-    const { head } = await this.#workspace('finish', unit, repo, this.#url(repo, origin), worktree ? branch : '-');
-    return { removed: await this.#tmpGone(unit), head: head || null };
+    let head = saved;
+    if (worktree && !head) {
+      ({ head } = await this.#workspace('save', unit, repo, this.#url(repo, origin), branch));
+      onSaved(head);
+    }
+    await this.#workspace('remove', unit);
+    return { removed: await this.#tmpGone(unit), head };
   }
 
   // systemd deletes a unit's /tmp in the background when the unit ends, however it ended. Looks for the folder's name only. The
@@ -116,12 +113,12 @@ export class SandboxOps {
 
   // One headless agent as its own transient unit in cchan-agents.slice. stdin/stdout pass through the wrapper. The start step
   // makes HOME, the config folder and the checkout in the unit's private /tmp, then becomes the agent.
-  spawn({ unit, cwd, maxSeconds, spec, branch, head }) {
+  spawn({ unit, cwd, maxSeconds, spec, branch, head, repo, origin = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     if (!/^[a-z0-9-]+$/.test(basename(cwd)) || cwd !== `${RUN_TMP}/${basename(cwd)}`) throw new Error('bad workspace');
     const env = Object.entries(spec.env ?? {}).map(([key, value]) => `${key}=${value}`);
     return this.#spawn(this.#sudo, ['-n', WRAPPER, '--unit', unit, '--cwd', this.#root, '--max-seconds', String(maxSeconds), '--', '/usr/bin/env', ...env,
-      '/bin/bash', '-c', WORKSPACE, 'run-workspace', 'start', this.#root, unit, RUN_TMP, basename(cwd), branch, head, spec.binary, ...spec.args],
+      '/bin/bash', '-c', WORKSPACE, 'run-workspace', 'start', this.#root, unit, RUN_TMP, basename(cwd), branch, head, this.#url(repo, origin), spec.binary, ...spec.args],
       { stdio: ['pipe', 'pipe', 'pipe'] });
   }
 
@@ -143,18 +140,15 @@ export class SandboxOps {
     await run(this.#exec, this.#sudo, ['-n', '/usr/bin/systemctl', 'stop', unit + '.service'], { timeout: 60_000 }).catch(() => {});
   }
 
-  // The finished branch, read from the bare clone as the sandbox user, never as the owner (#128): agents can write that
-  // clone's config, and git runs commands named there (a promisor remote's uploadpack) even for a rev-list.
+  // The finished branch, read in the store as the sandbox user, never as the owner (#128), and never by git in the store itself:
+  // agents can write there, and git runs commands named in a repository's config even for a rev-list (#141).
+  // commits: null when they cannot be counted (no origin/<base> ref).
   async branchInfo({ repo, branch, base }) {
-    const dir = join(this.#root, 'repos', repo + '.git');
-    const git = (...args) => run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '30', '--', '/usr/bin/git', '--git-dir', dir, ...args], { timeout: 40_000 }).then(out => out.trim());
-    const head = await git('rev-parse', '--verify', 'refs/heads/' + branch);
-    // The head is the branch's own; a failing commit count (no origin/<base> ref) must not hide it.
-    const commits = Number(await git('rev-list', '--count', `refs/remotes/origin/${base}..refs/heads/${branch}`).catch(() => NaN));
-    return { head, commits: Number.isSafeInteger(commits) ? commits : null };
+    const { head, commits } = await this.#workspace('info', 'info', repo, branch, base);
+    return { head, commits };
   }
 
-  // The merge step (#85): the reviewed branch is fetched from the sandbox's bare clone, merged into origin/<base>, tested
+  // The merge step (#85): the reviewed branch is fetched from the sandbox's branch store, merged into origin/<base>, tested
   // and pushed to `origin` (config.merge.origin, the GitHub repository; never the bare clone's remote, which the sandbox
   // user can rewrite) with the owner's configured identity and keys. See src/agent-merge.mjs. The owner's clones go to
   // its own (private) temp dir; the sandbox user makes the test copy under <root>/merge itself, so nothing has to be
@@ -167,8 +161,7 @@ export class SandboxOps {
     // old default, which older example configs spelled out, means the default too (#130).
     if (typeof nodePath !== 'string' || !nodePath.trim() || nodePath === join(OLD_SANDBOX_BIN, 'node')) nodePath = this.#program('node');
     if (typeof origin !== 'string' || !origin.trim()) return { status: 'error', output: 'No push target: set config.merge.origin (e.g. https://github.com/Blackoutburst/personal-agent.git).' };
-    const dir = join(this.#root, 'repos', repo + '.git');
-    return mergeAccepted({ origin: origin.trim(), source: dir, branch, expectedHead, base, ticketNumber, identity, testCommand, prepareCommand, nodePath,
+    return mergeAccepted({ origin: origin.trim(), bundle: this.#step('bundle', 'merge', repo, branch), branch, expectedHead, base, ticketNumber, identity, testCommand, prepareCommand, nodePath,
       isolated: isolated === false ? null : (args, { timeoutMs }) => [this.#sudo, '-n', WRAPPER, '--merge', '--max-seconds', String(Math.ceil(timeoutMs / 1000)), '--', MERGE_CHECK, ...args],
       tmp, sandboxDir: join(this.#root, 'merge'), sandbox: (command, { cwd, timeoutMs }) => [this.#sudo, '-n', WRAPPER, '--cwd', cwd,
         '--max-seconds', String(Math.ceil((timeoutMs ?? 1_800_000) / 1000)), '--', ...command] });

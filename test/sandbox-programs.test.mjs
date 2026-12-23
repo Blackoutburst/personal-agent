@@ -11,7 +11,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { claude, LOGIN_RELAY_ENV, pinnedEnv } from '../src/agent-providers.mjs';
-import { MERGE_CHECK, SANDBOX_ROOT, SandboxOps, WORKTREE_CLI, WRAPPER } from '../src/agent-sandbox-ops.mjs';
+import { MERGE_CHECK, SANDBOX_ROOT, SandboxOps, WRAPPER } from '../src/agent-sandbox-ops.mjs';
 import { OLD_SANDBOX_BIN, programsProtected, SANDBOX_BIN, sandboxProgram } from '../src/sandbox-programs.mjs';
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -52,14 +52,14 @@ for (const [name, attack] of Object.entries(ways)) {
 
 test('everything the runner starts is outside the agents\' folder, by absolute path, and first on every PATH (#130)', async () => {
   const outside = path => assert.ok(path.startsWith('/usr/local/') && !path.startsWith(SANDBOX_ROOT), path);
-  for (const path of [SANDBOX_BIN, WRAPPER, WORKTREE_CLI, MERGE_CHECK]) outside(path);
+  for (const path of [SANDBOX_BIN, WRAPPER, MERGE_CHECK]) outside(path);
   for (const file of ['ops/sandbox/properties', 'ops/sandbox/properties-merge']) {
     const path = /^Environment=.*\bPATH=(\S+)/m.exec(read(file))[1].split(':');
     assert.deepEqual(path, [SANDBOX_BIN, '/usr/local/bin', '/usr/bin', '/bin'], file);
   }
   const calls = [], execImpl = (binary, args, options, done) => { calls.push(args); done(null, '{"ok":true}', ''); };
   await new SandboxOps({ execImpl, program: name => sandboxProgram(name, () => true) }).removeWorktree({ unit: 'cchan-agent-a', repo: 'r', agent: 'a', ticket: '1', worktree: `${SANDBOX_ROOT}/worktrees/r/a-t1` });
-  assert.deepEqual(calls[0].slice(0, 5), ['-n', WRAPPER, '--', join(SANDBOX_BIN, 'node'), WORKTREE_CLI]);
+  assert.deepEqual(calls[0].slice(0, 2), ['-n', WRAPPER]); assert.equal(calls[0][calls[0].indexOf('--') + 1], '/usr/bin/env'); assert.ok(calls[0].includes('remove-old'));
 });
 
 test('the old place is used only while root\'s copy is not installed (#130)', () => {
