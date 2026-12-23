@@ -372,7 +372,9 @@ server back to a release from before #128 makes the runner ignore the setting: m
   empty temp folder, same Unix user): each route in the table except the `bin/node` swap and the shared `deps/` link was tried
   against the old check, where it works, and against the new one, where it does not. The `deps/` link has its own test
   (`test/install-deps.test.mjs`). Also: every refusal, two checks at once, the wrapper's `--merge` profile with a fake `systemd-run`,
-  the clone-config attack, and the whole suite inside the script.
+  the clone-config attack, and the whole suite
+  inside the script, as four checks at once. In that run three Minecraft timing tests (`t70`) failed from load; that file passes on
+  its own in the script, and two of the three also fail on the old `main` when eight copies run at once.
 - **Not checked here**, because the sandbox has no root and no second user: that systemd starts `properties-merge` on this server
   (step 3); that the running copy cannot be opened by `cchan-agents`, that `/home` and `/var/lib/cchan-agents` are gone and that
   `/tmp` is deleted afterwards (systemd's documented behaviour; step 3 checks the first two from the inside, nothing checks the
