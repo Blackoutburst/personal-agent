@@ -499,6 +499,7 @@ legend { font-weight: 700; margin-bottom: 10px; }
 .github-link form { display: flex; flex-wrap: wrap; gap: 8px; }
 .github-link input { flex: 1 1 220px; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; font: inherit; background: var(--bg); color: var(--ink); }
 .github-link input.secret { -webkit-text-security: disc; text-security: disc; }
+.github-link input.chat-token-once { flex: 1 1 100%; font-family: ui-monospace, monospace; font-size: 13px; }
 .github-link input:focus { outline: 2px solid var(--ink); outline-offset: 2px; }
 @media (max-width: 480px) { .me-tabs { gap: 4px; } .me-tabs a { padding: 6px 10px; font-size: 13px; } }
 

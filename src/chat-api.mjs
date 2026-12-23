@@ -6,7 +6,7 @@
 // Responses are text/plain lines with length-prefixed message bodies, easy to parse without a JSON library.
 import { ConversationError } from './conversations.mjs';
 
-const KEY = /^[A-Za-z0-9._-]{1,64}$/, AFTER = /^(0|[1-9][0-9]{0,15}|now)$/;
+const KEY = /^[A-Za-z0-9._-]{1,64}$/, AFTER = /^(0|now|[0-9a-f]{8}-(0|[1-9][0-9]{0,15}))$/;
 export const BODY_LIMIT = 40000;
 const ERRORS = { UNAUTHORIZED: 401, RATE_LIMITED: 429, BAD_REQUEST: 400, TOO_LARGE: 413, UNSUPPORTED_MEDIA_TYPE: 415, TIMEOUT: 408,
   METHOD_NOT_ALLOWED: 405, NOT_FOUND: 404, CONFLICT: 409, BUSY: 409, UNAVAILABLE: 503 };
@@ -60,13 +60,15 @@ export function createChatApi({ tokens, conversations }) {
         if (wait) return fail('RATE_LIMITED', { retryAfter: wait });
         const body = await readText(request);
         if (body.failure) return body.failure;
+        // Revoked or removed while the body was arriving: nothing is posted.
+        if (!tokens.stillValid(tokenId)) return fail('UNAUTHORIZED');
         const sent = conversations.clientSend(companionId, keys[0], body.value);
         return { status: 200, text: `ok\nduplicate ${sent.duplicate ? 1 : 0}\nid ${sent.id}\n` };
       }
       const query = new URLSearchParams(request.url.split('?')[1] ?? '');
       const after = query.get('after') ?? '0';
       if ([...query.keys()].some(name => name !== 'after') || query.getAll('after').length > 1 || !AFTER.test(after)) return fail('BAD_REQUEST', { close: false });
-      const read = conversations.clientRead(companionId, after === 'now' ? 'now' : Number(after));
+      const read = conversations.clientRead(companionId, after);
       let text = `ok\ncursor ${read.cursor}\nmore ${read.more ? 1 : 0}\ncount ${read.messages.length}\n`;
       for (const message of read.messages) text += `msg ${message.id} ${message.sender} ${message.at} ${Buffer.byteLength(message.text)} ${message.cut ? 1 : 0}\n${message.text}\n`;
       return { status: 200, text };

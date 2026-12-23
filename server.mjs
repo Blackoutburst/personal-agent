@@ -18,6 +18,7 @@ import { Conversations } from './src/conversations.mjs';
 import { WebBudget } from './src/web-budget.mjs';
 import { Connectors } from './src/connectors.mjs';
 import { ChatTokens } from './src/chat-tokens.mjs';
+import { principalKey } from './src/provisioning.mjs';
 import { createChatApi } from './src/chat-api.mjs';
 import { Profiles, ensureWorkspace, instructions, groupInstructions } from './src/companion.mjs';
 import { outfitFor } from './src/wardrobe.mjs';
@@ -484,7 +485,9 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         nameFor: (companionId, kind) => kind === 'human' ? ownerProfiles.publicProfile(companionId).displayName : profiles.get(companionId)?.name ?? null,
         ...(schedulerOptions.now ? { now: schedulerOptions.now } : {}) });
       studioHttp = createStudioHttp({ access, calendar: studioCalendar, ops: () => agents?.client ?? null, studio: new Studio({ store, owners, ...(mailOptions.now ? { now: mailOptions.now } : {}) }) });
-      const chatTokens = new ChatTokens({ store });
+      // The token outlives nothing: an owner no longer on the pilot list is refused (checked on every request).
+      const chatTokens = new ChatTokens({ store, admitted: companionId => admitted.some(subject => {
+        try { return store.get('companion-identity-v1', principalKey(subject))?.companionId === companionId; } catch { return false; } }) });
       connectors = new Connectors({ store, chatTokens, discord: () => discord, github: () => github, x: () => x, mail: () => mail, minecraft: () => minecraft,
         studioMember: companionId => studioCalendar.member(companionId), boardConfigured: companionId => Boolean(boardCompanion?.configuredFor(companionId)) });
       // Board inbox (#55, docs/BOARD-INBOX.md): one sub-conversation per Board thread or ticket, out of the main chat.

@@ -544,17 +544,30 @@ export class Conversations {
     const row = this.#db.prepare('SELECT rowid AS r FROM conv_messages WHERE id=?').get(accepted.messageId);
     return { id: row?.r ?? 0, duplicate };
   }
-  // Messages of the main conversation after `after` (a number, as returned before; 'now' = only report the cursor).
-  // Only the owner's and the companion's own messages: no peer cards, no Board notes. Feeling tags are removed.
-  // At most `maxMessages` and about `maxBytes` of text per call; `more` says another call is needed right away.
-  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000 } = {}) {
-    const threadId = this.ongoingThread(companionId);
+  // Messages of the main conversation after `after` ('0', 'now', or a cursor returned before). Only the owner's and the
+  // companion's own messages: no peer cards, no Board notes. Feeling tags are removed. At most `maxMessages` and about
+  // `maxBytes` of text per call; `more` says another call is needed right away.
+  // A cursor is "<first 8 hex of the thread id>-<row number>". Deleting the main chat starts a new thread whose row numbers
+  // begin again, so an old cursor (other thread) is detected and reads from the start of the new conversation.
+  // A reply is saved while it is still being written and updated in place: the cursor never moves past a reply whose turn
+  // is still running (nor past anything after it), so the finished text is delivered. A turn that ends in any state
+  // (complete, error, cancelled) releases it; one that has run longer than `holdMs` is released too.
+  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
+    const threadId = this.ongoingThread(companionId), prefix = threadId.slice(0, 8);
+    const match = /^([0-9a-f]{8})-(0|[1-9][0-9]{0,15})$/.exec(String(after));
+    const from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
+    const cursorOf = row => `${prefix}-${row}`;
     return this.#tx(() => {
+      const now = this.#now();
       const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
-      if (after === 'now' || after > latest) return { cursor: latest, more: false, messages: [] };
-      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
-        .all(threadId, after, maxMessages * 3 + 1);
-      const messages = []; let used = 0, cursor = after, more = false;
+      const open = this.#db.prepare(`SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
+        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`).get(threadId, now - holdMs).r;
+      const stop = open ?? latest + 1;   // first row that may still change
+      if (from === 'now') return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
+      if (from > latest) return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
+      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
+        .all(threadId, from, stop, maxMessages * 3 + 1);
+      const messages = []; let used = 0, cursor = from, more = false;
       for (const [index, row] of rows.entries()) {
         const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
         const text = clientText(full, LIMITS.assistantChars, messageBytes);
@@ -565,8 +578,8 @@ export class Conversations {
         cursor = row.r;
         if (body) { messages.push({ id: row.r, sender: row.role === 'user' ? 'you' : 'companion', at: Math.floor(row.created_at / 1000), text: body, cut }); used += Buffer.byteLength(body); }
       }
-      if (!more) cursor = latest;
-      return { cursor, more, messages };
+      if (!more) cursor = Math.max(cursor, Math.min(latest, stop - 1));
+      return { cursor: cursorOf(cursor), more, messages };
     });
   }
 

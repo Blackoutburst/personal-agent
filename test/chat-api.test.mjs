@@ -208,8 +208,9 @@ test('attempts are rate limited: bad tokens per source, requests and sends per t
   let now = 1_000_000; const tokens = new ChatTokens({ store, now: () => now });
   const owner = randomUUID(), { token } = tokens.create(owner, 'c');
   for (let index = 0; index < RATE.failuresPerSource; index++) assert.equal(tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'src').refused, 'UNAUTHORIZED');
-  const held = tokens.authenticate(token, 'src');
-  assert.equal(held.refused, 'RATE_LIMITED'); assert.ok(held.retryAfter >= 1, 'even the right token waits while its source is held');
+  const held = tokens.authenticate('cc_chat_' + 'C'.repeat(43), 'src');
+  assert.equal(held.refused, 'RATE_LIMITED'); assert.ok(held.retryAfter >= 1, 'a bad token waits while its source is held');
+  assert.equal(tokens.authenticate(token, 'src').companionId, owner, 'a valid token does not');
   assert.equal(tokens.authenticate(token, 'elsewhere').companionId, owner);
   now += RATE.windowMs + 1; assert.equal(tokens.authenticate(token, 'src').companionId, owner);
   let ok = 1; while (tokens.authenticate(token, 'x').companionId) ok++;
@@ -230,7 +231,7 @@ test('over HTTP the limit answers 429 with Retry-After, and raw HTTP/1.1 example
   const sent = await raw(`POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nIdempotency-Key: raw-1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
   assert.match(sent, /^HTTP\/1\.1 200 OK\r\n/); assert.match(sent, /content-type: text\/plain; charset=utf-8/i); assert.match(sent, /\r\n\r\nok\nduplicate 0\nid \d+\n$/); assert.match(sent, /content-length: 20\r\n/i); assert.ok(!/transfer-encoding/i.test(sent));
   const got = await raw(`GET /api/chat/messages?after=0 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nConnection: close\r\n\r\n`);
-  assert.match(got, /\r\n\r\nok\ncursor \d+\nmore 0\ncount 1\nmsg \d+ you \d+ 23 0\nhello from a raw socket\n$/);
+  assert.match(got, /\r\n\r\nok\ncursor [0-9a-f]{8}-\d+\nmore 0\ncount 1\nmsg \d+ you \d+ 23 0\nhello from a raw socket\n$/);
   let last;
   for (let index = 0; index < 130 && !last; index++) { const response = await chat(app, '/api/chat/messages', { token }); if (response.status === 429) last = response; }
   assert.ok(last, 'the per-token request limit applies'); assert.equal(last.text, 'error RATE_LIMITED\n'); assert.ok(Number(last.headers.get('retry-after')) >= 1);
@@ -258,4 +259,105 @@ test('Connectors lists the chat card only where tokens are wired, and cannot swi
   const connectors = new Connectors({ store, chatTokens: new ChatTokens({ store }) });
   assert.equal(connectors.list(owner).connectors.find(item => item.id === 'chat').state, 'not_connected');
   assert.throws(() => connectors.set(owner, 'chat', false));
+});
+
+// ---- Round 2 (#118) ----
+function bareConversations(t, options = {}, turn = async () => ({ text: 'ok' })) {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-r2-')), store = new BootstrapStore(dir, ROOT);
+  const conv = new Conversations({ store, flushMs: 1, runner: { turn }, ...options });
+  t.after(async () => { await conv.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { conv, store, owner: randomUUID() };
+}
+const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('a reply still being written is not delivered half done: the cursor waits for it, then the whole reply arrives', async t => {
+  let event, release; const gate = new Promise(resolve => { release = resolve; });
+  const { conv, store, owner } = bareConversations(t, { texting: true }, async (_id, input) => { event = input.onEvent; await gate; return { text: 'Hello there.\n\nSecond bubble.\n\nThird.' }; });
+  const threadId = conv.ongoingThread(owner);
+  await conv.handle(owner, { action: 'submit', requestId: 'r-1', threadId, text: 'hi' });
+  let held;
+  try {
+    await tick(30);
+    event({ type: 'delta', text: 'Hello there.\n\nSecond bub' }); await tick(30);
+    let read = conv.clientRead(owner, 0);
+    assert.ok(store.db.prepare("SELECT 1 FROM conv_messages WHERE role='assistant' AND text<>''").get(), 'the partial reply is saved while it is written');
+    assert.deepEqual(read.messages.map(item => item.text), ['hi'], 'the partial reply is not handed out');
+    held = read.cursor;
+    // A newer message after the running reply does not release it.
+    conv.clientSend(owner, 'k2', 'are you there');
+    read = conv.clientRead(owner, held);
+    assert.deepEqual(read.messages, []); assert.equal(read.cursor, held);
+    assert.equal(conv.clientRead(owner, 'now').cursor, held, '"now" does not skip the running reply either');
+  } finally { release(); }
+  await conv.idle();
+  const read = conv.clientRead(owner, held);
+  const texts = read.messages.map(item => item.text);
+  assert.ok(texts.some(text => text.includes('Third.')), texts.join('|'));
+  assert.ok(texts.includes('are you there'));
+});
+
+test('a reply that starts empty (a file attached first) holds the cursor; a failed or stopped turn does not hold it forever', async t => {
+  const { conv, store, owner } = bareConversations(t);
+  const thread = conv.ongoingThread(owner), db = store.db; let clock = Date.now();
+  const user = (id, text) => db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,created_at) VALUES(?,?,?,?,?)').run(id, thread, 'user', text, clock++);
+  const reply = (id, request, text) => { db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,request_id,created_at) VALUES(?,?,?,?,?,?)').run(id, thread, 'assistant', text, request, clock++);
+    db.prepare("INSERT INTO conv_turns(thread_id,request_id,companion_id,user_message_id,assistant_message_id,state,created_at,updated_at) VALUES(?,?,?,?,?,'running',?,?)").run(thread, request, owner, 'u-' + request, id, clock, clock); };
+  user('u-a', 'look at this'); reply('a-a', 'a', ''); user('u-later', 'later message');
+  let read = conv.clientRead(owner, 0);
+  assert.deepEqual(read.messages.map(item => item.text), ['look at this']); const held = read.cursor;
+  assert.deepEqual(conv.clientRead(owner, held).messages, [], 'the later message waits behind the empty running reply');
+  for (const state of ['error', 'cancelled']) {
+    db.prepare('UPDATE conv_turns SET state=? WHERE request_id=?').run(state, 'a');
+    read = conv.clientRead(owner, held);
+    assert.deepEqual(read.messages.map(item => item.text), ['later message'], state + ' releases the cursor');
+    db.prepare("UPDATE conv_turns SET state='running' WHERE request_id='a'").run();
+  }
+  // A turn that never ends (process gone) is released after the hold limit.
+  assert.deepEqual(conv.clientRead(owner, held, { holdMs: 1 }).messages.map(item => item.text), ['later message']);
+});
+
+test('after the main chat is deleted an old cursor reads the new conversation from its start', async t => {
+  const { conv, owner } = bareConversations(t);
+  const first = conv.ongoingThread(owner);
+  for (const n of [1, 2, 3]) conv.clientSend(owner, 'k' + n, 'old ' + n);
+  const old = conv.clientRead(owner, 0).cursor;
+  await conv.handle(owner, { action: 'deleteThread', requestId: 'del-1', threadId: first });
+  assert.notEqual(conv.ongoingThread(owner), first);
+  for (const n of [1, 2, 3, 4]) conv.clientSend(owner, 'n' + n, 'new ' + n);
+  assert.deepEqual(conv.clientRead(owner, old).messages.map(item => item.text), ['new 1', 'new 2', 'new 3', 'new 4'], 'nothing skipped');
+});
+
+test('a revoked token cannot post even if it was revoked while the body was arriving', async t => {
+  const { app } = await boot(t); const { token, id } = await mint(app);
+  const body = 'late message';
+  const status = await new Promise(resolve => {
+    const socket = connect(new URL(app.url).port, '127.0.0.1');
+    let out = ''; socket.on('data', chunk => { out += chunk; if (/\r\n\r\n/.test(out)) { resolve(out.split(' ')[1]); socket.destroy(); } });
+    socket.write(`POST /api/chat/send HTTP/1.1\r\nHost: 127.0.0.1:${new URL(app.url).port}\r\nAuthorization: Bearer ${token}\r\nIdempotency-Key: late-1\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`);
+    setTimeout(async () => { await companion(app, { action: 'chatTokenRevoke', id }); socket.write(body); }, 100);
+  });
+  assert.equal(status, '401');
+  await mint(app, A, 'second');
+  const again = await companion(app, { action: 'snapshot' }).catch(() => null); void again;
+  const snapshot = await fetch(app.url + '/api/conversation', { method: 'POST', headers: { Origin: app.url, 'Content-Type': 'application/json', Cookie: cookie(A) }, body: JSON.stringify({ action: 'snapshot' }) });
+  assert.ok(!(await snapshot.json()).messages.some(message => message.text === body), 'nothing was posted');
+});
+
+test('an owner removed from the pilot list is refused on the next request', async t => {
+  const pilot = [PA, PB];
+  const { app } = await boot(t, { pilotSubjects: pilot });
+  const { token } = await mint(app, A);
+  assert.equal((await chat(app, '/api/chat/messages', { token })).status, 200);
+  pilot.splice(0, 1);
+  assert.equal((await chat(app, '/api/chat/messages', { token })).status, 401);
+  assert.equal((await chat(app, '/api/chat/send', { method: 'POST', token, key: 'x-1', body: 'hi' })).status, 401);
+});
+
+test('bad requests from a shared address do not lock out valid tokens', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-shared-')), store = new BootstrapStore(dir, ROOT);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const tokens = new ChatTokens({ store, now: () => 1_000_000 }), owner = randomUUID(), { token } = tokens.create(owner, 'c');
+  for (let index = 0; index < RATE.failuresPerSource * 2; index++) tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'proxy');
+  assert.equal(tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'proxy').refused, 'RATE_LIMITED', 'bad tokens are still held off');
+  assert.equal(tokens.authenticate(token, 'proxy').companionId, owner, 'a valid token from the same address still works');
 });

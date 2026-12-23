@@ -17,7 +17,13 @@ route (files, memories, settings, Board, mail, calendar, groups, schedules, the 
 ## Requests
 
 All responses are `text/plain; charset=utf-8` with a `Content-Length` (no chunking). Lines end in `\n`.
-Use HTTP/1.1 against the app's public HTTPS origin (the examples show the plain request).
+
+**Where it is.** The deployed app is `https://blackoutburst.com/personal-agent-preview/`, so the two requests are
+`https://blackoutburst.com/personal-agent-preview/api/chat/send` and `.../api/chat/messages` (nginx, see
+`ops/personal-agent-preview.conf`, strips the `/personal-agent-preview` prefix before the app sees it). Send `Host:
+blackoutburst.com`. **The client needs TLS (HTTPS, port 443).** The token is a bearer credential: over plain HTTP
+anyone on the path could read and reuse it, and the server is only reachable over HTTPS. The examples below show the
+request as it is written on the TLS connection. Send no `Origin` header (native clients have none).
 
 ### Send: `POST /api/chat/send`
 
@@ -26,8 +32,8 @@ Headers: `Authorization`, `Idempotency-Key` (the retry key, 1 to 64 characters o
 (32768 bytes), no control characters other than tab, newline and carriage return.
 
 ```
-POST /api/chat/send HTTP/1.1
-Host: companion.example
+POST /personal-agent-preview/api/chat/send HTTP/1.1
+Host: blackoutburst.com
 Authorization: Bearer cc_chat_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 Idempotency-Key: boot-0001
 Content-Type: text/plain; charset=utf-8
@@ -46,7 +52,7 @@ duplicate 0
 id 1
 ```
 
-`id` is the message's id (a cursor value, see below). **Retries:** pick a new key for each new message, and repeat the
+`id` is the message's id (informational: use the `cursor` from a read, not this, to continue reading). **Retries:** pick a new key for each new message, and repeat the
 same key and text if you did not see the answer. The message is posted once; a repeat answers `duplicate 1` with the same
 `id`. The same key with different text answers `409 error CONFLICT`. Keys are remembered for as long as the
 conversation exists, so never reuse one for a different message.
@@ -58,9 +64,14 @@ The companion's reply is not in this response: it arrives later and is read with
 `after` is `0` (from the start), a cursor from an earlier response, or `now` (no messages, only the current cursor, to
 start a client at the present). Any other parameter is refused.
 
+A cursor is an opaque token of the form `xxxxxxxx-n` (8 hex digits, a dash, a number). Store it as text and send it back
+unchanged. It belongs to one main conversation: if the owner deletes the main chat, a new conversation starts, and an old
+cursor is recognised as belonging to the old one, so the next read starts from the beginning of the new conversation
+(nothing is skipped; the answer carries the new cursor).
+
 ```
-GET /api/chat/messages?after=0 HTTP/1.1
-Host: companion.example
+GET /personal-agent-preview/api/chat/messages?after=0 HTTP/1.1
+Host: blackoutburst.com
 Authorization: Bearer cc_chat_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 Connection: close
 
@@ -68,10 +79,10 @@ Connection: close
 ```
 HTTP/1.1 200 OK
 Content-Type: text/plain; charset=utf-8
-Content-Length: 106
+Content-Length: 115
 
 ok
-cursor 2
+cursor 3b9c1a2e-2
 more 0
 count 2
 msg 1 you 1766456298 11 0
@@ -96,20 +107,27 @@ msg <id> <sender> <unix-seconds> <bytes> <cut>
 * `bytes` is the byte length of the text, which may contain newlines: read exactly that many bytes, then one `\n`.
   No escaping is used.
 * `cut` is `1` when a very long message was shortened to 8000 bytes.
-* Feeling tags are removed. A message that is empty after that is left out.
+* Feeling tags are removed. A message that is empty after that is left out. Messages that consist only of a file,
+  image or voice note (no text) are left out too; this API carries text only.
 * Bounds: at most 20 messages and about 32 KB of text per response (one message of at most 8000 bytes beyond that
   is possible), so a response is under about 41 KB. Page with `more`.
-* Poll every few seconds at most. Companion replies are added to the conversation when they are complete.
+* Poll every few seconds at most.
+* **Replies appear whole.** A companion reply is saved while it is still being written (in bubbles, and changed in
+  place). The server never hands out a reply whose turn is still running, and it holds the cursor *before* it, so
+  messages that came after it (for example one you sent meanwhile) also wait until the reply is finished. The reply then
+  arrives complete in a later read with the same cursor. A turn that fails or is stopped releases the cursor (whatever
+  it had written stays as the reply); a turn still running after 30 minutes is released too. While a reply is being
+  written, a read can therefore answer `count 0` with an unchanged cursor: just poll again.
 * Only the owner's main conversation is read. Cursors are ordered numbers, but do not do arithmetic on them.
 
 ## Errors
 
-A failure is a non-200 status and a body of the form `error <CODE>`:
+A failure is a non-200 status and, for the chat requests themselves, a body of the form `error <CODE>`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | 400 | `BAD_REQUEST` | Missing or invalid key, text, or query |
-| 401 | `UNAUTHORIZED` | Token missing, malformed, unknown or revoked (the answer does not say which) |
+| 401 | `UNAUTHORIZED` | Token missing, malformed, unknown or revoked, or its owner is no longer admitted (the answer does not say which) |
 | 404 | `NOT_FOUND` | Not one of the two paths |
 | 405 | `METHOD_NOT_ALLOWED` | `POST` for send, `GET` for messages |
 | 408 | `TIMEOUT` | The body did not arrive in 5 seconds |
@@ -120,12 +138,24 @@ A failure is a non-200 status and a body of the form `error <CODE>`:
 | 429 | `RATE_LIMITED` | Too many requests; wait `Retry-After` seconds |
 | 503 | `UNAVAILABLE` | Try again later |
 
-After an error the server closes the connection (`Connection: close`); open a new one.
+Connections: after an error the server closes the connection (`Connection: close`; open a new one) **except** a bad read
+query (`400` on `GET /api/chat/messages`), which leaves the connection open because nothing was sent in a body.
+
+Two failures come before the chat code and are **JSON, not `error <CODE>`**, with `Content-Type: application/json`:
+
+* `403 {"error":{"code":"HOST_REJECTED",...}}` (the request reached the app with a wrong `Host`; through nginx this
+  does not happen) and `403 ORIGIN_REJECTED` (an `Origin` header the app does not accept: do not send one).
+* `503 {"error":{"code":"CHAT_UNAVAILABLE","message":"The chat API is not available."}}` while the server is starting
+  and the chat API is not ready yet. Retry in a few seconds.
+
+A client should treat any non-200 as a failure and read the status first; the body is for people.
 
 ## Limits
 
-Per token: 120 requests and 30 sends per minute. Per connecting address: after 20 requests with unknown or revoked
-tokens in a minute, further requests from that address (even with a good token) answer 429 until the minute is over.
+Per token: 120 requests and 30 sends per minute. Per connecting address: after 20 requests with unknown, revoked or
+malformed tokens in a minute, further *bad* tokens from that address answer 429 until the minute is over. A valid token
+is not affected by this (behind nginx every client shares one address, so other callers' mistakes must not block it);
+it only has its own limits above.
 
 ## Where it lives
 

@@ -1055,12 +1055,20 @@ function githubControls(item, owner) {
 function chatControls(item, owner) {
   const box = el('div', { className: 'github-link' });
   if (chatNewToken) {
-    const field = el('input', { type: 'text', className: 'secret', readOnly: true, value: chatNewToken, spellcheck: false });
+    // Plain text on purpose (not the masked "secret" style): the owner has to copy it, and it is shown only this once.
+    const field = el('input', { type: 'text', className: 'chat-token-once', readOnly: true, value: chatNewToken, spellcheck: false });
     field.setAttribute('aria-label', 'New chat token');
     field.addEventListener('focus', () => field.select());
+    const copy = el('button', { type: 'button', className: 'button primary', textContent: 'Copy' });
+    copy.addEventListener('click', async () => {
+      field.select();
+      let copied = false;
+      try { await navigator.clipboard.writeText(chatNewToken); copied = true; } catch { try { copied = document.execCommand('copy'); } catch { /* select-and-copy by hand */ } }
+      copy.textContent = copied ? 'Copied' : 'Press Ctrl+C to copy';
+    });
     const done = el('button', { type: 'button', className: 'button', textContent: 'I saved it' });
     done.addEventListener('click', () => { chatNewToken = null; renderConnectors(); });
-    box.append(el('p', { className: 'connector-detail', textContent: 'Copy this token now into your client. It is shown only once; only a fingerprint is kept here.' }), field, el('div', { className: 'actions' }, done));
+    box.append(el('p', { className: 'connector-detail', textContent: 'Copy this token now into your client. It is shown only once; only a fingerprint is kept here.' }), field, el('div', { className: 'actions' }, copy, done));
   }
   const day = time => new Date(time).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
   if (item.tokens?.length) box.append(el('ul', { className: 'chat-tokens' }, ...item.tokens.map(token => {

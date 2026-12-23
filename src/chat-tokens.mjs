@@ -32,8 +32,10 @@ class Window {
 
 export class ChatTokens {
   #db; #now; #use = new Window(RATE.windowMs); #sends = new Window(RATE.windowMs); #failures = new Window(RATE.windowMs); #written = new Map();
-  constructor({ store, now = Date.now }) {
-    this.#db = store.db; this.#now = now;
+  // admitted(companionId) -> boolean says whether the owner may still use the app (the pilot list); default: always.
+  #admitted;
+  constructor({ store, now = Date.now, admitted = () => true }) {
+    this.#db = store.db; this.#now = now; this.#admitted = admitted;
     this.#db.exec(`CREATE TABLE IF NOT EXISTS chat_tokens(id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL,
       token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER);
       CREATE INDEX IF NOT EXISTS chat_tokens_owner ON chat_tokens(companion_id)`);
@@ -66,11 +68,16 @@ export class ChatTokens {
   // presenting bad tokens is held off before its token is even looked at.
   authenticate(token, source = '') {
     const now = this.#now();
-    const held = this.#failures.over(source, RATE.failuresPerSource, now);
-    if (held) return { refused: 'RATE_LIMITED', retryAfter: held };
     const row = typeof token === 'string' && TOKEN_SHAPE.test(token)
       ? this.#db.prepare('SELECT id,companion_id FROM chat_tokens WHERE token_hash=? AND revoked_at IS NULL').get(hash(token)) : null;
-    if (!row) { this.#failures.hit(source, RATE.failuresPerSource, now); return { refused: 'UNAUTHORIZED' }; }
+    if (!row || !this.#admitted(row.companion_id)) {
+      // Only bad tokens count against, and are held off by, the source: behind a proxy every client shares one address,
+      // so a valid token is never refused because of what other callers sent.
+      const held = this.#failures.over(source, RATE.failuresPerSource, now);
+      if (held) return { refused: 'RATE_LIMITED', retryAfter: held };
+      this.#failures.hit(source, RATE.failuresPerSource, now);
+      return { refused: 'UNAUTHORIZED' };
+    }
     const wait = this.#use.hit(row.id, RATE.perToken, now);
     if (wait) return { refused: 'RATE_LIMITED', retryAfter: wait };
     if (now - (this.#written.get(row.id) ?? 0) >= USED_WRITE_MS) {
@@ -78,6 +85,12 @@ export class ChatTokens {
       this.#db.prepare('UPDATE chat_tokens SET last_used_at=? WHERE id=?').run(now, row.id);
     }
     return { companionId: row.companion_id, tokenId: row.id };
+  }
+
+  // Is this token still active and its owner still admitted? Checked again right before a message is posted.
+  stillValid(tokenId) {
+    const row = this.#db.prepare('SELECT companion_id FROM chat_tokens WHERE id=? AND revoked_at IS NULL').get(tokenId);
+    return Boolean(row && this.#admitted(row.companion_id));
   }
 
   // Sends have their own, lower limit. Returns seconds to wait, or 0.
