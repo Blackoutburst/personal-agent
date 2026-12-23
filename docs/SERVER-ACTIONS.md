@@ -115,7 +115,7 @@ yet). `agents_status` shows C-chan the last five of each. The helper also writes
 
 Off, for all tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
 The helper checks it itself, so it also holds against the runner. An install that is already running stops at its last look,
-right before `apt-get install` (after the simulation); once `apt-get install` has started, the switch cannot stop it. The
+right before `apt-get install` (after the simulation); once `apt-get install` has started, the switch cannot stop it. It also cannot stop a project change or a runner restart whose unit has already started. The
 package switch below works the same way. If the helper cannot look a switch up for any reason other than "file not found", it
 answers `SWITCH_UNREADABLE` and does nothing.
 

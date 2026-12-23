@@ -192,6 +192,23 @@ test('helper: a switch set during the simulation stops the real install', t => {
   }
 });
 
+// The second look also refuses when a switch cannot be looked up then (not only when it is set), and it comes after the unit files are listed.
+test('helper: a switch that cannot be read at the second look, or is set while the unit files are listed, stops the real install', { skip: process.getuid() === 0 }, t => {
+  const applies = (fakeName, code, line) => {
+    const { bin, install } = bench(t, { 'apt-get.out': NEW });
+    mkdirSync(join(bin, 'packages')); mkdirSync(join(bin, 'off-switch'));
+    const fake = readFileSync(join(bin, fakeName), 'utf8').replace("p=d+", `${line}\np=d+`);
+    writeFileSync(join(bin, fakeName), fake);
+    try {
+      const r = install('jq');
+      assert.equal(r.json.code, code, fakeName); assert.equal(r.status, 2);
+      assert.equal(r.calls.filter(call => call[0] === 'apt-get').length, 1, `${fakeName}: only the simulation ran`);
+    } finally { chmodSync(join(bin, 'off-switch'), 0o755); }
+  };
+  applies('apt-get', 'SWITCH_UNREADABLE', "if '--simulate' in sys.argv: os.chmod(d+'/off-switch',0o600)");
+  applies('systemctl', 'OFF', "open(d+'/off-switch/off','w').close()");
+});
+
 const NEW = 'Inst libjq1 (1.6-2 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])\nInst jq (1.6-2 Ubuntu:22.04/jammy [amd64])\nConf jq (1.6-2 Ubuntu:22.04/jammy [amd64])\n';
 test('helper: a package is simulated first and installed only when everything is new and from Ubuntu', t => {
   const { install } = bench(t, { 'apt-get.out': NEW, 'systemctl.out': 'ssh.service enabled\n' });
