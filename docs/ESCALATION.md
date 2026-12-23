@@ -9,10 +9,16 @@ Deployments, spending, deleting things, credentials, security. `src/escalation.m
 broad keyword check: a false positive costs one short question, a false negative lets an agent act alone.
 
 - **Launches.** `AgentRunner.launch` refuses instructions that ask for a hard-limit action (`HARD_LIMIT`, HTTP 403). The
-  run is never queued. The runner's Board reporter raises a **Needs-you** on the ticket, with the limit and the choices
-  (yes / no / something else), once per `requestId`.
+  run is never queued. The runner's Board reporter raises a **Needs-you** on the ticket, with `choices` "yes, go ahead" and
+  "no, do not" (the Board's own custom reply covers "something else"), once per `requestId`. The card's summary is one line
+  ("Let coder-2 work on #118? (flagged: deployment)"); the question says what was flagged and shows the instructions, cut at
+  a word boundary with "…". `ownerApproval` still recognises the question's opening and a "yes…" answer. A request raised
+  before this change (text with a "Choices:" line) is found by its exact old text on a retry: nothing new is raised, and it
+  still counts as an approval when the owner answered yes.
 - **Agents.** Every agent prompt carries the hard limits. An agent that needs one ends with `BLOCKED: <question>`, which
-  already becomes a Needs-you for the owner (#72).
+  already becomes a Needs-you for the owner (#72). If the answer is a pick from a short list, the agent adds one last line
+  `CHOICES: <answer 1> | <answer 2>` (2 to 6 answers, at most 60 characters, all different); only then are `choices` sent.
+  Anything else sends none: the runner never guesses choices from prose.
 - **C-chan.** A new Needs-you request whose text hits a hard limit is flagged in her wake (a fixed label, never Board
   text) and she must not answer it herself.
 

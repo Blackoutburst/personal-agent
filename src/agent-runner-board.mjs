@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { escalationQuestion } from './escalation.mjs';
+import { escalationQuestion, escalationSummary, legacyEscalationQuestion, HARD_LIMIT_CHOICES } from './escalation.mjs';
 import { COMPANION_UNIT as COMPANION } from './server-deploy.mjs';
 // The runner's Board side (#72, docs/AGENT-RUNNER.md). The runner has its own Board worker identity, paired once by
 // the owner, with the credential kept inside its connect.py bridge (never read here). Sub-agents in the sandbox have
@@ -60,9 +60,8 @@ export class BoardReporter {
   #version(run, ticket) { if (Number.isSafeInteger(ticket?.version)) run.board.version = ticket.version; }
 
   // A launch refused for a hard limit (#74): raise a Needs-you for the owner on the ticket, once per request.
-  async hardLimit({ ticketId, agent, limit, instructions, requestId }) {
+  async hardLimit({ ticketId, agent, limit, instructions, requestId, mode = 'work' }) {
     const key = 'hardlimit-' + createHash('sha256').update(`${ticketId}|${agent}|${requestId ?? instructions}`).digest('hex').slice(0, 40);
-    const question = escalationQuestion(limit, `${agent} was asked to: ${instructions}`);
     // The Board only takes a Needs-you from the session holding the ticket's claim, so claim it first (the request then
     // releases the claim and blocks the ticket on the owner). A retry finds the ticket already blocked on this request:
     // the claim is refused and the request with the same key returns the existing one.
@@ -70,11 +69,17 @@ export class BoardReporter {
     const ticket = read?.ticket ?? read;
     if (!ticket?.id) throw Object.assign(new Error('Ticket not found on the Board.'), { code: 'NOT_FOUND' });
     if (!this.#projects.has(ticket.project_id)) throw Object.assign(new Error('This ticket is outside the projects C-chan\'s agents may work in.'), { code: 'FORBIDDEN' });
+    // A request raised before choices were sent separately has the same key but other content, which the Board would
+    // refuse as a changed retry. Such a request (same legacy text) is the existing one: raise nothing new.
+    const legacy = legacyEscalationQuestion(limit, `${agent} was asked to: ${instructions}`);
+    if ((Array.isArray(ticket.human_requests) ? ticket.human_requests : []).some(request => request?.question === legacy)) return;
+    const question = escalationQuestion(limit, { agent, mode, number: ticket.number, instructions });
+    const summary = escalationSummary(limit, { agent, mode, number: ticket.number });
     let version = ticket.version;
     try { version = (await this.#client.call('claim_ticket', { ticket_id: ticket.id, expected_version: ticket.version }))?.version ?? version; }
     catch { /* already blocked on this request (a retry), or claimed by someone else: the request below says which */ }
     await this.#client.call('request_human_input', { ticket_id: ticket.id, owner_id: this.#ownerId, kind: 'question',
-      question, summary: question.slice(0, 240), idempotency_key: key, ...(Number.isSafeInteger(version) ? { expected_version: version } : {}) });
+      question, summary, choices: [...HARD_LIMIT_CHOICES], idempotency_key: key, ...(Number.isSafeInteger(version) ? { expected_version: version } : {}) });
   }
 
   // An owner approval for a hard-limit launch: a Needs-you raised for the same limit on the ticket (the runner's own
@@ -218,7 +223,7 @@ export class BoardReporter {
       try {
         await this.#client.call('request_human_input', { ticket_id: run.ticketId, owner_id: this.#ownerId, kind: 'question',
           question: run.result.question, summary: run.result.question.slice(0, 240), idempotency_key: `${run.id}-blocked`,
-          expected_version: run.board.version });
+          ...(run.result.choices?.length ? { choices: run.result.choices } : {}), expected_version: run.board.version });
       } catch (error) {
         this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`);
         await this.#ticket(run, { release_claim: true, progress: `${run.agent} is blocked: ${run.result.question}`.slice(0, 2000) });
@@ -315,7 +320,8 @@ export class BoardReporter {
     } else if (run.state === 'blocked') {
       try {
         await this.#client.call('request_human_input', { ticket_id: run.ticketId, owner_id: this.#ownerId, kind: 'question',
-          question: run.result.question, summary: run.result.question.slice(0, 240), idempotency_key: `${run.id}-blocked` });
+          question: run.result.question, summary: run.result.question.slice(0, 240), idempotency_key: `${run.id}-blocked`,
+          ...(run.result.choices?.length ? { choices: run.result.choices } : {}) });
       } catch (error) { this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`); }
       await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.`, 'blocked');
     } else {

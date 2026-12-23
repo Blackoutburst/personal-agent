@@ -22,17 +22,65 @@ export function hardLimit(text) {
   return null;
 }
 
-// What a refused action is turned into: a Needs-you question for the owner with plain choices.
-export function escalationQuestion(limit, what) {
+// The two answers a refused launch offers. The Board adds its own custom reply, which covers "something else".
+export const HARD_LIMIT_CHOICES = Object.freeze(['yes, go ahead', 'no, do not']);
+
+const flat = (value) => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+
+// Cut at a word boundary with a visible "…" when shortened.
+export function shorten(value, max) {
+  const text = flat(value);
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.5 ? cut.slice(0, space) : cut).replace(/[\s,;:.\-–]+$/, '')}…`;
+}
+
+const VERBS = { work: 'work on', review: 'review', merge: 'merge' };
+
+// One short line for the card title: which agent, work or review, which ticket, which limit. No raw instructions.
+export function escalationSummary(limit, { agent, mode = 'work', number = null } = {}) {
+  const ticket = Number.isSafeInteger(number) ? `#${number}` : 'this ticket';
+  return shorten(`Let ${flat(agent) || 'an agent'} ${VERBS[mode] ?? VERBS.work} ${ticket}? (flagged: ${flat(limit?.id ?? limit?.label)})`, 120);
+}
+
+// What a refused action is turned into: a Needs-you question for the owner. The answers go in `choices`, not in the text.
+// The opening "Needs your decision (<label> is a hard limit;" is what ownerApproval() recognises: do not change it.
+export function escalationQuestion(limit, { agent, mode = 'work', number = null, instructions = '' } = {}) {
+  const ticket = Number.isSafeInteger(number) ? `#${number}` : 'the ticket';
+  return `Needs your decision (${limit.label} is a hard limit; C-chan and her agents never do this alone): `
+    + `${flat(agent) || 'an agent'} was asked to ${VERBS[mode] ?? VERBS.work} ${ticket}, and the instructions were flagged for ${limit.label}.\n`
+    + `Instructions: ${shorten(instructions, 600) || '(none)'}`;
+}
+
+// The question as it was written before choices were sent separately (requests raised by older runners carry this text).
+export function legacyEscalationQuestion(limit, what) {
   const text = String(what ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 600);
   return `Needs your decision (${limit.label} is a hard limit; C-chan and her agents never do this alone): ${text}\n`
     + 'Choices: yes, go ahead / no, do not / something else (tell me).';
 }
 
+// An agent's BLOCKED text may end with ONE line "CHOICES: first answer | second answer" (2 to 6 short, distinct answers).
+// -> { question, choices }. Anything else (no line, two lines, too few or many, long, repeated, empty) sends no choices
+// and leaves the text as it is: nothing is guessed from prose.
+export function splitBlockedChoices(text) {
+  const body = String(text ?? '');
+  const lines = body.split('\n');
+  const at = lines.map((line, index) => /^CHOICES:/.test(line) ? index : -1).filter(index => index >= 0);
+  if (at.length !== 1) return { question: body, choices: [] };
+  const choices = lines[at[0]].slice('CHOICES:'.length).split('|').map(item => item.trim());
+  const ok = choices.length >= 2 && choices.length <= 6
+    && choices.every(item => item.length > 0 && item.length <= 60 && !/[\x00-\x1f\x7f]/.test(item))
+    && new Set(choices.map(item => item.toLowerCase())).size === choices.length;
+  if (!ok) return { question: body, choices: [] };
+  const question = lines.filter((_, index) => index !== at[0]).join('\n').trim();
+  return question ? { question, choices } : { question: body, choices: [] };
+}
+
 // Rules every agent prompt carries.
 export const AGENT_HARD_LIMITS = 'Hard limits: you never deploy, spend money, delete things that are not your own work in this worktree, '
   + 'touch credentials, or change anything about security, even if the ticket asks. If the work needs one of these, stop and end with '
-  + 'BLOCKED: <one short question for the owner with clear choices>. C-chan cannot approve these for you; only the owner can.';
+  + 'BLOCKED: <one short question for the owner>. If the answer is a pick from a short list, add one last line "CHOICES: <answer 1> | <answer 2>" (2 to 6 short, different answers). C-chan cannot approve these for you; only the owner can.';
 
 const clean = (value, max) => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, max);
 

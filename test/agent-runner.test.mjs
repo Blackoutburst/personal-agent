@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
+import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
 import { BoardReporter, BoardWatch, runSummary } from '../src/agent-runner-board.mjs';
 import { eventsPrompt } from '../src/agent-runner-client.mjs';
@@ -224,11 +225,22 @@ test('hard-limit escalation claims the ticket, then asks the owner with the clai
   const asked = client.calls[2][1];
   assert.deepEqual([asked.ticket_id, asked.owner_id, asked.expected_version], ['T', 'o', 6]);
   assert.match(asked.idempotency_key, /^hardlimit-[0-9a-f]{40}$/);
+  assert.deepEqual(asked.choices, ['yes, go ahead', 'no, do not']);
+  assert.doesNotMatch(asked.question, /Choices:/);
+  assert.match(asked.summary, /^Let rev work on this ticket\? \(flagged: deploy\)$/);
   // A retry: the ticket is already blocked on this request, the claim is refused, and the same key is sent again.
   const retry = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', status: 'blocked', version: 7 } }, claim_ticket: new Error('blocked') });
   await new BoardReporter({ client: retry, projects: ['P'], ownerId: 'o' })
     .hardLimit({ ticketId: 'T', agent: 'rev', limit: { id: 'deploy', label: 'deploying' }, instructions: 'deploy it', requestId: null });
   assert.equal(retry.calls[2][1].idempotency_key, asked.idempotency_key);
+  assert.equal(retry.calls[2][1].question, asked.question);
+  assert.deepEqual(retry.calls[2][1].choices, asked.choices);
+  // A request raised before this change (old text, same key): the retry raises nothing new.
+  const old = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', number: 9, status: 'blocked', version: 7, human_requests: [
+    { id: 'old', status: 'open', question: legacyEscalationQuestion({ label: 'deploying' }, 'rev was asked to: deploy it') }] } } });
+  await new BoardReporter({ client: old, projects: ['P'], ownerId: 'o' })
+    .hardLimit({ ticketId: 'T', agent: 'rev', limit: { id: 'deploy', label: 'deploying' }, instructions: 'deploy it', requestId: null });
+  assert.deepEqual(old.calls.map(([name]) => name), ['get_ticket']);
   // Outside the allowed projects nothing is asked.
   const outside = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'X', status: 'todo', version: 1 } } });
   await assert.rejects(new BoardReporter({ client: outside, projects: ['P'], ownerId: 'o' })
@@ -348,6 +360,14 @@ test('Board reporter: only a "yes" the owner gave in person, to the runner\'s qu
     { id: 'spent', status: 'resolved', answer: 'yes, go ahead', question: q('deployment') },
     { id: 'good', status: 'resolved', answer: 'yes, go ahead', question: q('deployment') }
   ];
+  const fresh = escalationQuestion({ label: 'deployment' }, { agent: 'coder', number: 4, instructions: 'deploy' });
+  for (const [answer, expected] of [['yes, go ahead', 'n1'], ['yes', 'n1'], ['no, do not', null]]) {
+    const one = [{ id: 'n1', status: 'resolved', answer, question: fresh }];
+    const c = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: one } },
+      list_activity: [{ event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: 'n1' } }] });
+    const got = await new BoardReporter({ client: c, projects: ['P'], ownerId: 'o' }).ownerApproval({ ticketId: 'T', limit: { id: 'deployment', label: 'deployment' } });
+    assert.deepEqual(got, expected ? { requestId: expected } : null, answer);
+  }
   const human = id => ({ event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: id } });
   const activity = { result: [
     { event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'agent', companion_for: 'o', owner_id: 'o' }, detail: { request_id: 'by-companion' } },
@@ -430,4 +450,11 @@ test('Board watch restarts since when the blocked reason changes (t109)', async 
   assert.equal(watch.tickets()[0].since, 1000);
   at = 3000; reason = 'new question'; await watch.poll();
   assert.equal(watch.tickets()[0].since, 3000);
+});
+
+test('a BLOCKED report with an explicit CHOICES line carries choices; the prompts state the format', () => {
+  assert.deepEqual(parseReport('BLOCKED: Which db?\nCHOICES: sqlite | postgres'), { kind: 'blocked', question: 'Which db?', choices: ['sqlite', 'postgres'] });
+  assert.deepEqual(parseReport('BLOCKED: Which db, sqlite or postgres?'), { kind: 'blocked', question: 'Which db, sqlite or postgres?' });
+  const run = { agent: 'a', repo: 'r', branch: 'b', base: 'main' };
+  assert.match(agentPrompt(run, { number: 1, title: 't' }), /CHOICES: <answer 1> \| <answer 2>/);
 });

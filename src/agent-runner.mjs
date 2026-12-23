@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { resolveModel } from './agent-providers.mjs';
-import { hardLimit, AGENT_HARD_LIMITS } from './escalation.mjs';
+import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
 import { COMPANION_UNIT, RUNNER_UNIT, ackFile, clearDeployState, readJson, waitUntil, writeJson } from './server-deploy.mjs';
@@ -62,7 +62,10 @@ export function parseReport(message) {
     return match ? match[1].trim().slice(0, 8000) : '';
   };
   const blocked = field('BLOCKED');
-  if (blocked) return { kind: 'blocked', question: blocked.slice(0, 2000) };
+  if (blocked) {
+    const { question, choices } = splitBlockedChoices(blocked.slice(0, 2000));
+    return { kind: 'blocked', question, ...(choices.length ? { choices } : {}) };
+  }
   // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
   const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
   if (verdict) {
@@ -105,6 +108,7 @@ export function agentPrompt(run, ticket) {
     'EVIDENCE: <tests you ran and their results, commits, anything a reviewer needs>',
     'or, if you cannot continue without the owner:',
     'BLOCKED: <one short, clear question>',
+    'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -134,6 +138,7 @@ export function reviewPrompt(run, ticket) {
     'EVIDENCE: <the commands and tests you ran and their results>',
     'or, if you cannot review without the owner:',
     'BLOCKED: <one short, clear question>',
+    'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -274,7 +279,7 @@ export class AgentRunner extends EventEmitter {
     const approved = Boolean(limit && approval && approval.ticketId === ticketId && approval.limitId === limit.id
       && !this.#state.approvals.includes(approval.requestId));
     if (limit && !approved) {
-      Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId }))
+      Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId, mode }))
         .catch(error => this.#log(`hard-limit Needs-you for ${agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
       throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`);
     }
