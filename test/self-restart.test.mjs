@@ -151,7 +151,7 @@ test('both halves: the real guard program, a fake systemctl, and the companion p
     writeFileSync(path('owners.json'), 'working'); writeFileSync(path('boot'), 'b1'); writeFileSync(path('run'), '1');
     // The service "started" far in the future of every file, so the files on disk count as the working ones.
     writeFileSync(path('systemctl'), `#!/bin/sh\ncd ${dir}\ncase "$1" in show) printf 'ActiveState=active\\nInvocationID=run%s\\nExecMainStartTimestampMonotonic=9000000000000000\\n' "$(cat run)";; restart) echo x >> run;; esac\n`); chmodSync(path('systemctl'), 0o755);
-    const conf = { owner: userInfo().username, root: path('state'), release_root: path('release'), data, files: [path('owners.json')], units: path('units'), systemctl: path('systemctl'), boot_id: path('boot'), health: 'http://127.0.0.1:1/', health_wait: 0, poll: 0.02 };
+    const conf = { owner: userInfo().username, root: path('state'), release_root: path('release'), data, files: [path('owners.json')], units: path('units'), systemctl: path('systemctl'), boot_id: path('boot'), health: 'http://127.0.0.1:1/', health_wait: 0, stay: 0.1, poll: 0.02 };
     let child; const guard = (...args) => new Promise(done => { child = spawn(join(ROOT, 'ops', 'server-actions', 'cchan-companion-restart'), args, { env: { PATH: '/usr/bin:/bin', CCHAN_RESTART_TEST: JSON.stringify(conf) }, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '', err = ''; child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { err += c; }); child.on('close', status => done({ status, out, err })); });
     const armed = await guard('arm', '600', ID); assert.equal(armed.status, 0, armed.out + armed.err);

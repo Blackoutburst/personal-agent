@@ -109,6 +109,8 @@ class Fake:
         kind, folder = event['do'], os.path.join(self.conf.data, 'self-restart')
         if kind == 'crash':
             self.run += 1
+        elif kind == 'stop':
+            self.running = False
         elif kind == 'reboot':
             self.boots += 1
             self.clock = 5.0

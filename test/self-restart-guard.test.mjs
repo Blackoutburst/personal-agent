@@ -41,7 +41,7 @@ const broken = (p, plan, text = BAD) => [arm({ at: [confirm()] }), arm(plan, { l
 
 test('confirmed: the right code stops the countdown; one restart; everything is tidied', t => {
   const { p, run, share } = machine(t), [r] = run(arm({ at: [confirm()] }));
-  assert.equal(r.state, 'confirmed'); assert.equal(r.restarts, 1); assert.equal(r.waited, 20);
+  assert.equal(r.state, 'confirmed'); assert.equal(r.restarts, 1); assert.equal(r.waited, 20 + 15);
   assert.deepEqual(r.calls, ['start --no-block cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
   assert.equal(share('wake.json'), null); assert.equal(share('status.json').state, 'confirmed'); assert.equal(share('status.json').attempt.ok, true);
   assert.ok(!existsSync(p.lock), 'releases are possible again'); assert.deepEqual(readdirSync(p.state).filter(name => name !== 'state.json'), ['saved']);
@@ -78,6 +78,19 @@ test('never starts, and a crash loop: both end in the rollback', t => {
   }
   const { p, run } = machine(t), r = run(...broken(p, { restart_fails: 1 })).at(-1);
   assert.equal(r.reason, 'RESTART_FAILED'); assert.equal(r.state, 'rolled_back'); assert.equal(r.config, GOOD);
+});
+
+test('confirmed and then crashed again: rolled back; crashes before the confirmation do not matter once it stays up', t => {
+  const crash = after => ({ do: 'crash', after, run: 3 });
+  for (const event of [crash(45), { do: 'stop', after: 45, run: 3 }]) {
+    const m = machine(t), r = m.run(...broken(m.p, { at: [crash(10), crash(20), crash(30), confirm(40, { run: 3 }), event] })).at(-1);
+    assert.deepEqual([r.state, r.reason, r.config, r.restarts], ['rolled_back', 'UNSTABLE', GOOD, 2], event.do);
+  }
+  const m = machine(t), r = m.run(arm({ at: [10, 20, 30].map(after => ({ do: 'crash', after })).concat(confirm(40)) }))[0]; assert.deepEqual([r.state, r.waited], ['confirmed', 40 + 15]);
+  // A reboot in these seconds: she confirms once more.
+  const reboot = { do: 'reboot', after: 25, run: 2 };
+  assert.equal(machine(t).run(arm({ at: [confirm(), reboot, confirm(60, { run: 3, with: { attempt: 'again' } })] }))[0].state, 'confirmed');
+  assert.deepEqual(machine(t).run(arm({ at: [confirm(), reboot] })).map(step => [step.state, step.reason]), [['rolled_back', 'NO_ANSWER']]);
 });
 
 test('the countdown does not need the companion\'s folder: unusable after arming, it still ends in the rollback', t => {

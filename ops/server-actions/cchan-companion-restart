@@ -40,6 +40,7 @@ class Conf:
     min_delay = 600     # between the end of one restart and the next
     idle_wait = 120     # for running turns to end
     health_wait = 60
+    stay = 15           # the confirmed process has to run that long without a new start
     poll = 1
     space_poll = 10     # between two tries to restore on a full disk
     tell_wait = 600     # to pass on the final result while the shared folder cannot be used
@@ -504,8 +505,8 @@ class Guard:
 
     def after_reboot(self, state):
         boot = self.system.boot()
-        if state['state'] in ('armed', 'restarting', 'waiting'):
-            # The boot started the companion with the state being tried. One full new countdown, once.
+        if state['state'] in ('armed', 'restarting', 'waiting', 'confirming'):
+            # The boot started the companion with the state being tried. One full new countdown with a new confirmation, once.
             if state.get('rebooted'):
                 self.save(state, boot=boot, state='rolling_back', reason='REBOOTED')
             else:
@@ -556,7 +557,7 @@ class Guard:
                     hashlib.sha256(code.encode('utf-8', 'replace')).hexdigest(), state['code'])
                 state['attempt'] = {'id': attempt, 'ok': right}
                 if right:
-                    return self.save(state, state='confirming')
+                    return self.save(state, state='confirming', before=self.system.service()['invocation'], stayUntil=self.system.now() + self.conf.stay)
                 self.save(state)
             self.system.sleep(self.conf.poll)
         report = self.attempt(self.owner, read_json, os.path.join(self.folder, 'report.json'))
@@ -568,7 +569,18 @@ class Guard:
             self.belongs('next', self.system.service()['invocation'])
             self.swap(self.path('next'), self.path('saved'), self.path('saved.old'))
 
+    def stays_up(self, state):
+        """The process that confirmed is still the one that runs, for a short time. Each start has its own invocation."""
+        while self.system.now() < state['stayUntil']:
+            if self.system.service()['invocation'] not in (None, state['before']):
+                return False
+            self.system.sleep(self.conf.poll)
+        service = self.system.service()
+        return service['active'] and service['invocation'] == state['before']
+
     def confirmed(self, state):
+        if not self.stays_up(state):
+            return self.save(state, state='rolling_back', reason='UNSTABLE')
         self.attempt(self.adopt)
         shutil.rmtree(self.path('failed'), ignore_errors=True)
         self.end(state, 'confirmed')

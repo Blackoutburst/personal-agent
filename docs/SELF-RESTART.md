@@ -63,7 +63,9 @@ Often the configuration was edited just before the restart. Copying it at that m
 4. `daemon-reload`, restart. The countdown starts: 180 seconds, or `confirmSeconds` from 60 to 600.
 5. The new process reads the code when it starts and runs a turn with C-chan's normal model, login and tools, before any waiting message.
    It calls `confirm_restart` with the code. The guard compares it with the hash. A failed turn is tried again until time is up.
-6. Confirmed: `next/` becomes `saved/`. Waiting messages are answered. The owner gets one message.
+6. The right code came: the same process has to keep running for 15 more seconds, also past the deadline. A new start or a stop in
+   that time is a rollback. Crashes before the confirmation do not count.
+7. Confirmed: `next/` becomes `saved/`. Waiting messages are answered. The owner gets one message.
 
 **Who can confirm.** The guard accepts only the right code. The companion takes a code only from the tool, with a token that
 exists only while the confirmation turn runs. The health check and the failure report have no way to stop the countdown. Limit: the server puts
@@ -75,6 +77,7 @@ the code into the prompt, so it holds it for a moment; this protects against a b
 | --- | --- |
 | Never starts, crash loop, hangs, no answer, wrong code, an old code | Rollback when the time is up |
 | `systemctl restart` fails | Rollback at once |
+| Confirmed, then crashed or stopped within 15 seconds | Rollback at once (`UNSTABLE`). A crash later than that is not noticed |
 | Usage limit or provider outage | **Rollback too**, but the message says so and that the new setup was not proven wrong |
 | Reboot before the confirmation | The boot counts as the restart, and one full new countdown starts. A second reboot: rollback |
 | Reboot during a rollback | The rollback is finished |

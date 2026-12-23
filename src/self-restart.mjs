@@ -21,6 +21,7 @@ export function failureCode(error) {
 const WHY = {
   NO_ANSWER: 'I did not come up or did not answer in time.', RESTART_FAILED: 'The service could not be restarted.', REBOOTED: 'The server rebooted twice before I could confirm.',
   TURN_FAILED: 'My replies failed with the new setup.', NOT_CALLED: 'I answered, but did not confirm with the code.',
+  UNSTABLE: 'I confirmed, but crashed again right after.',
   NOT_SIGNED_IN: 'I am not signed in to my provider. Going back does not repair that: please sign me in again.',
   USAGE_LIMIT: 'My usage limit was reached, so I could not check. The new setup is not proven wrong.',
   PROVIDER_DOWN: 'My provider could not be reached, so I could not check. The new setup is not proven wrong.',
