@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-const MAX_BYTES = 65536, MAX_RESPONSE_BYTES = 512 * 1024, VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+const MAX_BYTES = 65536, ROOM_LINE_BYTES = 65536 + 8192, MAX_RESPONSE_BYTES = 512 * 1024, VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const REQUEST = /^[A-Za-z0-9._-]{1,80}$/;
 const stableKey = value => typeof value === 'string' && value.match(REQUEST)?.[0] === value;
@@ -54,7 +54,7 @@ const TOOLS = [
   { name: 'delete_event', description: 'Delete an event after this owner asks. A repeating event is deleted for every occurrence.',
     inputSchema: schema({ id: string(36, 'Event ID') }) },
   { name: 'room_get', description: 'Read your own room: its version, wall and floor colours, lamp, and every item (back to front) with its drawing. Do this before room_update.', inputSchema: schema({}) },
-  { name: 'room_update', description: 'Furnish or change your room (400 wide, 300 high; the window is fixed). Send expectedVersion from room_get and a list of changes, applied all together or not at all: {op:"add", item:{name, x, y, scale?, because, drawing}, layer?:"front"|"back"}, {op:"change", id, name?, because?, drawing?, scale?}, {op:"move", id, x, y, scale?}, {op:"remove", id}, {op:"set", wall?, floor?, lamp?}. Colours are #rrggbb (or "none" for a shape fill/stroke); lamp is on, off or auto. "because" is one short line: the real thing that made the item appear. A drawing is 1 to 60 shapes in the item\'s own space, centred on its x,y (-200 to 200): rect {x,y,w,h,rx?}, circle {cx,cy,r}, ellipse {cx,cy,rx,ry}, line {x1,y1,x2,y2}, path {d} (path data only, starting with M), text {x,y,text,size?}, each with optional fill, stroke, strokeWidth, opacity, rotation. At most 40 items, 64 KB, 30 changes per call. An old expectedVersion changes nothing and returns the current room. See docs/ROOM.md.',
+  { name: 'room_update', description: 'Furnish or change your room (400 wide, 300 high; the window is fixed). Send expectedVersion from room_get and a list of changes, applied all together or not at all: {op:"add", item:{name, x, y, scale?, light?, because, drawing}, layer?:"front"|"back"}, {op:"change", id, name?, because?, drawing?, scale?, light?}, {op:"move", id, x, y, scale?}, {op:"order", id, to:"front"|"back"|"forward"|"backward"} (keeps id and addedAt), {op:"remove", id}, {op:"set", wall?, floor?, lamp?}. Colours are #rrggbb (or "none" for a shape fill/stroke); lamp is on, off or auto. "because" is one short line: the real thing that made the item appear. A drawing is 1 to 60 shapes in the item\'s own space, centred on its x,y (-200 to 200): rect {x,y,w,h,rx?}, circle {cx,cy,r}, ellipse {cx,cy,rx,ry}, line {x1,y1,x2,y2}, path {d} (path data only, starting with M), text {x,y,text,size?}, each with optional fill, stroke, strokeWidth, opacity, rotation. light:true makes an item glow with the lamp. A successful call returns the new version and the ids it touched, not the room. At most 40 items, 60 shapes per item, 30 changes per call; one call may carry up to 64 KB (65536 bytes) of arguments and the room may be 64 KB, so one detailed item fits in one call. An old expectedVersion changes nothing and returns the current room. See docs/ROOM.md.',
     inputSchema: { type: 'object', properties: { expectedVersion: { type: 'integer', minimum: 1 }, changes: { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } } },
       required: ['expectedVersion', 'changes'], additionalProperties: false } },
   { name: 'github_list_repos', description: 'List the repositories this owner\'s GitHub token can see (only when GitHub is connected).', inputSchema: schema({}) },
@@ -297,9 +297,10 @@ export async function runSchedulerMcp({ input = process.stdin, output = process.
   let initialized = false, ready = false;
   const write = async message => { if (!output.write(JSON.stringify(message) + '\n')) await once(output, 'drain'); };
   const error = (id, code, message) => write({ jsonrpc: '2.0', id, error: { code, message } });
-  async function frame(line) {
+  async function frame(line, size = 0) {
     let request;
-    try { request = JSON.parse(line); } catch { return error(null, -32700, 'Invalid JSON.'); }
+    try { request = JSON.parse(line); } catch { return size > MAX_BYTES ? error(null, -32600, 'Request too large.') : error(null, -32700, 'Invalid JSON.'); }
+    if (size > MAX_BYTES && !(object(request) && object(request.params) && request.params.name === 'room_update')) return error(null, -32600, 'Request too large.');
     if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string'
       || Object.keys(request).some(key => !['jsonrpc', 'id', 'method', 'params'].includes(key))) return error(null, -32600, 'Invalid request.');
     if (!Object.hasOwn(request, 'id')) {
@@ -335,7 +336,7 @@ export async function runSchedulerMcp({ input = process.stdin, output = process.
     if (!body) return error(id, -32602, 'Invalid scheduler tool arguments.');
     try {
       const response = await fetchImpl(url, { method: 'POST', redirect: 'error',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + token },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + token, ...(body.action === 'roomUpdate' ? { 'X-Room-Update': '1' } : {}) },
         body: JSON.stringify(body), signal: AbortSignal.timeout(body.action === 'x' ? 240000 : 5000) });
       const data = await readJson(response);
       if (!response.ok) {
@@ -359,15 +360,16 @@ export async function runSchedulerMcp({ input = process.stdin, output = process.
     let end;
     while ((end = pending.indexOf(10)) >= 0) {
       const bytes = pending.subarray(0, end); pending = pending.subarray(end + 1);
-      if (bytes.length > MAX_BYTES) await error(null, -32600, 'Request too large.');
+      // A room_update may carry 64 KB of arguments (#124): the line may be a little longer, only for that tool (checked below).
+      if (bytes.length > ROOM_LINE_BYTES) await error(null, -32600, 'Request too large.');
       else {
         let line;
         try { line = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
         catch { await error(null, -32700, 'Invalid UTF-8.'); continue; }
-        if (line.trim()) await frame(line);
+        if (line.trim()) await frame(line, bytes.length);
       }
     }
-    if (pending.length > MAX_BYTES) { await error(null, -32600, 'Request too large.'); pending = Buffer.alloc(0); discarding = true; }
+    if (pending.length > ROOM_LINE_BYTES) { await error(null, -32600, 'Request too large.'); pending = Buffer.alloc(0); discarding = true; }
   }
   if (pending.length && pending.toString('utf8').trim()) await error(null, -32700, 'Incomplete request.');
 }

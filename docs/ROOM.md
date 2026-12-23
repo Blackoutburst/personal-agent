@@ -14,23 +14,27 @@ small default: a desk, a lamp and one plant. Each owner reads and changes only t
 - `room_get`: the whole room.
 - `room_update`: `expectedVersion` and a list of `changes`, applied completely or not at all. With an old `expectedVersion`
   nothing changes and the answer is `{ applied: false, reason: "VERSION_CONFLICT", version, room }` (the current room).
-  On success: `{ applied: true, version, room }`. A bad value is refused with a reason that names the field, for example
+  On success: `{ applied: true, version, ids }`: the new version and the ids of the items the changes touched (added, changed,
+  moved, reordered, removed), not the whole room; call `room_get` to see it. A bad value is refused with a reason that names the field, for example
   `changes[0].item.drawing[2].fill: must be a colour like #aa33cc`, and nothing is changed.
 
 Offered in the owner's chat and on the companion's own wakes (check-in "proactive", "followup", "heartbeat"). Not offered in
 group chats, contact wakes, reminder/watch/calendar/connector/Board wakes, Minecraft turns (file tools only) or the
-chat-only token API (no tools). The owner's own page cannot change the room: `/api/schedules` refuses these actions.
+chat-only token API (no tools). A message sent through the token API starts a normal owner turn; that turn, and any turn
+whose burst of messages contains one (request id starting with `cl-`), is not offered the room tools. The owner's own page cannot change the room: `/api/schedules` refuses these actions.
 
-One tool call carries up to 16 KB of JSON (the broker's request limit); the whole room may be 64 KB, so build a big room in
-several calls.
+One `room_update` call may carry up to 64 KB (65536 bytes) of arguments, on every layer it passes through (the tool adapter,
+the local broker); other tools keep their smaller limits. The whole room may also be 64 KB, so one detailed item fits in one
+call. A call over the limit is refused with its size and the limit.
 
 ### Changes
 
 | change | fields |
 | --- | --- |
-| add an item | `{ op: "add", item: { name, x, y, scale?, because, drawing }, layer?: "front" \| "back" }` (the server makes the id) |
-| change an item | `{ op: "change", id, name?, because?, drawing?, scale? }` (at least one) |
+| add an item | `{ op: "add", item: { name, x, y, scale?, light?, because, drawing }, layer?: "front" \| "back" }` (the server makes the id) |
+| change an item | `{ op: "change", id, name?, because?, drawing?, scale?, light? }` (at least one) |
 | move an item | `{ op: "move", id, x, y, scale? }` |
+| move it forward or back | `{ op: "order", id, to: "front" \| "back" \| "forward" \| "backward" }`: changes its place in the order only; id and `addedAt` stay |
 | take it away | `{ op: "remove", id }` |
 | wall, floor, lamp | `{ op: "set", wall?, floor?, lamp? }` (at least one) |
 
@@ -51,7 +55,21 @@ Unknown fields are refused. At most 30 changes per call.
 
 - `version`: integer, +1 on every change, for conflicts. `updatedAt`: ISO time.
 - `wall`, `floor`: `#rrggbb`. `lamp`: `"on"`, `"off"` or `"auto"` (the client decides by the time of day).
-- Room coordinates are 400 wide by 300 high, origin top left. The window is a fixed part of the room, not an item.
+
+### The room (fixed parts)
+
+Room coordinates are 400 wide by 300 high, origin top left, y down. These numbers are exported from `src/room.mjs`
+(`ROOM_LIMITS.width/height`, `ROOM_WINDOW`, `ROOM_FLOOR_Y`, `ROOM_COMPANION_X`) and are the same for every room:
+
+- The window is a fixed part of the room, not an item: top left at x 40, y 40, 110 wide, 90 high (so x 40–150, y 40–130).
+- The wall is the wall colour above y 210; the floor colour starts at y 210 (`ROOM_FLOOR_Y`) and runs to the bottom.
+- The companion stands around x 200 (`ROOM_COMPANION_X`) on the floor and is drawn in front of every item.
+- The default desk, lamp and plant stand left (desk x 100, lamp x 130 on it) or right (plant x 330) of her, and none covers
+  the window. The companion is free to place items anywhere, but should keep the window and her standing place clear.
+- The window is drawn behind the items. Light and dark outside follow the time of day in the client.
+- Drawing is clipped to the room: anything outside 0–400 by 0–300 is not shown.
+- The lamp setting: `"on"` and `"off"` are as they say; `"auto"` is on in the evening and at night, by the client's clock.
+  Items with `"light": true` glow when the lamp is on (the default lamp has it); the client decides how the glow looks.
 
 ### Item
 
@@ -59,29 +77,43 @@ Unknown fields are refused. At most 30 changes per call.
 | --- | --- |
 | `id` | 1–40 of `a-z 0-9 -`, made by the server |
 | `name` | plain text, 1–40 characters |
-| `x`, `y` | where the item stands: 0–400, 0–300 |
-| `scale` | 0.2–4 |
+| `x`, `y` | where the item stands (its origin): 0–400, 0–300 |
+| `scale` | 0.2–4; default 1 when added |
+| `light` | optional, `true` for an item that glows with the lamp setting; absent means false |
 | `addedAt` | ISO time the item was added (server) |
 | `because` | one short line (up to 120 characters): the real thing that made it appear |
 | `drawing` | 1–60 shapes |
 
-Names, `because` lines and text are plain: no `< > &`, quotes, braces, backslashes or control characters. Because the owner may
-show the screen to others, they must not carry private details.
+Names, `because` lines and text are plain: no `< > &`, double quotes, backticks, braces or backslashes (the straight apostrophe
+is fine), no control, bidirectional, zero-width, line or paragraph separator or tag characters, and something visible in
+them. Because the owner may show the screen to others, they must not carry private details.
 
 ### Drawing
 
 Shapes are drawn in the item's own space: (0, 0) is the item's `x`, `y` in the room, scaled by `scale`; coordinates run from
--200 to 200 (up is negative). Shape types:
+-200 to 200 (up is negative). Shapes are painted in list order (later ones in front). Shape types:
 
-- `rect`: `x y w h`, optional `rx` (corner radius)
+- `rect`: `x y w h` (top left corner and size, 0–400), optional `rx` (corner radius, default 0)
 - `circle`: `cx cy r`
 - `ellipse`: `cx cy rx ry`
-- `line`: `x1 y1 x2 y2`
-- `path`: `d`, path data only: the letters `MmLlHhVvCcSsQqTtAaZz`, numbers, spaces, commas, dots and minus; it starts with `M`; up to 1000 characters
-- `text`: `x y text`, optional `size` (4–60); text up to 40 plain characters
+- `line`: `x1 y1 x2 y2` (a line has a stroke, no fill)
+- `path`: `d`, path data, parsed and checked: it starts with `M`, uses only the commands `M L H V C S Q T A Z` (and their
+  lowercase forms) with exactly the right number of numbers for each (M, L, T 2; H, V 1; C 6; S, Q 4; A 7 with the two flags 0
+  or 1), every number between -400 and 400, plain decimals (no exponents), up to 1000 characters. A malformed path is refused
+  with a reason.
+- `text`: `x y text`, optional `size` (4–60, default 12); up to 40 plain characters. `x` is the middle of the text
+  (`text-anchor: middle`) and `y` its baseline (`alphabetic`).
 
-Every shape may have `fill` and `stroke` (`#rrggbb` or `"none"`), `strokeWidth` (0–20), `opacity` (0–1) and `rotation`
-(degrees, -360–360, about the shape's centre; for `path` and `text`, about the item's origin).
+Optional style on every shape, with these defaults when absent:
+
+| field | meaning | default |
+| --- | --- | --- |
+| `fill` | `#rrggbb` or `"none"` | `#000000` for rect, circle, ellipse, path and text; `"none"` for line |
+| `stroke` | `#rrggbb` or `"none"` | `"none"` |
+| `strokeWidth` | 0–20 | 1 (only matters with a stroke) |
+| `opacity` | 0–1 | 1 |
+| `rotation` | degrees, -360–360, clockwise | 0; about the shape's centre (rect, circle, ellipse, line), about the item's origin for path and text |
+
 All numbers are finite and in range. Limits: 40 items per room, 60 shapes per item, 64 KB per room.
 
 ### Example item

@@ -256,7 +256,10 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) {
           return fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
         }
-        const parsed = await readJsonBody(req, 16384);
+        // A room update (#124) may carry 64 KB; every other tool keeps 16 KB.
+        const roomUpdate = req.headers['x-room-update'] === '1';
+        const parsed = await readJsonBody(req, roomUpdate ? 65536 + 4096 : 16384);
+        if (!parsed.failure && roomUpdate && parsed.value?.action !== 'roomUpdate') return fail(400, 'SCHEDULER_INVALID_REQUEST', 'Invalid reminder request.');
         const result = parsed.failure ?? await schedulerOperation(schedulerService, companionId, parsed.value, { calendar, room, github, mail, x, video, studioCalendar, agents,
           unattended: unattendedTokens.has(token) });
         if (result.closeConnection) res.setHeader('connection', 'close');
