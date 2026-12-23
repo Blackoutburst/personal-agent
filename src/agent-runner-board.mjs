@@ -208,7 +208,8 @@ export class BoardReporter {
       ? `${who} started reviewing ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''} (${run.provider}/${run.modelAlias}, `
         + `at most ${run.maxTurns} turns, ${Math.round(run.maxSeconds / 60)} min). Run ${run.id}.`
       : `${who} started on this ticket (${run.provider}/${run.modelAlias}, at most ${run.maxTurns} turns, `
-        + `${Math.round(run.maxSeconds / 60)} min). Branch ${run.branch}${run.resumed ? ' (resumed)' : ''}. Run ${run.id}.`, 'started');
+        + `${Math.round(run.maxSeconds / 60)} min). Branch ${run.branch}${run.resumed ? ' (resumed)' : ''}. Run ${run.id}.`
+        + (run.foundBranch ? ` A branch with this name was already there, but no run is recorded for it. It was not used; it is kept as ${run.foundBranch}.` : ''), 'started');
   }
 
   async heartbeat(run) {

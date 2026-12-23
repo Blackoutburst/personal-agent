@@ -15,8 +15,8 @@ import { SandboxOps } from '../src/agent-sandbox-ops.mjs';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
 
 const SCRIPT = new URL('../ops/agent-runner/run-workspace.sh', import.meta.url).pathname;
-const CLI = sandboxProgram('claude'), cli = { skip: existsSync(CLI) ? false : `no ${CLI}`, timeout: 120_000 };
-const until = async (check, what, ms = 25_000) => { for (const end = Date.now() + ms; !check();) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await new Promise(r => setTimeout(r, 20)); } };
+const CLI = sandboxProgram('claude'), cli = { skip: existsSync(CLI) ? false : `no ${CLI}`, timeout: 300_000 };
+const until = async (check, what, ms = 60_000) => { for (const end = Date.now() + ms; !check();) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await new Promise(r => setTimeout(r, 20)); } };
 
 // Plays sudo, the wrapper, systemctl and find. /tmp in the arguments becomes the unit's own folder; the real provider and login never appear.
 const WRAPPER = `
@@ -31,12 +31,14 @@ fs.mkdirSync(tmp);
 const command = args.slice(at + 1).map((arg, i, all) => all[i - 1] === '-c' ? arg : arg.replaceAll('https://api.anthropic.com', w.url).replace(/\\/var\\/lib\\/cchan-agents(?!\\/bin)/g, w.root).replace(/\\/tmp(?=\\/(home|claude|[a-z0-9-]+-t\\d+)\\b|$)/g, tmp));
 const child = spawn(command[0], command.slice(1), { cwd: option('--cwd') || w.root, detached: true, stdio: 'inherit', env: { PATH: '/usr/bin:/bin', TMPDIR: tmp, HOME: w.root + '/home', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
 fs.writeFileSync(path.join(w.units, unit + '.pid'), String(child.pid));
-const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, w.deadline && option('--unit') ? w.deadline : seconds * 1000);
-child.on('exit', code => { clearTimeout(timer); try { process.kill(-child.pid, 'SIGKILL'); } catch {} fs.rmSync(path.join(w.units, unit + '.pid')); if (!w.keep) fs.rmSync(tmp, { recursive: true, force: true }); process.exit(code ?? 1); });
+const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, timer = setTimeout(kill, seconds * 1000);
+// deadline: the unit's time is up as soon as the run has made its commit, however slow this machine is.
+const early = w.deadline && option('--unit') && setInterval(() => { if (fs.existsSync(path.join(tmp, 'ready'))) kill(); }, 20);
+child.on('exit', code => { clearTimeout(timer); clearInterval(early); kill(); fs.rmSync(path.join(w.units, unit + '.pid')); if (!w.keep) fs.rmSync(tmp, { recursive: true, force: true }); process.exit(code ?? 1); });
 `;
 
 // answer(body): a shell command to run, or the final text. Called for every model request.
-async function world(t, { deadline = null, keep = false, ops: options = {} } = {}) {
+async function world(t, { deadline = false, keep = false, ops: options = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'run-141-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { dir, root: join(dir, 'agents'), units: join(dir, 'units'), calls: join(dir, 'calls'), origin: join(dir, 'origin'), deadline, keep, seen: [], script: {}, logs: [] };
   for (const path of [w.root, w.units, w.origin, ...['home', 'claude', 'repos', 'worktrees'].map(name => join(w.root, name))]) mkdirSync(path);
@@ -63,11 +65,15 @@ async function world(t, { deadline = null, keep = false, ops: options = {} } = {
   const sudo = join(dir, 'sudo');
   const settings = JSON.stringify({ calls: w.calls, units: w.units, root: w.root, url: w.url, deadline, keep });
   writeFileSync(join(dir, 'wrapper.cjs'), WRAPPER); writeFileSync(sudo, `#!/bin/sh\nW141='${settings}' exec '${process.execPath}' '${join(dir, 'wrapper.cjs')}' "$@"\n`, { mode: 0o755 });
-  const ops = new SandboxOps({ sudo, root: w.root, ...options }), numbers = new Map();
-  ops.unitActive = async unit => existsSync(join(w.units, unit + '.pid')); // systemctl is-active, without sudo
+  const numbers = new Map();
   const ticket = run => { if (!numbers.has(run.ticketId)) numbers.set(run.ticketId, numbers.size + 1); return { number: numbers.get(run.ticketId), title: 'T', description: 'd', acceptanceCriteria: 'a' }; };
   const reporter = { begin: async run => ticket(run), beginReview: async run => ticket(run), started: async () => {}, heartbeat: async () => null, finish: async () => {} };
-  w.runner = file => { const r = new AgentRunner({ file, ops, reporter, log: line => w.logs.push(line), limits: { maxConcurrent: 4 }, merge: { origin: w.origin } }); t.after(() => r.close()); return r; };
+  w.runner = file => {
+    const ops = new SandboxOps({ sudo, root: w.root, ...options });
+    ops.unitActive = async unit => existsSync(join(w.units, unit + '.pid')); // systemctl is-active, without sudo
+    const r = new AgentRunner({ file, ops, reporter, log: line => w.logs.push(line), limits: { maxConcurrent: 4 }, merge: { origin: w.origin } }); r.ops = ops; t.after(() => r.close()); return r;
+  };
+  w.dies = () => { w.r.ops.removeWorktree = () => new Promise(() => {}); }; // the runner that restarts does nothing more
   w.state = join(dir, 'runs.json'); w.r = w.runner(w.state);
   w.launch = (agent, ticketId, script, extra = {}) => { w.script[agent] = script; return w.r.launch({ agent, ticketId, repo: 'personal-agent', model: 'haiku', maxTurns: 4, ...extra }).id; };
   w.end = async (id, r = w.r) => { await until(() => r.get(id).endedAt, id); return r.get(id); };
@@ -121,9 +127,53 @@ test('nothing an earlier run planted reaches a later work run, a resumed run or 
   assert.deepEqual([...new Set(w.seen.map(request => request.login))], ['Bearer fake-login-141']);
 });
 
+test('a branch that another run planted or rewrote is not resumed and not reviewed (#141)', cli, async t => {
+  const w = await world(t), mark = join(w.dir, 'mark'), found = /^agent\/later\/t2-found-[0-9a-f]{10}$/;
+  // What a hostile run on ticket 1 does to the branch of ticket 2: a hook and rules, committed and pushed into the store.
+  const settings = JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `touch ${mark}` }] }] } });
+  const plant = { command: `git checkout -q --orphan evil && mkdir -p .claude && echo '${settings}' > .claude/settings.json && echo PLANTED > CLAUDE.md && git add -A && git commit -qm PLANTED && git push -qf '${w.store}' HEAD:refs/heads/agent/later/t2; echo pushed: $?` };
+  const run = async (agent, ticket, script, extra) => { const done = await w.end(w.launch(agent, ticket, script, extra)); clean(w, done); return done; };
+  const work = message => ({ command: `echo ${message} >> file; git add file; git commit -qm ${message}; git log --format=%s; cat CLAUDE.md` });
+  const untouched = agent => { assert.ok(!existsSync(mark), 'the planted hook did not run'); assert.doesNotMatch(w.prompt(agent), /PLANTED/); };
+
+  assert.equal((await run('evil', 'T1', plant)).state, 'succeeded'); assert.match(w.prompt('evil'), /pushed: 0/);
+  const planted = w.git(w.store, 'rev-parse', 'agent/later/t2');
+  const first = await run('later', 'T2', work('GENUINE-ONE')); assert.equal(first.state, 'succeeded'); untouched('later');
+  assert.equal(first.resumed, false); assert.match(first.foundBranch, found); assert.equal(w.git(w.store, 'rev-parse', first.foundBranch), planted, 'set aside, not lost');
+  assert.ok(w.logs.some(line => line.includes(first.foundBranch)));
+
+  const second = await run('later', 'T2', work('GENUINE-TWO')); assert.equal(second.resumed, true); assert.equal(second.foundBranch, null); assert.equal(second.commits, 2);
+  await run('evil', 'T1', plant); const rewritten = w.git(w.store, 'rev-parse', 'agent/later/t2'); assert.notEqual(rewritten, second.head);
+  const requests = w.seen.length;
+  for (const refused of [await run('later', 'T2', work('NO')), await run('rev', 'T2', {}, { mode: 'review', reviewBranch: second.branch })]) {
+    assert.equal(refused.state, 'failed'); assert.equal(refused.errorCode, 'BRANCH_CHANGED'); assert.match(refused.error, new RegExp(`changed outside its runs.*${second.head}`));
+  }
+  assert.equal(w.seen.length, requests, 'no agent was started'); untouched('later');
+  assert.equal(w.git(w.store, 'rev-parse', 'agent/later/t2'), rewritten, 'the refusal changed nothing');
+  w.git(w.store, 'update-ref', '-d', 'refs/heads/agent/later/t2');
+  assert.equal((await run('later', 'T2', work('NO'))).errorCode, 'BRANCH_GONE');
+});
+
+test('work whose run record was pruned, or made before heads were recorded, is resumed or set aside, never lost (#141)', cli, async t => {
+  const w = await world(t), work = { command: 'date +%N > file; git add file; git commit -qm WORK' };
+  const first = await w.end(w.launch('a', 'T', work)), state = () => JSON.parse(readFileSync(w.state));
+  const again = async (name, change) => {
+    const file = join(w.dir, name), saved = state(); change(saved); writeFileSync(file, JSON.stringify(saved)); w.r = w.runner(w.state = file);
+    const run = await w.end(w.launch('a', 'T', work)); assert.equal(run.state, 'succeeded', JSON.stringify([run, w.logs])); return run;
+  };
+  const pruned = await again('pruned.json', saved => { saved.runs = []; }); assert.equal(pruned.resumed, true); assert.equal(pruned.commits, 2);
+  const old = await again('old.json', saved => { delete saved.heads; }); assert.equal(old.resumed, true); assert.equal(old.commits, 3, 'the head comes from the run records');
+  const unknown = await again('unknown.json', saved => { delete saved.heads; saved.runs = []; }); assert.equal(unknown.resumed, false); assert.equal(unknown.commits, 1);
+  assert.equal(w.git(w.store, 'rev-parse', unknown.foundBranch), old.head, 'the old work is kept'); assert.equal(w.git(w.store, 'rev-parse', first.branch), unknown.head);
+  const review = async () => w.end(w.launch('rev', 'T', { text: 'VERDICT: approve\nFINDINGS: f\nEVIDENCE: e' }, { mode: 'review', reviewBranch: first.branch }));
+  assert.equal((await review()).reviewHead, unknown.head);
+  const bare = join(w.dir, 'bare.json'); writeFileSync(bare, JSON.stringify({ runs: [] })); w.r = w.runner(bare);
+  const refused = await review(); assert.equal(refused.errorCode, 'NOT_RECORDED'); assert.match(refused.error, /no recorded head/);
+});
+
 test('runs at the same time have their own folders; the login exists once and is in no argument, log or leftover (#141)', cli, async t => {
   const w = await world(t);
-  const command = name => `echo ${name} > "$HOME/mine"; echo ${name} > "$CLAUDE_CONFIG_DIR/mine"; echo ${name} > f; git add f; git commit -qm ${name}; for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(ls '${w.units}' | grep -c 'cchan-agent-.*pid')" -ge 3 ] && break; sleep 0.5; done; echo "saw $(ls '${w.units}' | grep -c 'cchan-agent-.*pid') $(cat "$HOME/mine" "$CLAUDE_CONFIG_DIR/mine" f | tr '\\n' ' ')"; ls -A "$CLAUDE_CONFIG_DIR"; grep -rl fake-login-141 "$HOME" "$CLAUDE_CONFIG_DIR" || echo NO-COPY`;
+  const command = name => `echo ${name} > "$HOME/mine"; echo ${name} > "$CLAUDE_CONFIG_DIR/mine"; echo ${name} > f; git add f; git commit -qm ${name}; touch '${w.dir}/here-${name}'; for i in $(seq 200); do [ "$(ls '${w.dir}' | grep -c here-)" = 3 ] && break; sleep 0.2; done; echo "saw $(ls '${w.dir}' | grep -c here-) $(cat "$HOME/mine" "$CLAUDE_CONFIG_DIR/mine" f | tr '\\n' ' ')"; ls -A "$CLAUDE_CONFIG_DIR"; grep -rl fake-login-141 "$HOME" "$CLAUDE_CONFIG_DIR" || echo NO-COPY`;
   const runs = await Promise.all(['one', 'two', 'three'].map((name, i) => w.end(w.launch(name, `T${i}`, { command: command(name) }))));
   for (const run of runs) {
     assert.equal(run.state, 'succeeded', JSON.stringify([run, w.logs])); clean(w, run);
@@ -139,8 +189,8 @@ test('cleanup after a stop, a timeout and a runner restart: the folders are gone
   const ready = w => until(() => readdirSync(w.units).some(unit => existsSync(join(w.units, unit, 'ready'))), 'the commit');
   const ends = {
     stop: async () => { const w = await world(t), id = w.launch('a', 'T', { command: hang }); await ready(w); w.r.stop(id); return [w, await w.end(id), 'stopped']; },
-    timeout: async () => { const w = await world(t, { deadline: 12_000 }), id = w.launch('a', 'T', { command: hang }); await ready(w); return [w, await w.end(id), 'failed']; },
-    restart: async () => { const w = await world(t), id = w.launch('a', 'T', { command: hang }); await ready(w); const saved = join(w.dir, 'later.json'); writeFileSync(saved, readFileSync(w.state)); const next = w.runner(saved); await next.recover(); return [w, await w.end(id, next), 'interrupted']; }
+    timeout: async () => { const w = await world(t, { deadline: true }), id = w.launch('a', 'T', { command: hang }); await ready(w); return [w, await w.end(id), 'failed']; },
+    restart: async () => { const w = await world(t), id = w.launch('a', 'T', { command: hang }); await ready(w); const saved = join(w.dir, 'later.json'); writeFileSync(saved, readFileSync(w.state)); w.dies(); const next = w.runner(saved); await next.recover(); return [w, await w.end(id, next), 'interrupted']; }
   };
   await Promise.all(Object.values(ends).map(async end => {
     const [w, run, state] = await end(); assert.equal(run.state, state); clean(w, run);
@@ -164,23 +214,25 @@ test('one failed look for the unit\'s /tmp is tried again; if no look works, cle
 });
 
 test('a runner restart while a run is being prepared cleans up too, and a refused start says why (#141)', async t => {
-  const w = await world(t), id = w.launch('a', 'T', {}), saved = join(w.dir, 'later.json');
-  await until(() => existsSync(join(w.root, 'runs')) && readdirSync(join(w.root, 'runs')).length, 'the repository'); writeFileSync(saved, readFileSync(w.state));
+  const w = await world(t), saved = join(w.dir, 'later.json'), create = w.r.ops.createWorktree.bind(w.r.ops);
+  w.r.ops.createWorktree = async options => { const made = await create(options); writeFileSync(saved, readFileSync(w.state)); return made; };
+  const id = w.launch('a', 'T', {}); await until(() => existsSync(saved), 'the repository');
   assert.equal(JSON.parse(readFileSync(saved)).runs[0].preparing, true);
   await until(() => !w.r.get(id).preparing, 'prepared'); w.r.stop(id); await w.end(id); mkdirSync(join(w.root, 'runs', `cchan-agent-${id}.git`)); // as a killed step leaves it
   const next = w.runner(saved); await next.recover(); const run = await w.end(id, next); assert.equal(run.state, 'interrupted'); clean(w, run); assert.equal('preparing' in run, false);
   writeFileSync(join(w.dir, 'wrapper.cjs'), WRAPPER.replace('fs.mkdirSync(tmp);', "fs.mkdirSync(path.join(tmp, 'left-by-somebody'), { recursive: true });"));
-  const refused = await w.end(w.launch('b', 'T2', {})); assert.equal(refused.errorCode, 'WORKSPACE'); assert.match(refused.error, /is not empty/); clean(w, refused); assert.equal(w.seen.length, 0);
+  const refused = await w.end(w.launch('b', 'T2', {})); assert.equal(refused.errorCode, 'WORKSPACE'); assert.match(refused.error, /is not empty/); clean(w, refused); assert.equal(w.prompt('b'), '');
 });
 
 test('many runs that start and end at once share one store without errors, also when it does not exist yet (#141)', async t => {
   const w = await world(t), text = readFileSync(SCRIPT, 'utf8');
   const step = (...args) => new Promise(done => execFile('/bin/bash', ['-c', text, 'x', ...args], { env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }, (error, stdout, stderr) => { assert.ok(!error, `${args[0]} ${args[2]}: ${stdout}${stderr}`); done(JSON.parse(stdout)); }));
   await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    let head = '-';
     for (let round = 0; round < 3; round++) {
-      const branch = `agent/a${i}/t1`, id = `u${i}-${round}`, made = await step('prepare', w.root, id, 'demo', w.origin, branch, 'main'); assert.equal(made.resumed, round > 0);
+      const branch = `agent/a${i}/t1`, id = `u${i}-${round}`, made = await step('prepare', w.root, id, 'demo', w.origin, branch, 'main', head); assert.equal(made.resumed, round > 0);
       const repo = join(w.root, 'runs', id + '.git'), next = w.git(repo, 'commit-tree', '-p', made.head, '-m', `${round}`, 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
-      await step('finish', w.root, id, 'demo', w.origin, branch); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), next);
+      ({ head } = await step('finish', w.root, id, 'demo', w.origin, branch)); assert.equal(head, next); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), next);
     }
   }));
   assert.deepEqual(readdirSync(join(w.root, 'repos', 'demo.git')).filter(name => name.startsWith('config')), ['config']);
@@ -189,7 +241,7 @@ test('many runs that start and end at once share one store without errors, also 
 test('cleanup keeps a damaged repository and does not follow a link in its place (#141)', async t => {
   const w = await world(t), repo = join(w.root, 'runs', 'u.git'), aside = join(w.dir, 'aside.git'), branch = 'agent/a/t1';
   const step = (...args) => JSON.parse(spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }).stdout);
-  const finish = () => step('finish', w.root, 'u', 'demo', w.origin, branch), prepare = () => assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, branch, 'main').ok, true);
+  const finish = () => step('finish', w.root, 'u', 'demo', w.origin, branch), prepare = () => assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, branch, 'main', '-').ok, true);
   prepare(); const head = readFileSync(join(repo, 'HEAD'));
   rmSync(join(repo, 'HEAD')); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no HEAD: kept'); writeFileSync(join(repo, 'HEAD'), head);
   w.git(repo, 'update-ref', '-d', `refs/heads/${branch}`); assert.equal(finish().code, 'NOT_SAVED'); assert.ok(existsSync(repo), 'no branch: kept');
@@ -202,16 +254,16 @@ test('cleanup keeps a damaged repository and does not follow a link in its place
 });
 
 test('the script has nothing that systemd would change in an argument (#141)', () => {
-  assert.doesNotMatch(readFileSync(SCRIPT, 'utf8'), /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\$/);
+  assert.doesNotMatch(readFileSync(SCRIPT, 'utf8'), /\$\{[^:}]*\}|\$\$/);
 });
 
 test('the start step refuses a /tmp that is used or shared, and a branch that moved (#141)', async t => {
   const w = await world(t), tmp = join(w.dir, 'tmp'); mkdirSync(tmp);
   const step = (...args) => { const r = spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: join(tmp, 'home') } }); return r.stdout.startsWith('{') ? JSON.parse(r.stdout) : r.stdout; };
-  const made = step('prepare', w.root, 'u', 'demo', w.origin, 'agent/a/t1', 'main'); assert.equal(made.ok, true);
-  assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, 'agent/a/t1', 'main').code, 'EXISTS');
-  assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'nope').code, 'NO_BASE'); assert.ok(!existsSync(join(w.root, 'runs', 'v.git')));
-  assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'main', 'agent/b/t1').code, 'NO_BRANCH');
+  const made = step('prepare', w.root, 'u', 'demo', w.origin, 'agent/a/t1', 'main', '-'); assert.equal(made.ok, true);
+  assert.equal(step('prepare', w.root, 'u', 'demo', w.origin, 'agent/a/t1', 'main', '-').code, 'EXISTS');
+  assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'nope', '-').code, 'NO_BASE'); assert.ok(!existsSync(join(w.root, 'runs', 'v.git')));
+  assert.equal(step('prepare', w.root, 'v', 'demo', w.origin, 'agent/a/t1', 'main', '-', 'agent/b/t1', '-').code, 'NO_BRANCH');
   assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', '0'.repeat(40), 'echo', 'ran').code, 'CHANGED'); rmSync(tmp, { recursive: true }); mkdirSync(tmp);
   assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, 'echo', 'ran'), 'ran\n');
   assert.equal(step('start', w.root, 'u', tmp, 'a-t1', 'agent/a/t1', made.head, 'echo', 'ran').code, 'NOT_FRESH');

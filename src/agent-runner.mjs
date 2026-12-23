@@ -12,6 +12,7 @@ import { dirname } from 'node:path';
 import { resolveModel } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { mergeSettingsFor } from './agent-merge.mjs';
+import { COMMIT } from './agent-sandbox-ops.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
 import { COMPANION_UNIT, RUNNER_UNIT, ackFile, clearDeployState, readJson, waitUntil, writeJson } from './server-deploy.mjs';
@@ -166,6 +167,15 @@ export function reviewPrompt(run, ticket) {
   ].join('\n');
 }
 
+// The head each agent branch had when its last run ended, as the runner itself read it (#141). Agents can write to the branch
+// store, so a branch is only continued or reviewed at this head. Never pruned: a pruned run must not make its branch unknown.
+const branchKey = (repo, branch) => `${repo} ${branch}`;
+// A state file from before this record: what the finished runs in it say.
+function headsFromRuns(runs) {
+  const done = runs.filter(run => run.mode !== 'merge' && run.branch && COMMIT.test(run.head ?? '')).sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+  return Object.fromEntries(done.map(run => [branchKey(run.repo, run.branch), run.head]));
+}
+
 export class AgentRunner extends EventEmitter {
   #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
@@ -193,11 +203,12 @@ export class AgentRunner extends EventEmitter {
   #load() {
     if (this.#file && existsSync(this.#file)) {
       const value = JSON.parse(readFileSync(this.#file, 'utf8'));
-      return { runs: keepRuns(Array.isArray(value.runs) ? value.runs : []), events: Array.isArray(value.events) ? value.events : [],
+      const runs = Array.isArray(value.runs) ? value.runs : [];
+      return { runs: keepRuns(runs), heads: value.heads ?? headsFromRuns(runs), events: Array.isArray(value.events) ? value.events : [],
         seq: Number.isSafeInteger(value.seq) ? value.seq : 0,
         approvals: Array.isArray(value.approvals) ? value.approvals.filter(id => typeof id === 'string').slice(-500) : [] };
     }
-    return { runs: [], events: [], seq: 0, approvals: [] };
+    return { runs: [], heads: {}, events: [], seq: 0, approvals: [] };
   }
 
   #save() {
@@ -521,6 +532,8 @@ export class AgentRunner extends EventEmitter {
   // The repo's address from the owner's own config (#141); null: the sandbox's list decides.
   #origin(run) { return mergeSettingsFor(this.#merge, run.repo).settings?.origin ?? null; }
 
+  #head(run, branch) { return this.#state.heads[branchKey(run.repo, branch)] ?? null; }
+
   async #start(run) {
     if (run.mode === 'merge') return this.#startMerge(run);
     let ticket, startHead;
@@ -553,10 +566,12 @@ export class AgentRunner extends EventEmitter {
       this.#set(run, { ticketNumber: ticket.number, ticketTitle: text(ticket.title, 200) });
       this.#set(run, { preparing: true }); // a restart in the middle of this must still clean up (#141)
       const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base,
-        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null }).finally(() => { delete run.preparing; });
+        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null,
+        recorded: this.#head(run, `agent/${run.agent}/t${ticket.number}`), reviewHead: run.mode === 'review' ? this.#head(run, run.reviewBranch) : null }).finally(() => { delete run.preparing; });
       startHead = workspace.head;
-      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed),
+      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed), foundBranch: workspace.found ?? null,
         ...(run.mode === 'review' ? { reviewHead: workspace.head } : {}) });
+      if (run.foundBranch) this.#log(`run ${run.id}: ${run.branch} existed without a recorded head; not used, kept as ${run.foundBranch}`);
       if (run.stopReason) throw new AgentRunnerError('CANCELLED', 'Stopped before it started.');
       await this.#reporter.started(run);
     } catch (error) {
@@ -646,16 +661,22 @@ export class AgentRunner extends EventEmitter {
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
+    let saved = null;
     // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
     if ((run.worktree || run.preparing) && unitGone) {
       try {
-        const removed = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
+        saved = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
           unit: run.unit, origin: this.#origin(run), worktree: run.worktree });
-        worktreeRemoved = Boolean(removed?.removed);
+        worktreeRemoved = Boolean(saved?.removed);
       } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
     }
-    if (run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
-      try { Object.assign(run, await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base })); } catch { /* leave unknown */ }
+    // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
+    if (saved && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
+      if (COMMIT.test(saved.head ?? '')) this.#state.heads[branchKey(run.repo, run.branch)] = run.head = saved.head;
+      try {
+        const info = await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base });
+        if (!saved.head || info.head === saved.head) Object.assign(run, info);
+      } catch { /* leave unknown */ }
     }
     // Enforced, not trusted (#73): an agent without the commit action must leave its branch as it found it.
     if (run.canCommit === false && run.mode !== 'merge' && run.head && ['succeeded', 'blocked'].includes(outcome.state)) {

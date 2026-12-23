@@ -17,6 +17,7 @@ export const MERGE_CHECK = '/usr/local/lib/cchan-sandbox/merge-check.sh';
 export const SANDBOX_ROOT = '/var/lib/cchan-agents';
 // Read once: the text belongs to this release, and no agent can see or change it.
 const WORKSPACE = readFileSync(new URL('../ops/agent-runner/run-workspace.sh', import.meta.url), 'utf8');
+export const COMMIT = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 const UNIT = /^cchan-agent-[a-z0-9-]{1,60}$/;
 
 function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
@@ -70,14 +71,16 @@ export class SandboxOps {
   }
 
   // The run's own repository (#141). The checkout itself is made in the run's unit, at `path` in its private /tmp. reviewBranch
-  // (#73): the run's branch starts at that branch. Returns the commit the run starts from.
-  async createWorktree({ unit, repo, agent, ticket, base = 'main', origin = null, reviewBranch = null }) {
+  // (#73): the run's branch starts at that branch. recorded and reviewHead: the heads the runner recorded for the two branches; a
+  // branch at another head is refused, and one without a record is set aside as `found`. Returns the commit the run starts from.
+  async createWorktree({ unit, repo, agent, ticket, base = 'main', origin = null, reviewBranch = null, recorded = null, reviewHead = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     if (reviewBranch !== null && !/^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/.test(reviewBranch)) throw new Error('bad branch');
+    if (![recorded, reviewHead].every(head => head === null || COMMIT.test(head))) throw new Error('bad head');
     const { branch } = this.#target({ repo, agent, ticket });
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(base) || base.includes('..')) throw new Error('bad base branch');
-    const { resumed, head } = await this.#workspace('prepare', unit, repo, this.#url(repo, origin), branch, base, ...(reviewBranch ? [reviewBranch] : []));
-    return { path: `${RUN_TMP}/${agent}-t${ticket}`, branch, resumed, head };
+    const { resumed, head, found } = await this.#workspace('prepare', unit, repo, this.#url(repo, origin), branch, base, recorded ?? '-', ...(reviewBranch ? [reviewBranch, reviewHead ?? '-'] : []));
+    return { path: `${RUN_TMP}/${agent}-t${ticket}`, branch, resumed, head, found: found || null };
   }
 
   #target({ repo, agent, ticket }) {
@@ -85,14 +88,17 @@ export class SandboxOps {
     return { branch: `agent/${agent}/t${ticket}` };
   }
 
-  // After the unit is gone: keep the branch, delete the run's repository, and see that systemd deleted its private /tmp.
+  // After the unit is gone: keep the branch (and return its head, read from the run's own repository), delete the run's repository, and see that systemd deleted its private /tmp.
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
   async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
-    if (worktree?.startsWith(this.#root + '/worktrees/')) return this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
-    await this.#workspace('finish', unit, repo, this.#url(repo, origin), worktree ? branch : '-');
-    return { removed: await this.#tmpGone(unit) };
+    if (worktree?.startsWith(this.#root + '/worktrees/')) {
+      const { removed } = await this.#worktree(['remove', '--repo', repo, '--agent', agent, '--ticket', ticket]);
+      return { removed, head: await this.branchInfo({ repo, branch, base: 'main' }).then(info => info.head, () => null) };
+    }
+    const { head } = await this.#workspace('finish', unit, repo, this.#url(repo, origin), worktree ? branch : '-');
+    return { removed: await this.#tmpGone(unit), head: head || null };
   }
 
   // systemd deletes a unit's /tmp in the background when the unit ends, however it ended. Looks for the folder's name only. The
