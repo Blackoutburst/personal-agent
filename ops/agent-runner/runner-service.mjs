@@ -13,6 +13,7 @@
 //                                    mode merge (#85): { mode: 'merge', agent (a merger), ticketId, repo, branch, requestId? }: refused unless C-chan
 //                                    logged an accept citing an approving review of exactly this branch head; then merge, full suite, push
 //   POST /runs/<id>/stop             stop a run (its unit and every child process)
+//   POST /runs/<id>/save             { commit? }  the owner's step for work that was not saved (docs/AGENT-REACH.md)
 //   GET  /events?after=N[&wait=S]    run and Board events after seq N; waits up to S seconds (max 30) for the next one
 //   GET  /roster[?archived=1]        C-chan's agents and teams (#73)
 //   POST /roster/agents              create an agent { name, role, model, kind?, ticketId?, actions?, repos?, skills?, instructions?, ... }

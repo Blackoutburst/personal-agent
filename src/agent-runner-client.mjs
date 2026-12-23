@@ -124,7 +124,7 @@ export function eventsPrompt(events) {
       + `${event.cleanupConfirmed === false ? ' (cleanup NOT confirmed)' : ''}. The report is on the ticket's thread.`;
     if (event.type === 'run.ended') return `- Agent run ${event.runId} (${event.agent}) on ${ticket} ended: ${event.state}`
       + `${event.errorCode ? ` (${event.errorCode})` : ''}${event.cleanupConfirmed === false ? ' (cleanup NOT confirmed)' : ''}`
-      + `${event.state === 'interrupted' ? ': cut off by a runner restart; its branch keeps any committed work, so relaunch it now (agents_launch, same ticket) and do not leave it' : ''}`
+      + `${event.unsaved ? `: ITS WORK IS MISSING FROM THE BRANCH (${event.unsaved}); start no new run on this ticket before you have read its thread, which says what to do` : event.state === 'interrupted' ? ': cut off by a runner restart; its branch keeps any committed work, so relaunch it now (agents_launch, same ticket) and do not leave it' : ''}`
       + `${LIMITED.has(event.errorCode) ? `: the provider's quota or rate limit, not a code failure; relaunch ${event.retryAt ? `after ${event.retryAt}` : 'later'}` : ''}.`;
     // Manager findings (#76): fixed text with ids, numbers, agent names and models, built by the runner.
     if (event.type === 'manager.attention' || event.type === 'manager.unbacked') return `- Manager: ${String(event.suggestion ?? `${ticket} needs you`).slice(0, 600)}`;

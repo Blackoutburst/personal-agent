@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { resolveModel } from './agent-providers.mjs';
+import { resolveModel, RUN_TMP } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { mergeSettingsFor } from './agent-merge.mjs';
 import { COMMIT } from './agent-sandbox-ops.mjs';
@@ -177,7 +177,7 @@ function headsFromRuns(runs) {
 }
 
 export class AgentRunner extends EventEmitter {
-  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
+  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #savingKept = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
   // file: JSON state file. ops: sandbox operations (see SandboxOps). reporter: Board hooks (see BoardReporter).
   // roster: C-chan's agent roster (#73); with it, every launch must name an active roster agent and follows its policy.
@@ -464,15 +464,41 @@ export class AgentRunner extends EventEmitter {
     this.#pump();
   }
 
+  // The owner's step for work that was not saved (docs/AGENT-REACH.md, "Work that was not saved"): the kept repository of a finished
+  // run goes to the store through the normal save. Agents could write to it since, so only the commit the runner saw when the run
+  // ended is taken, or the one the owner names. Never over newer work on the branch.
+  async saveKept(id, commit = null) {
+    const run = this.#state.runs.find(item => item.id === id), refuse = (code, message) => { throw new AgentRunnerError(code, message); };
+    if (!run) refuse('NOT_FOUND', 'No such run.');
+    if (!run.unsaved) refuse('INVALID', 'This run has no unsaved work.');
+    if (commit !== null && !COMMIT.test(commit)) refuse('INVALID', 'commit must be a full commit id.');
+    const expected = run.unsaved.head ?? commit;
+    if (commit && commit !== expected) refuse('INVALID', `This run ended at ${expected}; nothing else is saved.`);
+    if (this.#savingKept || this.#state.runs.some(item => ACTIVE.has(item.state) && item.ticketId === run.ticketId)) refuse('BUSY', 'A run on this ticket is active or queued, or another save is going on.');
+    if (this.#head(run, run.branch) !== run.unsaved.before) refuse('CONFLICT', `${run.branch} has newer saved work; the kept work would replace it.`);
+    this.#savingKept = true;
+    try {
+      if (await this.#ops.unitActive(run.unit)) refuse('BUSY', `The unit ${run.unit} is still active.`);
+      const left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber), unit: run.unit, origin: this.#origin(run),
+        worktree: run.worktree, expected: expected ?? 'unknown', onSaved: head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head, unsaved: null }); } });
+      this.#set(run, { cleanup: { unitGone: true, worktreeRemoved: Boolean(left.removed) } });
+    } catch (error) {
+      this.#log(`saving the kept work of ${id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`);
+      if (run.unsaved) refuse('CONFLICT', `Not saved: ${error.code ? `${error.code}: ` : ''}${error.message}`);
+    } finally { this.#savingKept = false; this.#pump(); }
+    await this.#reporter.saved?.(run);
+    return this.public(run);
+  }
+
   #runningCount() { return this.#state.runs.filter(run => ['preparing', 'running', 'stopping'].includes(run.state)).length; }
 
   // For a restart asked for as a server action (#121): is anything running that it would cut off (a run, its wrap-up with
   // a release or a deploy, the deploy guard)? Queued runs do not count: they stay queued across the restart.
-  busy() { return this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
+  busy() { return this.#savingKept || this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
   hold(on) { this.#actionHold = on === true; if (!on) this.#pump(); }
 
   #pump() {
-    if (this.#pumping || this.#deployHold || this.#actionHold) return; // a runner restart is coming: queued runs wait for it
+    if (this.#pumping || this.#deployHold || this.#actionHold || this.#savingKept) return; // a runner restart is coming: queued runs wait for it
     this.#pumping = true;
     try {
       while (this.#runningCount() < this.#limits.maxConcurrent) {
@@ -661,7 +687,7 @@ export class AgentRunner extends EventEmitter {
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
-    let left = null;
+    let left = null, failed = { code: 'UNIT_ACTIVE', message: 'the unit of this run did not stop' };
     const record = head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head }); };
     // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
     if ((run.worktree || run.preparing) && unitGone) {
@@ -670,7 +696,11 @@ export class AgentRunner extends EventEmitter {
         left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
           unit: run.unit, origin: this.#origin(run), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
         worktreeRemoved = Boolean(left?.removed);
-      } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
+      } catch (error) { failed = error; this.#log(`worktree cleanup for ${run.id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`); }
+    }
+    // A review has no work of its own. Before #141 (/worktrees/) a run committed in the store itself.
+    if (run.worktree?.startsWith(RUN_TMP + '/') && !left && !run.head && !['review', 'merge'].includes(run.mode)) {
+      run.unsaved = { code: failed.code ?? 'ERROR', reason: text(failed.message, 300), head: COMMIT.test(failed.head ?? '') ? failed.head : null, before: this.#head(run, run.branch) };
     }
     // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
     if ((left || run.head) && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
@@ -687,7 +717,7 @@ export class AgentRunner extends EventEmitter {
     }
     delete run.preparing;
     this.#set(run, { ...outcome, endedAt: this.#now(), cleanup: { unitGone, worktreeRemoved } }, 'run.ended',
-      { cleanupConfirmed: unitGone && worktreeRemoved, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,
+      { cleanupConfirmed: unitGone && worktreeRemoved, unsaved: run.unsaved?.code ?? null, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,
         mode: run.mode ?? 'work', verdict: outcome.result?.kind === 'review' ? outcome.result.verdict : null });
     let boardResult = null;
     try { boardResult = await this.#reporter.finish(run); }

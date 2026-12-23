@@ -11,6 +11,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentRunner } from '../src/agent-runner.mjs';
+import { createRunnerApi } from '../src/agent-runner-api.mjs';
 import { SandboxOps } from '../src/agent-sandbox-ops.mjs';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
 import { Sandbox } from '../src/sandbox.mjs';
@@ -282,7 +283,7 @@ test('a run\'s repository that is gone, damaged or a link is never taken for sav
     for (const answer of [save(), remove()]) assert.equal(answer.code, 'LINK');
     assert.ok(lstatSync(repo).isSymbolicLink()); assert.deepEqual(readdirSync(aside), before); rmSync(repo);
   }
-  const lost = save(); assert.equal(lost.code, 'NOT_SAVED'); assert.match(lost.error, /is gone/); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), start);
+  const lost = save(); assert.equal(lost.code, 'GONE'); assert.match(lost.error, /is gone/); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), start);
   prepare(start); assert.equal(remove().ok, true); assert.ok(!existsSync(repo)); assert.equal(remove().ok, true, 'again, after a restart');
 });
 
@@ -291,7 +292,8 @@ test('a run whose repository was deleted is not cleaned up; a restart after the 
   const first = await w.end(w.launch('a', 'T', work)); clean(w, first);
   // The run deletes its own repository: the older recorded head stays, and nobody is told that this work was saved.
   const lost = await w.end(w.launch('a', 'T', { command: `${work.command}; rm -rf '${w.root}'/runs/*.git` }));
-  assert.deepEqual(lost.cleanup, unsaved); assert.equal(lost.head, null); assert.ok(w.logs.some(line => /repository of this run is gone/.test(line)), w.logs.join('\n'));
+  assert.deepEqual(lost.cleanup, unsaved); assert.equal(lost.head, null); assert.ok(w.logs.some(line => /GONE: the repository of this run is gone/.test(line)), w.logs.join('\n'));
+  assert.equal(lost.unsaved.code, 'GONE'); await assert.rejects(w.r.saveKept(lost.id, first.head), /GONE/);
   // The runner dies at each point of the cleanup; a new one goes on from the state file of that moment.
   for (const point of ['before save', 'after save', 'after remove']) {
     const agent = point.replace(' ', '-'), saved = join(w.dir, agent + '.json'), remove = w.r.ops.removeWorktree.bind(w.r.ops), copy = () => writeFileSync(saved, readFileSync(w.state));
@@ -352,6 +354,88 @@ test('the store is only objects and refs: links in it are refused, work from an 
   for (const file of readdirSync(away).filter(name => name.endsWith('.pack'))) execFileSync('git', ['--git-dir', store, 'unpack-objects', '-q'], { input: readFileSync(join(away, file)) });
   const blob = w.git(store, 'rev-parse', `${next}:f`), loose = join(store, 'objects', blob.slice(0, 2), blob.slice(2)); rmSync(loose); writeFileSync(loose, 'damaged');
   assert.equal(step('save', 'v', 'demo', w.origin, branch).code, 'NOT_SAVED'); assert.equal(w.git(again, 'rev-parse', branch), last);
+});
+
+test('a ref with a name that git refuses, or that is in the way, stops no save and no prepare (#141)', async t => {
+  const w = await world(t), step = steps(w), store = join(w.root, 'repos', 'demo.git'), branch = 'agent/a/t1', repo = join(w.root, 'runs', 'u.git');
+  assert.equal(step('prepare', 'u', 'demo', w.origin, branch, 'main', '-').ok, true); let head = step('save', 'u', 'demo', w.origin, branch).head, count = 0;
+  const fine = name => {
+    const next = w.git(repo, 'commit-tree', '-p', head, '-m', `${++count}`, 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
+    assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next, `save: ${name}`); head = next;
+    // Also new for the store: a commit on main, which prepare writes there.
+    w.git(w.origin, 'commit', '-q', '--allow-empty', '-m', `${count}`);
+    const made = spawnSync('/bin/bash', ['-c', readFileSync(SCRIPT, 'utf8'), 'x', 'prepare', w.root, 'v', 'demo', w.origin, branch, 'main', head], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } });
+    assert.equal(JSON.parse(made.stdout).head, head, `prepare: ${name}`); assert.doesNotMatch(made.stderr, /did not get all|were not fetched/, name);
+    assert.equal(readFileSync(join(store, 'refs/remotes/origin/main'), 'utf8').trim(), w.git(w.origin, 'rev-parse', 'main'), name); step('remove', 'v');
+  };
+  const file = (ref, text = head) => { mkdirSync(join(store, ref, '..'), { recursive: true }); writeFileSync(join(store, ref), text + '\n'); };
+  fine('nothing odd');
+  // What a git that was killed in the middle of an update leaves.
+  for (const ref of ['refs/heads/agent/a/t1.lock', 'refs/remotes/origin/main.lock', 'refs/heads/agent/q.lock/t1']) { file(ref); fine(ref); assert.ok(existsSync(join(store, ref)), 'nothing is deleted'); }
+  // Each name that git refuses, and names that git takes but that cannot exist next to the ones of the runs.
+  const part = ['q.lock/t1', 'q/t1.lock', '.q/t1', 'q./t1', 'q/t1.', 'q..r/t1', 'q//t1', '/q/t1', 'q/', 'q~1/t1', 'q^/t1', 'q:/t1', 'q?/t1', 'q*/t1', 'q[/t1', 'q\\/t1', 'q@{1}/t1', '@', 'q r/t1', 'q\x01/t1', 'q\x7f/t1', 'q\xe9/t1', 'a', 'a/t1/x', '-q/t1', 'HEAD'];
+  for (const name of part) for (const ref of [`refs/heads/agent/${name}`, `refs/remotes/origin/${name}`]) { writeFileSync(join(store, 'packed-refs'), `${head} ${ref}\n`, 'latin1'); fine(JSON.stringify(ref)); }
+  writeFileSync(join(store, 'packed-refs'), part.map(name => `${head} refs/heads/agent/${name}\n${head} refs/remotes/origin/main/${name}\n`).join(''), 'latin1'); fine('all at once'); rmSync(join(store, 'packed-refs'));
+  // Files where a folder must be, and folders where a file must be: moved aside, not deleted.
+  const asides = () => readdirSync(store).filter(name => name.startsWith('aside.')).length;
+  for (const ref of ['refs/heads/agent', 'refs/heads/agent/a', 'refs/remotes/origin', 'refs/remotes']) { rmSync(join(store, ref), { recursive: true }); file(ref); const before = asides(); fine(`a file ${ref}`); assert.equal(asides(), before + 1, ref); }
+  for (const ref of [`refs/heads/${branch}`, 'refs/remotes/origin/main']) { rmSync(join(store, ref)); file(`${ref}/x`); fine(`a folder ${ref}`); }
+  assert.match(step('check', 'c', 'demo'), /^\d+ branches read\n$/);
+});
+
+test('one damaged commit on another branch stops a save, and check names that branch (#141)', async t => {
+  const w = await world(t), step = steps(w), store = join(w.root, 'repos', 'demo.git'), run = id => join(w.root, 'runs', id + '.git');
+  const commit = (id, branch, text) => { const next = w.git(run(id), 'commit-tree', '-p', branch, '-m', text, 'HEAD^{tree}'); w.git(run(id), 'update-ref', `refs/heads/${branch}`, next); return next; };
+  for (const [id, branch] of [['u', 'agent/a/t1'], ['v', 'agent/b/t2']]) assert.equal(step('prepare', id, 'demo', w.origin, branch, 'main', '-').ok, true);
+  const old = commit('v', 'agent/b/t2', 'OLD'), tip = commit('v', 'agent/b/t2', 'TIP'); assert.equal(step('save', 'v', 'demo', w.origin, 'agent/b/t2').head, tip);
+  const packs = join(store, 'objects', 'pack'), away = join(w.dir, 'away'); renameSync(packs, away); mkdirSync(packs);
+  for (const file of readdirSync(away).filter(name => name.endsWith('.pack'))) execFileSync('git', ['--git-dir', store, 'unpack-objects', '-q'], { input: readFileSync(join(away, file)) });
+  const loose = join(store, 'objects', old.slice(0, 2), old.slice(2)), whole = readFileSync(loose); rmSync(loose); writeFileSync(loose, 'damaged');
+  const next = commit('u', 'agent/a/t1', 'NEXT'), failed = step('save', 'u', 'demo', w.origin, 'agent/a/t1');
+  assert.equal(failed.code, 'NOT_SAVED'); assert.equal(failed.head, next, 'the runner learns which commit is kept');
+  assert.equal(step('check', 'c', 'demo'), `damaged: refs/heads/agent/b/t2 ${tip}\n2 branches read\n`);
+  writeFileSync(loose, whole); assert.equal(step('save', 'u', 'demo', w.origin, 'agent/a/t1').head, next); assert.equal(step('check', 'c', 'demo'), '3 branches read\n');
+});
+
+test('work that was not saved: the log and the run say it, and the owner\'s documented step brings it into the store (#141)', cli, async t => {
+  const w = await world(t), mark = join(w.dir, 'mark'), block = join(w.store, 'refs', 'heads', 'block'), work = { command: 'date +%N > file; git add file; git commit -qm WORK' };
+  const first = await w.end(w.launch('a', 'T', work)); clean(w, first);
+  // A link in the store: nothing can be saved until it is taken away.
+  const cut = async () => { const id = w.launch('a', 'T', { command: `${work.command}; ln -s /nonexistent '${block}'` }), run = await w.end(id); assert.equal(run.unsaved?.code, 'NOT_SAVED', JSON.stringify([run, w.logs])); return run; };
+  const run = await cut(), kept = join(w.root, 'runs', run.unit + '.git');
+  assert.ok(w.logs.some(line => line.includes(`cleanup for ${run.id} failed: NOT_SAVED: the branch store`)), w.logs.join('\n'));
+  assert.equal(run.cleanup.worktreeRemoved, false); assert.equal(run.unsaved.head, w.git(kept, 'rev-parse', run.branch)); assert.notEqual(run.unsaved.head, first.head);
+  assert.equal(w.r.events().findLast(event => event.type === 'run.ended').unsaved, 'NOT_SAVED');
+
+  // The command from the docs, on a socket, as the service answers there.
+  const api = createRunnerApi({ runner: w.r, roster: null }), socket = join(w.dir, 'r.sock');
+  const server = http.createServer(async (request, response) => { let body = ''; for await (const part of request) body += part; const answer = await api(request.method, request.url, JSON.parse(body || '{}')); response.writeHead(answer.status).end(JSON.stringify(answer.body)); });
+  server.listen(socket); await once(server, 'listening'); t.after(() => server.close());
+  const lines = readFileSync(new URL('../docs/AGENT-REACH.md', import.meta.url), 'utf8').split('\n').filter(line => line.includes('/save')).map(line => line.trim()); assert.equal(lines.length, 2);
+  const owner = (line, id, commit = '') => new Promise((done, no) => execFile('/bin/bash', ['-c', line.replace('/home/ubuntu/personal-agent-data/agent-runner/runner.sock', socket).replace('RUN', id).replace('COMMIT', commit)], (error, out) => { if (error) no(error); else done(JSON.parse(out)); }));
+
+  assert.match((await owner(lines[0], run.id)).error.message, /Not saved: NOT_SAVED/); assert.ok(w.r.get(run.id).unsaved, 'still kept'); rmSync(block);
+  // What a later hostile run can do to the kept repository: hooks and config that run programs, and another commit on the branch.
+  const evil = w.git(kept, 'commit-tree', '-m', 'PLANTED', `${run.branch}^{tree}`); mkdirSync(join(kept, 'hooks'), { recursive: true });
+  for (const hook of ['reference-transaction', 'post-checkout', 'pre-auto-gc']) writeFileSync(join(kept, 'hooks', hook), `#!/bin/sh\ntouch ${mark}\n`, { mode: 0o755 });
+  writeFileSync(join(kept, 'config'), `[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tfsmonitor = touch ${mark}\n\talternateRefsCommand = touch ${mark}\n`);
+  const ref = join(kept, 'refs', 'heads', run.branch); writeFileSync(ref, evil + '\n');
+  assert.match((await owner(lines[0], run.id)).error.message, new RegExp(`BRANCH_CHANGED: .* is at ${evil}, expected is ${run.unsaved.head}`));
+  assert.match((await owner(lines[1], run.id, evil)).error.message, /nothing else is saved/); assert.equal(w.git(w.store, 'rev-parse', run.branch), first.head, 'nothing was written');
+  writeFileSync(ref, run.unsaved.head + '\n');
+  const saved = (await owner(lines[0], run.id)).run; assert.equal(saved.head, run.unsaved.head); assert.equal(saved.unsaved, null); clean(w, saved); assert.ok(!existsSync(mark), 'nothing planted ran');
+  assert.equal(w.git(w.store, 'rev-parse', run.branch), saved.head); assert.match((await owner(lines[0], run.id)).error.message, /no unsaved work/);
+  const next = await w.end(w.launch('a', 'T', work)); assert.equal(next.resumed, true); assert.equal(next.commits, 3); clean(w, next);
+
+  // The runner could not read the commit when the run ended: only the one the owner names is taken. And never over newer work.
+  const blind = await cut(), newer = join(w.dir, 'newer.json'); rmSync(block);
+  const state = JSON.parse(readFileSync(w.state)); state.runs.find(item => item.id === blind.id).unsaved.head = null; writeFileSync(newer, JSON.stringify(state)); w.r = w.runner(w.state = newer);
+  await assert.rejects(w.r.saveKept(blind.id), new RegExp(`is at ${blind.unsaved.head}, expected is unknown`));
+  const over = await w.end(w.launch('a', 'T', work)); assert.equal(over.state, 'succeeded');
+  await assert.rejects(w.r.saveKept(blind.id, blind.unsaved.head), { code: 'CONFLICT' }); assert.equal(w.git(w.store, 'rev-parse', run.branch), over.head);
+  writeFileSync(newer + '2', JSON.stringify(state)); w.r = w.runner(w.state = newer + '2'); // the state without that newer run
+  assert.equal((await w.r.saveKept(blind.id, blind.unsaved.head)).head, blind.unsaved.head);
+  assert.equal((await api('POST', `/runs/${run.id}/save`, { unattended: true })).status, 403);
 });
 
 test('what a run left in its own repository does not run in its cleanup, and start writes the config new (#141)', async t => {

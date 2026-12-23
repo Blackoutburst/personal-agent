@@ -47,7 +47,7 @@ export class SandboxOps {
     } catch (error) { failed = error; out = error.stdout; }
     let answer = null;
     try { answer = JSON.parse(String(out ?? '').trim().split('\n').at(-1)); } catch { /* not JSON */ }
-    if (failed || !answer?.ok) throw Object.assign(new Error(answer?.error ?? 'The sandbox workspace command failed.'), { code: answer?.code ?? 'SANDBOX_ERROR' });
+    if (failed || !answer?.ok) throw Object.assign(new Error(answer?.error ?? 'The sandbox workspace command failed.'), { code: answer?.code ?? 'SANDBOX_ERROR', head: answer?.head || null });
     return answer;
   }
 
@@ -82,8 +82,9 @@ export class SandboxOps {
   // After the unit is gone: keep the branch (and return its head, read from the run's own repository), delete the run's repository,
   // and see that systemd deleted its private /tmp. onSaved(head) is called in between, for the runner's record: after a restart it
   // passes that head as `saved`, and a repository that is gone then is not taken for lost work.
+  // expected: save only this head (a kept repository, which other runs could write to since).
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
-  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null, saved = null, onSaved = () => {} }) {
+  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null, saved = null, expected = null, onSaved = () => {} }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
     if (worktree?.startsWith(this.#root + '/worktrees/')) {
@@ -92,7 +93,7 @@ export class SandboxOps {
     }
     let head = saved;
     if (worktree && !head) {
-      ({ head } = await this.#workspace('save', unit, repo, this.#url(repo, origin), branch));
+      ({ head } = await this.#workspace('save', unit, repo, this.#url(repo, origin), branch, ...(expected ? [expected] : [])));
       onSaved(head);
     }
     await this.#workspace('remove', unit);

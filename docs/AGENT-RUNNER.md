@@ -45,19 +45,19 @@ agents cannot see it, because `ProtectHome` hides `/home`.
    stopped. Every fifth minute it sends `renew_ticket` with a progress line (turn count). If the claim is lost, the
    run stops.
 7. **Cleanup.** When the process ends: check the unit is gone (stop it if not), save the branch in the store (`repos/<repo>.git`) and read it back, record its head,
-   delete the run's repository, count the commits. A branch that cannot be saved is `NOT_SAVED` in the log, and cleanup is not confirmed. Cleanup is *confirmed* only when the unit, that repository and the
+   delete the run's repository, count the commits. A branch that cannot be saved is `NOT_SAVED`, `GONE` or `LINK` in the log, `WORK NOT SAVED` on the ticket thread, and cleanup is not confirmed; no new run should start on that ticket before the owner [saved it](AGENT-REACH.md#work-that-was-not-saved). Cleanup is *confirmed* only when the unit, that repository and the
    unit's `/tmp` are gone.
    `finish_execution` reports `cleanup_confirmed` to the Board accordingly.
 8. **Board result.**
    - Success: the ticket goes to **review** with the agent's outcome and evidence, plus the runner's summary (model,
-     turns, minutes, branch @ head, commits, cleanup) and the `git fetch` line for reviewing the branch (with `--upload-pack` setting
-     `safe.directory`, because the bare clone belongs to `cchan-agents`; the reviewer needs the `cchan-agents` group).
+     turns, minutes, branch @ head, commits, cleanup). There is no `git fetch` line: git in the store would run what an agent planted there. A
+     review run gets the branch by itself; to get it out by hand, see [the store by hand](AGENT-REACH.md#the-store-by-hand).
    - Blocked: a **Needs-you** question goes to the owner.
    - Failure, timeout or stop: the ticket goes back to **todo** with the reason, and the claim is released.
    - Every step is also posted on the ticket's thread.
 
 Run states: `queued`, `preparing`, `running`, `stopping`, then `succeeded`, `blocked`, `failed` (`errorCode`
-`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `STORE_DAMAGED` (links in the branch store, [what to do](AGENT-REACH.md#steps-for-the-owner-141)), `RUNNER_ERROR`), `timeout`, `stopped`,
+`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `STORE_DAMAGED` (a link, an unreadable or a damaged file in the branch store, [what to do](AGENT-REACH.md#steps-for-the-owner-141)), `RUNNER_ERROR`), `timeout`, `stopped`,
 `cancelled` or `interrupted`.
 
 `USAGE_LIMIT` (the subscription quota is used up) and `RATE_LIMITED` (a transient API rate limit or overload, such as

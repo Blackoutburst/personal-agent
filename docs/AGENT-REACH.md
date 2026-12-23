@@ -80,9 +80,8 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    as the sandbox user, and the reviewed branch reaches the merge as a bundle that user makes; the owner's git only reads the
    bundle, and the reviewed commit's hash decides whether the content is right. No owner step. By hand: do not run git as
    yourself in `/var/lib/cchan-agents/repos/` or in a worktree, and not as `cchan-agents` outside the sandbox either: a fetch can run commands
-   named in that clone's config. Use `sudo cchan-sandbox-run -- git -C /var/lib/cchan-agents/repos/<repo>.git ...`. The
-   `Review: git fetch ...` line on the tickets still names that clone; to get a branch out safely, let
-   `sudo cchan-sandbox-run -- git -C ... bundle create - <branch> > <file>` write a bundle and fetch from that file.
+   named in that clone's config. The tickets no longer carry a `git fetch` line that did this (#141). To get a branch
+   out, use [the store by hand](#the-store-by-hand).
 10. **The desktop release build still runs as the agents' user (seen in #128, not changed).** `src/desktop-release.mjs` builds the
    installer in `/var/lib/cchan-agents/release` with the agents' HOME and npm cache, so gap 7's routes exist there too. It is off
    by default (`config.release.desktop`). Suggested follow-up: the same kind of unit.
@@ -187,9 +186,9 @@ shared login file, what a branch's own commits contain, and `/dev/shm` (all in t
 
 A run does not start when its `/tmp` is not empty or not private, or when the checkout is not the prepared commit. Cleanup counts as
 confirmed only when the unit, its repository and its `/tmp` are gone. If the branch cannot be saved (`NOT_SAVED` in the runner's log), the
-run's repository is kept and cleanup is not confirmed. That covers a damaged repository, a missing branch, a store that cannot be used, and
-a repository that is gone altogether: then the work of that run is lost, and the runner says so instead of reporting success. The same
-when a link is in its place (`LINK`): the link is not followed.
+run's repository is kept and cleanup is not confirmed. That covers a damaged repository, a missing branch and a store that cannot be used. If
+the repository is gone altogether (`GONE`), the work of that run is lost. If a link is in its place (`LINK`), the link is not followed. In
+all three cases the ticket thread says `WORK NOT SAVED`, and what to do: see [Work that was not saved](#work-that-was-not-saved).
 
 ### How the store is read and written
 
@@ -198,14 +197,17 @@ Git follows many files in a repository to other places: `config`, `hooks`, `comm
 store nor in a run's repository after that run:
 
 - **Reading** (start of a run, a review, the branch's head and commit count, the merge's bundle): the step makes a new, empty repository
-  in its own private `/tmp` and copies only objects, packs with their index, and the `agent/*` and `origin/*` refs into it, by the exact
-  form of their names. Git reads that copy. Everything else in the store is ignored, whatever it is called.
+  in its own private `/tmp` and copies only objects, packs with their index, and the `agent/<agent>/<name>` and `origin/*` refs into it, by the exact
+  form of their names. A name that git refuses, such as the `t1.lock` that a killed git leaves, is left out. Git reads that copy. Everything else in the store is ignored, whatever it is called.
 - **Links and other special files** among the objects and refs are not followed. The step stops with `STORE_DAMAGED` and changes nothing.
-- **Writing:** new packs, then the ref, as plain files that are put in place with a rename. Nothing in the store is deleted or repacked by
-  the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
+- **Writing:** new packs, then the ref, as plain files that are put in place with a rename. A file or folder that is in the way of
+  a ref is moved to `aside.*` in the store. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
 - **Saving at the end of a run:** the branch is read from the run's repository in the same way, and then read back whole into another
   empty repository. Only after that the runner records the head, and only after the record the run's repository is deleted. If
   the runner is stopped between these steps, the next one goes on from there: no false loss, no unrecorded branch.
+
+- **One damaged commit on any branch in the store can stop all saves of that repo**, also those of other tickets, because git looks at the other
+  branches when it takes a new one. The runs then end with `NOT_SAVED`, and their work is kept. [The store by hand](#the-store-by-hand) shows how to find that branch.
 
 One step on this repository's own history took 0.05 to 0.7 s (measured once).
 
@@ -242,7 +244,7 @@ verification browser about 19 s and 320 MB of disk while the run lasts (measured
 | `CLAUDE.md`, `.claude/` and `node_modules` in folders above the checkout | Closed: above it are only the run's `/tmp` and `/` |
 | `home/.gitconfig`, `.npmrc`, `.bashrc`, `.npm` | Closed: new HOME |
 | `home/.m2`, `.gradle`, `.ssh` (Maven, Gradle and ssh ignore HOME) | Closed for these three by `MAVEN_OPTS`, `GRADLE_USER_HOME` and `ssh -F /dev/null`. **Open** for another program that ignores HOME, or a repo script that sets `MAVEN_OPTS` itself. Only the variables were checked, Maven and Gradle were not run |
-| Config, hooks, `commondir`, alternates and anything else in the shared clone that steers git; tags or branches named like `origin/main` | Closed: git does not run in the store, see above. **By hand** it still does: the owner's `cchan-sandbox-run -- git -C .../repos/<repo>.git` commands and the older worktree tool run what is planted there, as the sandbox user in their own unit. Use them when no agent is running, and never outside the sandbox (gap 9) |
+| Config, hooks, `commondir`, alternates and anything else in the shared clone that steers git; tags or branches named like `origin/main` | Closed: git does not run in the store, see above. **By hand** it still does: the owner's `cchan-sandbox-run -- git -C .../repos/<repo>.git` commands and the older worktree tool run what is planted there, as the sandbox user in their own unit. Use them when no agent is running, and never outside the sandbox (gap 9). [The store by hand](#the-store-by-hand) does not run it |
 | `deps/`, `verify/` | Closed for this repo: its tools no longer use them. **Open** for a repo whose own scripts name a folder there, such as `browser/` (Pixel Starship). A root-owned copy, as for its merge check (#136), closes it |
 | `repos.json` | Closed for repos with an `origin` in the runner's merge config and for the built-in two. **Open** for others: an agent could change where they come from. Give each repo its merge setting |
 | A branch planted or rewritten in the store by a run on another ticket | Closed for a run that ended before the other one was prepared: only the recorded head is used, see above. **Open** for one that is active at the same moment: it can put a commit on the other run's branch in `runs/`, and the runner records that as the other run's work (next section). Any run can still damage the store, which stops work or loses it (gap 3) |
@@ -282,11 +284,12 @@ None are needed to turn it on. As `ubuntu`, after the deploy:
    ```sh
    sudo ls /var/lib/cchan-agents/runs; sudo find /tmp /var/tmp -maxdepth 1 -name 'systemd-private-*-cchan-agent-*'
    ```
-   Do not delete a `runs/*.git` that is left: it holds work that is not in the store. If the runner's log or a run says `STORE_DAMAGED`, look
-   for the cause with this, which only reads; it lists what is not a real file or folder:
+   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved). If the runner's log or a run says `STORE_DAMAGED`, look
+   for the cause with this, which only reads; it lists what is not a real file or folder, and what cannot be read:
    ```sh
-   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos -not -type f -not -type d -ls
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos '(' -not -type f -not -type d -o ! -readable ')' -ls
    ```
+   If it lists nothing, a file is damaged inside: see [the store by hand](#the-store-by-hand).
    Without active runs only `cchan-agent-runner.service`, the runner's own folder, may be in the second list.
 2. **Optional: one run at a time.** This closes "runs at the same moment", and runs wait longer. In
    `/home/ubuntu/.config/cchan-agent-runner/config.json` set `"maxConcurrent": 1` inside `"limits"`; note the old number. Then, when no agent
@@ -305,6 +308,46 @@ None are needed to turn it on. As `ubuntu`, after the deploy:
 it left them, with the newer branches in them. If you did step 3, undo that too. The older release drops the recorded heads; a later return to this one takes them from the
 run records again, as at the first start.
 
+### Work that was not saved
+
+The ticket thread says `WORK NOT SAVED` with the run, the reason and the place. Start no new run on that ticket first: it would begin without this work,
+and then the kept work is refused, because it would replace the newer work. Nothing blocks such a launch; it is a rule for C-chan and the owner.
+
+1. **Remove the cause.** `STORE_DAMAGED` or a message about the branch store: step 1 above. "could not be saved": look for a damaged
+   branch with [the store by hand](#the-store-by-hand). `UNIT_ACTIVE`: `sudo systemctl stop cchan-agent-<run>`.
+2. **Save it**, as `ubuntu`, with the runner running. Put the run from the thread in the place of `RUN`:
+   ```sh
+   curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST http://localhost/runs/RUN/save
+   ```
+   The answer has the run with `"unsaved":null` and its `head`; the thread says that the work is saved, and the next run continues from it. An
+   `error` means that nothing changed for this run and the repository is still there; fix what it says and do it again.
+3. **Only if the answer says `expected is unknown`:** the runner could not read the commit when the run ended, and since then other runs could
+   write to that repository. The answer names the commit that is there now. Take it only if you know it from the agent's report on the thread:
+   ```sh
+   curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST -d '{"commit":"COMMIT"}' http://localhost/runs/RUN/save
+   ```
+
+**Why this is safe:** it is the runner's normal save. No git runs in the kept repository or the store; hooks and config planted there do nothing. Only the
+commit that the runner saw at the end of the run is taken, and a commit id covers all of its content and history. The branch still needs its review.
+Do not copy the repository or fetch from it by hand. *Undo:* there is none and none is needed: the branch only got the commits its run made.
+
+With `GONE` there is nothing to save. With `LINK`, look where it points with `sudo ls -l /var/lib/cchan-agents/runs`; do not follow it as root, and send it to C-chan.
+
+### The store by hand
+
+These read a store without running git in it, so nothing planted there runs. As `ubuntu`, in one shell:
+
+```sh
+step() { sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- /usr/bin/env HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 /bin/bash -c "$(cat /home/ubuntu/personal-agent/current/ops/agent-runner/run-workspace.sh)" run-workspace "$1" /var/lib/cchan-agents by-hand "${@:2}"; }
+step check personal-agent
+step bundle personal-agent agent/coder-1/t7 > /tmp/t7.bundle
+```
+
+- `check` prints `damaged: <branch> <commit>` for every branch that cannot be read whole, and then how many it read. A damaged commit that several
+  branches share names all of them. Send the output to C-chan before you change anything: the damaged object can come from
+  another copy of that branch, or the branch has to leave the store.
+- `bundle` writes one branch to a file. Fetch from that file in your own clone: `git fetch /tmp/t7.bundle agent/coder-1/t7`.
+
 ### Checked, and not checked (#141)
 
 - **Checked** (`test/run-workspace.test.mjs`) with the real runner code, script and CLI 2.1.357, a local fake provider and a fake login: a run
@@ -321,6 +364,9 @@ run records again, as at the first start.
   store, a store and a cut-off run as the older release leaves them (and back to that release), a damaged file, a run's repository
   that is gone, damaged, a link, or full of planted config. The runner stopped before the save, after it, and after the deletion. Taking
   each of eight protections out makes a test fail.
+- **Checked** on the script's steps: leftover `.lock` refs, every kind of name that git refuses, names that are in each other's way, and files or folders
+  in the place of a ref, for save and prepare; a damaged commit on another branch, and that `check` names it. With the real CLI: a run whose work could not be
+  saved, and the two `curl` lines above, taken from this page, against the runner's API on a socket, with hooks, config and another commit planted in the kept repository.
 - **Not checked, because it needs root:** a stand-in played systemd. That `/tmp` is private was seen in a live run on this server; that systemd deletes it is
   its documented behaviour, and the runner looks after every run (step 1 shows it). A run through the real `sudo` and wrapper was not tried.
 - **Not checked:** a real renewal of a login (only the lock), the relay on the server, and the other repos' own scripts.
