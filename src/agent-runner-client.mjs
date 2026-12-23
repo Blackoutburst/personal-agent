@@ -91,6 +91,22 @@ export async function agentsOperation(agents, companionId, input, { unattended =
   }
 }
 
+// A server action (#121) from one of the turns server.mjs gave the server tools to. turn: { unattended, current }. The
+// runner checks the input and the approval; this waits for the result, also across the runner's own restart.
+export async function serverActionOperation(client, turn, body, { waitMs = 240_000, pollMs = 1000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
+  if (!object(body) || Object.keys(body).some(key => !['action', 'input', 'ticketId'].includes(key)) || !object(body.input)) return failure(400, 'INVALID', 'Invalid server action.');
+  let answer;
+  // Logs are read before the answer comes; everything else answers at once with its record.
+  try { answer = await client.call('POST', '/server-actions', { ...body, ...(turn.unattended ? { unattended: true } : {}) }, { timeoutMs: 130_000 }); }
+  catch { return failure(503, 'RUNNER_UNAVAILABLE', 'The agent runner did not answer. Ask again with the same requestId to see whether the action started.'); }
+  const id = answer.body.record?.requestId;
+  for (const until = now() + waitMs; answer.status === 200 && answer.body.record.state === 'running' && id && turn.current() && now() < until;) {
+    await sleep(pollMs);
+    try { const next = await client.call('GET', `/server-actions/${id}`, null, { timeoutMs: 5000 }); if (next.status === 200) answer = next; } catch { /* the runner is restarting */ }
+  }
+  return { status: answer.status, body: answer.body };
+}
+
 const DESCRIBE = {
   'run.queued': 'queued', 'run.started': 'started', 'board.ready': 'became ready (dependencies delivered)',
   'board.review': 'entered review', 'board.done': 'is done', 'board.blocked': 'is blocked', 'board.needs_you': 'is waiting on a human'

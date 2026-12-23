@@ -10,6 +10,7 @@ import { deployServer, DEPLOY_CLI } from './server-deploy.mjs';
 export const WRAPPER = '/usr/local/sbin/cchan-sandbox-run';
 export const SANDBOX_NODE = '/var/lib/cchan-agents/bin/node';
 export const WORKTREE_CLI = '/usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs';
+export const MERGE_CHECK = '/usr/local/lib/cchan-sandbox/merge-check.sh';
 export const SANDBOX_ROOT = '/var/lib/cchan-agents';
 const UNIT = /^cchan-agent-[a-z0-9-]{1,60}$/;
 
@@ -83,10 +84,11 @@ export class SandboxOps {
     await run(this.#exec, this.#sudo, ['-n', '/usr/bin/systemctl', 'stop', unit + '.service'], { timeout: 60_000 }).catch(() => {});
   }
 
-  // The finished branch, read from the bare clone (the owner account is in the cchan-agents group).
+  // The finished branch, read from the bare clone as the sandbox user, never as the owner (#128): agents can write that
+  // clone's config, and git runs commands named there (a promisor remote's uploadpack) even for a rev-list.
   async branchInfo({ repo, branch, base }) {
     const dir = join(this.#root, 'repos', repo + '.git');
-    const git = (...args) => run(this.#exec, 'git', ['-c', `safe.directory=${dir}`, '--git-dir', dir, ...args], { timeout: 30_000 }).then(out => out.trim());
+    const git = (...args) => run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '30', '--', '/usr/bin/git', '--git-dir', dir, ...args], { timeout: 40_000 }).then(out => out.trim());
     const head = await git('rev-parse', '--verify', 'refs/heads/' + branch);
     // The head is the branch's own; a failing commit count (no origin/<base> ref) must not hide it.
     const commits = Number(await git('rev-list', '--count', `refs/remotes/origin/${base}..refs/heads/${branch}`).catch(() => NaN));
@@ -97,8 +99,9 @@ export class SandboxOps {
   // and pushed to `origin` (config.merge.origin, the GitHub repository; never the bare clone's remote, which the sandbox
   // user can rewrite) with the owner's configured identity and keys. See src/agent-merge.mjs. The owner's clones go to
   // its own (private) temp dir; the sandbox user makes the test copy under <root>/merge itself, so nothing has to be
-  // created there for the owner.
-  async merge({ repo, branch, base, expectedHead, ticketNumber, origin = null, identity = DEFAULT_IDENTITY, testCommand, prepareCommand, nodePath = null, tmp = tmpdir() }) {
+  // created there for the owner. isolated (#128, config.merge.isolated): the check runs in its own unit with its own user
+  // (cchan-sandbox-run --merge) instead; nodePath is then not used, that profile has its own node.
+  async merge({ repo, branch, base, expectedHead, ticketNumber, origin = null, identity = DEFAULT_IDENTITY, testCommand, prepareCommand, nodePath = null, isolated = false, tmp = tmpdir() }) {
     // The node that runs the merge steps must be visible inside the sandbox: ops/sandbox/properties hides /opt, so the
     // runner's own process.execPath (under /opt) is not usable there. Default to the root-owned <root>/bin/node, which is
     // also first on the sandbox PATH. A null/empty config value must not fall back to a bare `node` (#92).
@@ -106,6 +109,7 @@ export class SandboxOps {
     if (typeof origin !== 'string' || !origin.trim()) return { status: 'error', output: 'No push target: set config.merge.origin (e.g. https://github.com/Blackoutburst/personal-agent.git).' };
     const dir = join(this.#root, 'repos', repo + '.git');
     return mergeAccepted({ origin: origin.trim(), source: dir, branch, expectedHead, base, ticketNumber, identity, testCommand, prepareCommand, nodePath,
+      isolated: isolated === false ? null : (args, { timeoutMs }) => [this.#sudo, '-n', WRAPPER, '--merge', '--max-seconds', String(Math.ceil(timeoutMs / 1000)), '--', MERGE_CHECK, ...args],
       tmp, sandboxDir: join(this.#root, 'merge'), sandbox: (command, { cwd, timeoutMs }) => [this.#sudo, '-n', WRAPPER, '--cwd', cwd,
         '--max-seconds', String(Math.ceil((timeoutMs ?? 1_800_000) / 1000)), '--', ...command] });
   }

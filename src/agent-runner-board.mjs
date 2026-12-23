@@ -286,13 +286,13 @@ export class BoardReporter {
     };
     if (run.state === 'succeeded') {
       const evidence = `Merge commit ${result.mergeCommit} on ${run.base} (${run.mergeBranch} @ ${short(run.mergeHead)}), `
-        + `${result.status === 'already_merged' ? 'which was already part of main' : 'full test suite passed on the merge result, pushed to origin'}.\nRun ${run.id}.`;
+        + `${result.status === 'already_merged' ? 'which was already part of main' : 'full test suite passed on the merge result, pushed to origin'}.\n${result.check ? `${result.check}\n` : ''}Run ${run.id}.`;
       await claim();
       const done = await this.#ticket(run, { status: 'done', outcome: `Merged ${run.mergeBranch} into ${run.base}: ${result.mergeCommit}`, evidence, release_claim: true });
       await this.#post(run, `${evidence}${done ? '' : '\nThe ticket could not be set to done automatically.'}`, 'merged');
       return { done };
     }
-    const why = `${run.errorCode ?? run.state}: ${String(result.output || run.error || '').slice(0, 12000)}`;
+    const why = `${run.errorCode ?? run.state}: ${result.check ? `${result.check}\n` : ''}${String(result.output || run.error || '').slice(0, 12000)}`;
     if (['MERGE_CONFLICT', 'TESTS_FAILED'].includes(run.errorCode)) {
       await claim();
       const progress = `${run.errorCode === 'MERGE_CONFLICT' ? 'Merge conflict with' : 'The full test suite fails after merging into'} ${run.base}. Nothing was merged. Fix it on ${run.mergeBranch} and deliver again.`;

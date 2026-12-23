@@ -1,0 +1,9 @@
+# /etc/sudoers.d/cchan-server-action (#121): the runner (ubuntu) may start the root-owned helper with exactly these
+# arguments and nothing else; values go through stdin. Installed 0440 root:root by install.sh after `visudo -cf`.
+Cmnd_Alias CCHAN_SERVER_ACTION = /usr/local/sbin/cchan-server-action logs-companion, \
+                                 /usr/local/sbin/cchan-server-action logs-runner, \
+                                 /usr/local/sbin/cchan-server-action install-package, \
+                                 /usr/local/sbin/cchan-server-action add-repo, \
+                                 /usr/local/sbin/cchan-server-action add-project, \
+                                 /usr/local/sbin/cchan-server-action restart-runner
+ubuntu ALL=(root) NOPASSWD: CCHAN_SERVER_ACTION
