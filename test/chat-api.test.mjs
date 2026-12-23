@@ -11,7 +11,7 @@ import { startServer } from '../server.mjs';
 import { BootstrapStore } from '../src/store.mjs';
 import { ChatTokens, RATE, TOKEN_SHAPE } from '../src/chat-tokens.mjs';
 import { Connectors } from '../src/connectors.mjs';
-import { Conversations } from '../src/conversations.mjs';
+import { Conversations, CHAT_ROW, OPEN_REPLY_SQL } from '../src/conversations.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const ISSUER = 'https://synthetic.invalid';
@@ -360,4 +360,139 @@ test('bad requests from a shared address do not lock out valid tokens', async t 
   for (let index = 0; index < RATE.failuresPerSource * 2; index++) tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'proxy');
   assert.equal(tokens.authenticate('cc_chat_' + 'B'.repeat(43), 'proxy').refused, 'RATE_LIMITED', 'bad tokens are still held off');
   assert.equal(tokens.authenticate(token, 'proxy').companionId, owner, 'a valid token from the same address still works');
+});
+
+test('last=n starts at the newest n returnable messages; more and the cursor continue exactly, over 10,000 messages', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-last-')), store = new BootstrapStore(dir, ROOT);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const owner = randomUUID(); let clock = 1_700_000_000_000;
+  const conv = new Conversations({ store, now: () => clock++, flushMs: 1, runner: { turn: async () => ({ text: 'ok' }) } });
+  t.after(() => conv.shutdown());
+  const thread = conv.ongoingThread(owner), db = store.db;
+  assert.deepEqual(conv.clientRead(owner, 'now', { last: 5 }).messages, [], 'empty conversation');
+  const empty = conv.clientRead(owner, 0, { last: 5 }); assert.equal(empty.more, false); assert.equal(empty.messages.length, 0);
+  const insert = db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,created_at) VALUES(?,?,?,?,?)');
+  db.exec('BEGIN');
+  for (let index = 1; index <= 3; index++) insert.run(randomUUID(), thread, 'user', 'few' + index, clock++);
+  db.exec('COMMIT');
+  assert.deepEqual(conv.clientRead(owner, 0, { last: 10 }).messages.map(m => m.text), ['few1', 'few2', 'few3'], 'fewer than n');
+  db.exec('BEGIN');
+  for (let index = 4; index <= 10000; index++) {
+    insert.run(randomUUID(), thread, index % 7 === 0 ? 'peer' : index % 11 === 0 ? 'assistant' : 'user', index % 11 === 0 && index % 7 ? '' : 'm' + index, clock++);
+  }
+  db.exec('COMMIT');
+  const expected = db.prepare("SELECT text FROM conv_messages WHERE thread_id=? AND role IN ('user','assistant') AND text<>'' ORDER BY rowid DESC LIMIT 100").all(thread).map(r => r.text).reverse();
+  const started = process.hrtime.bigint();
+  const first = conv.clientRead(owner, 0, { last: 100 });
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 500, 'one read is fast');
+  const got = [...first.messages]; let page = first, guard = 0;
+  assert.equal(first.more, true); assert.equal(first.messages.length, 20);
+  while (page.more && guard++ < 20) { page = conv.clientRead(owner, page.cursor); got.push(...page.messages); }
+  assert.deepEqual(got.map(m => m.text), expected, 'exactly the newest 100, once each');
+  assert.equal(page.cursor, conv.clientRead(owner, 'now').cursor);
+  conv.clientSend(owner, 'k-new', 'newer');
+  assert.deepEqual(conv.clientRead(owner, page.cursor).messages.map(m => m.text), ['newer']);
+  assert.deepEqual(conv.clientRead(owner, 0, { last: 1 }).messages.map(m => m.text), ['newer']);
+});
+
+test('last=n: query plans use an index (no sort, no scan), blank rows are skipped, work does not grow with length', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-plan-')), store = new BootstrapStore(dir, ROOT);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const owner = randomUUID(); let clock = 1_700_000_000_000;
+  const conv = new Conversations({ store, now: () => clock++, flushMs: 1, runner: { turn: async () => ({ text: 'ok' }) } });
+  t.after(() => conv.shutdown());
+  const thread = conv.ongoingThread(owner), db = store.db;
+  const insert = db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,created_at) VALUES(?,?,?,?,?)');
+  const fill = (texts, blanks) => { db.exec('BEGIN'); for (let i = 0; i < texts; i++) insert.run(randomUUID(), thread, i % 2 ? 'assistant' : 'user', 'x' + i, clock++);
+    for (let i = 0; i < blanks; i++) insert.run(randomUUID(), thread, 'assistant', i % 2 ? '\n' : '', clock++); db.exec('COMMIT'); };
+  // Best of 5 rounds: a busy machine slows single rounds, but a scan makes every round slow.
+  const time = fn => { let best = Infinity; for (let round = 0; round < 5; round++) { const start = process.hrtime.bigint(); for (let i = 0; i < 20; i++) fn(); best = Math.min(best, Number(process.hrtime.bigint() - start) / 20e6); } return best; };
+  fill(50, 200);
+  const small = time(() => conv.clientRead(owner, 0, { last: 20 }));
+  // The plans of the four queries of one read.
+  const plans = {
+    latest: 'SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?',
+    open: OPEN_REPLY_SQL,
+    back: `SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid DESC LIMIT 50`,
+    forward: `SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid LIMIT ?`
+  };
+  for (const [name, sql] of Object.entries(plans)) {
+    const args = Array.from({ length: sql.split('?').length - 1 }, (_, i) => i === 0 ? thread : 1_000_000);
+    const detail = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(r => r.detail).join(' | ');
+    assert.ok(!/TEMP B-TREE/.test(detail), name + ' needs no temporary sort: ' + detail);
+    if (name === 'open') assert.ok(/SEARCH t USING INDEX conv_turns_live/.test(detail), 'open-reply lookup uses the open-turns index: ' + detail);
+    assert.ok(!/SCAN/.test(detail.replace(/SCAN (conv_messages|m|t) USING/g, 'USING')), name + ' does not scan: ' + detail);
+    assert.ok(!/SCAN (conv_messages|m)(?! USING)/.test(detail.replace(/SCAN (conv_messages|m) USING/g, 'USING')), name + ' does not scan the table: ' + detail);
+  }
+  // The open-reply lookup: one turn per assistant message, none open (idle) and one open; short vs long conversation.
+  const addTurns = from => { db.exec('BEGIN'); for (const row of db.prepare("SELECT id, rowid AS r FROM conv_messages WHERE thread_id=? AND role='assistant' AND rowid>?").all(thread, from))
+    db.prepare("INSERT INTO conv_turns VALUES(?,?,?,?,?,'complete',NULL,1,1)").run(thread, 'rq' + row.r, owner, row.id, row.id); db.exec('COMMIT'); };
+  addTurns(0);
+  const openCost = () => { const q = db.prepare(OPEN_REPLY_SQL); return time(() => { for (let i = 0; i < 50; i++) q.get(thread, 0); }); };
+  const idleSmall = openCost();
+  // Many more messages, then thousands of blank rows (also newline-only) at the end.
+  fill(12000, 8000);
+  addTurns(250);
+  const idleLarge = openCost();
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM conv_turns').get().n > 5000, true);
+  assert.ok(idleLarge < Math.max(idleSmall * 5, 25), `idle open-reply lookup does not grow: ${idleSmall.toFixed(3)} ms -> ${idleLarge.toFixed(3)} ms`);
+  // One open reply in the long conversation: found at once, and the cursor never passes it.
+  const lastReply = db.prepare("SELECT id, rowid AS r FROM conv_messages WHERE thread_id=? AND role='assistant' AND rowid>250 AND text<>'' ORDER BY rowid DESC LIMIT 1").get(thread);
+  db.prepare("UPDATE conv_turns SET state='running' WHERE assistant_message_id=?").run(lastReply.id);
+  assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, lastReply.r);
+  assert.ok(openCost() < Math.max(idleSmall * 5, 25), 'open reply: still no growth');
+  assert.ok(Number(conv.clientRead(owner, 'now').cursor.split('-')[1]) < lastReply.r, 'cursor stays before the open reply');
+  // Every way out of the open state removes the turn from the index (the lookup sees nothing).
+  for (const state of ['complete', 'error', 'cancelled', 'merged']) {
+    db.prepare("UPDATE conv_turns SET state=? WHERE assistant_message_id=?").run(state, lastReply.id);
+    assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, null, state);
+    db.prepare("UPDATE conv_turns SET state='queued' WHERE assistant_message_id=?").run(lastReply.id);
+    assert.equal(db.prepare(OPEN_REPLY_SQL).get(thread, 0).r, lastReply.r, 'queued is open');
+  }
+  db.prepare("UPDATE conv_turns SET state='complete' WHERE assistant_message_id=?").run(lastReply.id);
+  const large = time(() => conv.clientRead(owner, 0, { last: 20 }));
+  const page = conv.clientRead(owner, 0, { last: 20 });
+  assert.equal(page.messages.length, 20); assert.equal(page.more, false, 'blank tail: nothing left to fetch');
+  assert.equal(page.cursor, conv.clientRead(owner, 'now').cursor);
+  assert.ok(large < Math.max(small * 5, 20), `time does not grow with length: ${small.toFixed(2)} ms -> ${large.toFixed(2)} ms`);
+  // Text rows followed by thousands of blank rows: one read from the start passes them all.
+  const read = conv.clientRead(owner, 0, { last: 100 });
+  let got = read.messages.length, step = read, reads = 1;
+  while (step.more && reads < 10) { step = conv.clientRead(owner, step.cursor); got += step.messages.length; reads++; }
+  assert.equal(got, 100); assert.ok(reads <= 6);
+  // A long blank tail after a few text messages: one read from the start passes all of it (no 429 from many reads).
+  db.exec('DELETE FROM conv_messages WHERE rowid>50'); fill(0, 7950);
+  const tail = conv.clientRead(owner, 0, { last: 20 });
+  assert.equal(tail.more, false); assert.equal(tail.messages.length, 20);
+  assert.equal(tail.cursor, conv.clientRead(owner, 'now').cursor);
+  let walk = conv.clientRead(owner, 0), walked = 1;
+  while (walk.more && walked < 10) { walk = conv.clientRead(owner, walk.cursor); walked++; }
+  assert.equal(walk.more, false); assert.equal(walked, 3, '50 messages, 20 per read, blank tail passed in the last read');
+});
+
+test('last=n holds back a running reply and the cursor stays before it', async t => {
+  let event, release; const gate = new Promise(resolve => { release = resolve; });
+  const { conv, owner } = bareConversations(t, { texting: true }, async (_id, input) => { event = input.onEvent; await gate; return { text: 'Done reply.' }; });
+  const threadId = conv.ongoingThread(owner);
+  await conv.handle(owner, { action: 'submit', requestId: 'r-1', threadId, text: 'hi' });
+  try {
+    await tick(30); event({ type: 'delta', text: 'half writt' }); await tick(30);
+    const read = conv.clientRead(owner, 0, { last: 5 });
+    assert.deepEqual(read.messages.map(m => m.text), ['hi']);
+    assert.equal(read.cursor, conv.clientRead(owner, 0).cursor);
+  } finally { release(); }
+});
+
+test('?last= is validated over HTTP and works with the documented format', async t => {
+  const { app } = await boot(t);
+  const { token } = await mint(app);
+  for (const query of ['last=0', 'last=101', 'last=-1', 'last=1.5', 'last=abc', 'last=', 'last=05', 'last=1&last=2', 'last=5&after=0', 'last=5&after=now', 'last=5&x=1'])
+    assert.equal((await chat(app, '/api/chat/messages?' + query, { token })).status, 400, query);
+  for (const query of ['last=1', 'last=100']) {
+    const answer = await chat(app, '/api/chat/messages?' + query, { token });
+    assert.equal(answer.status, 200, query); assert.equal(parseRead(answer.text).messages.length, 0);
+  }
+  await chat(app, '/api/chat/send', { method: 'POST', token, key: 'a1', body: 'one' });
+  const answer = parseRead((await chat(app, '/api/chat/messages?last=1', { token })).text);
+  assert.deepEqual(answer.messages.map(m => m.text), ['one']);
 });
