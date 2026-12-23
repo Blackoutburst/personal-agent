@@ -1,12 +1,13 @@
 // The chat client API (#118, docs/CHAT-API.md): two plain-text requests for small native clients.
 //   POST /api/chat/send      body = the message text; header Idempotency-Key = the retry key
-//   GET  /api/chat/messages  ?after=<cursor>|0|now
+//   GET  /api/chat/messages  ?after=<cursor>|0|now, or ?last=<1..100> (the newest n messages)
 // Authenticated only by a chat token (src/chat-tokens.mjs) in the Authorization header. This module never reads cookies,
 // never takes a companion or thread id from the request, and reaches nothing but the owner's main conversation.
 // Responses are text/plain lines with length-prefixed message bodies, easy to parse without a JSON library.
 import { ConversationError } from './conversations.mjs';
 
 const KEY = /^[A-Za-z0-9._-]{1,64}$/, AFTER = /^(0|now|[0-9a-f]{8}-(0|[1-9][0-9]{0,15}))$/;
+const LAST = /^(?:[1-9][0-9]?|100)$/;
 export const BODY_LIMIT = 40000;
 const ERRORS = { UNAUTHORIZED: 401, RATE_LIMITED: 429, BAD_REQUEST: 400, TOO_LARGE: 413, UNSUPPORTED_MEDIA_TYPE: 415, TIMEOUT: 408,
   METHOD_NOT_ALLOWED: 405, NOT_FOUND: 404, CONFLICT: 409, BUSY: 409, UNAVAILABLE: 503 };
@@ -66,9 +67,11 @@ export function createChatApi({ tokens, conversations }) {
         return { status: 200, text: `ok\nduplicate ${sent.duplicate ? 1 : 0}\nid ${sent.id}\n` };
       }
       const query = new URLSearchParams(request.url.split('?')[1] ?? '');
-      const after = query.get('after') ?? '0';
-      if ([...query.keys()].some(name => name !== 'after') || query.getAll('after').length > 1 || !AFTER.test(after)) return fail('BAD_REQUEST', { close: false });
-      const read = conversations.clientRead(companionId, after);
+      const after = query.get('after') ?? '0', lastText = query.get('last');
+      const bad = [...query.keys()].some(name => name !== 'after' && name !== 'last') || query.getAll('after').length > 1 || query.getAll('last').length > 1
+        || (lastText !== null && (query.has('after') || !LAST.test(lastText))) || !AFTER.test(after);
+      if (bad) return fail('BAD_REQUEST', { close: false });
+      const read = conversations.clientRead(companionId, after, lastText === null ? {} : { last: Number(lastText) });
       let text = `ok\ncursor ${read.cursor}\nmore ${read.more ? 1 : 0}\ncount ${read.messages.length}\n`;
       for (const message of read.messages) text += `msg ${message.id} ${message.sender} ${message.at} ${Buffer.byteLength(message.text)} ${message.cut ? 1 : 0}\n${message.text}\n`;
       return { status: 200, text };

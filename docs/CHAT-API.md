@@ -64,6 +64,28 @@ The companion's reply is not in this response: it arrives later and is read with
 `after` is `0` (from the start), a cursor from an earlier response, or `now` (no messages, only the current cursor, to
 start a client at the present). Any other parameter is refused.
 
+**Starting at the end: `GET /api/chat/messages?last=<n>`**, with `n` a whole number from 1 to 100 (no sign, no leading
+zero). It answers the newest `n` messages that would really be returned (messages without text are left out and do not
+count), oldest first, in the format below. If they do not fit in one answer (20 messages or about 32 KB), `more` is `1`:
+continue with `after=<cursor>` until `more` is `0`. You then have exactly those `n` messages and later only newer ones, none
+missing, none twice. If the conversation has fewer than `n`, you get all of them. `last` together with `after`, a repeated
+`last`, or any other value answers `400 BAD_REQUEST`. A reply still being written is held back as below, and the cursor stays
+before it. Use it for the first read of a client instead of `after=0`, which pages through the whole history (20 per request).
+The work of the request does not grow with the length of the conversation: the server reads from the end through indexes
+(created when the service starts, and kept up to date) and never sorts or scans the whole history. This includes the check
+for a reply still being written, which looks only at the replies that are open (a small index of its own). Measured on
+conversations of 1,000, 10,000 and 50,000 messages, one read took well under a millisecond of database time at every
+size. The first start after an update builds the indexes once (seconds on 100,000 messages); later starts take no time. Messages without text
+(empty or only spaces, tabs and line breaks) are skipped by the index, however many there are in a row, and the cursor
+passes them in the same answer. The server looks at no more than 1000 candidate messages to find the start: if a very odd
+conversation needs more (for example many messages made only of other whitespace), you get fewer than `n` messages, never
+an error, and `more` and the cursor still lead to everything newer.
+
+```
+GET /personal-agent-preview/api/chat/messages?last=2 HTTP/1.1
+```
+answers like the example below (`count 2`, the two newest messages, `more 0`).
+
 A cursor is an opaque token of the form `xxxxxxxx-n` (8 hex digits, a dash, a number). Store it as text and send it back
 unchanged. It belongs to one main conversation: if the owner deletes the main chat, a new conversation starts, and an old
 cursor is recognised as belonging to the old one, so the next read starts from the beginning of the new conversation

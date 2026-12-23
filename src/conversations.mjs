@@ -78,6 +78,18 @@ const ERROR_MESSAGES = {
   BUSY: 'Wait for the current reply to finish or stop it first.'
 };
 
+// #133: rows the chat client can ever get: the owner's and the companion's messages with some text (blank = only
+// space, tab, newline, ...). The partial index conv_messages_chat holds only these, so reading from the end never walks
+// blank rows. The query text must match this expression exactly for SQLite to use the index.
+// #133 r3: the same for turns. conv_turns_live holds only the turns still queued or running (a turn leaves it when its state
+// changes to anything else), so the open-reply lookup of every read costs the same however many turns a conversation has.
+// The state list in OPEN_TURN must match the index predicate exactly.
+export const OPEN_TURN = "t.state IN ('queued','running')";
+export const OPEN_REPLY_SQL = `SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
+        WHERE t.thread_id=? AND m.role='assistant' AND ${OPEN_TURN} AND m.created_at>?`;
+export const CHAT_ROW = "role IN ('user','assistant') AND trim(text, char(9,10,11,12,13,32))<>''";
+const CHAT_WALK_ROWS = 1000;   // most rows examined to find the start for last=<n>
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS conv_threads(id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, title TEXT NOT NULL,
   provider_session TEXT, last_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -85,6 +97,8 @@ CREATE INDEX IF NOT EXISTS conv_threads_owner ON conv_threads(companion_id, upda
 CREATE TABLE IF NOT EXISTS conv_messages(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
   text TEXT NOT NULL, request_id TEXT, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS conv_messages_thread ON conv_messages(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS conv_messages_rows ON conv_messages(thread_id);
+CREATE INDEX IF NOT EXISTS conv_messages_chat ON conv_messages(thread_id) WHERE ${CHAT_ROW};
 CREATE TABLE IF NOT EXISTS conv_events(thread_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(thread_id, seq));
 CREATE TABLE IF NOT EXISTS conv_requests(companion_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
   result TEXT NOT NULL, PRIMARY KEY(companion_id, request_id));
@@ -92,6 +106,7 @@ CREATE TABLE IF NOT EXISTS conv_turns(thread_id TEXT NOT NULL, request_id TEXT N
   user_message_id TEXT NOT NULL, assistant_message_id TEXT, state TEXT NOT NULL, error TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(thread_id, request_id));
 CREATE INDEX IF NOT EXISTS conv_turns_open ON conv_turns(state);
+CREATE INDEX IF NOT EXISTS conv_turns_live ON conv_turns(thread_id) WHERE state IN ('queued','running');
 CREATE TABLE IF NOT EXISTS conv_ongoing(companion_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS conv_wakes(companion_id TEXT NOT NULL, id TEXT NOT NULL,
   request_id TEXT NOT NULL, thread_id TEXT NOT NULL, kind TEXT NOT NULL, prompt TEXT NOT NULL,
@@ -558,27 +573,46 @@ export class Conversations {
   // A reply is saved while it is still being written and updated in place: the cursor never moves past a reply whose turn
   // is still running (nor past anything after it), so the finished text is delivered. A turn that ends in any state
   // (complete, error, cancelled) releases it; one that has run longer than `holdMs` is released too.
-  clientRead(companionId, after, { maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
+  clientRead(companionId, after, { last = 0, maxMessages = 20, maxBytes = 32768, messageBytes = 8000, holdMs = 30 * 60_000 } = {}) {
     const threadId = this.ongoingThread(companionId), prefix = threadId.slice(0, 8);
     const match = /^([0-9a-f]{8})-(0|[1-9][0-9]{0,15})$/.exec(String(after));
-    const from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
+    let from = after === 'now' ? 'now' : match && match[1] === prefix ? Number(match[2]) : 0;
     const cursorOf = row => `${prefix}-${row}`;
+    const bodyOf = row => {
+      const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
+      const text = clientText(full, LIMITS.assistantChars, messageBytes);
+      return { text, full, body: text.trim() ? text : '' };
+    };
     return this.#tx(() => {
       const now = this.#now();
       const latest = this.#db.prepare('SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?').get(threadId).r;
-      const open = this.#db.prepare(`SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
-        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`).get(threadId, now - holdMs).r;
+      const open = this.#db.prepare(OPEN_REPLY_SQL).get(threadId, now - holdMs).r;
       const stop = open ?? latest + 1;   // first row that may still change
+      if (last) {
+        // Start just before the newest `last` messages that would really be returned: walk back from the first row that may
+        // still change, a small batch at a time, so nothing grows with the length of the conversation.
+        let below = stop, found = 0, seen = 0; from = 0;
+        const back = this.#db.prepare(`SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid DESC LIMIT 50`);
+        scan: for (;;) {
+          const batch = back.all(threadId, below);
+          for (const row of batch) {
+            below = row.r; seen++;
+            if (bodyOf(row).body && ++found === last) { from = row.r - 1; break scan; }
+            // Cap: the client then gets fewer than `last` messages, starting here (never an error, nothing is skipped after it).
+            if (seen >= CHAT_WALK_ROWS) { from = row.r - 1; break scan; }
+          }
+          if (batch.length < 50) break;
+        }
+      }
       if (from === 'now') return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
       if (from > latest) return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
-      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
+      // Only rows with text are read; the cursor still passes the blank rows (see the end of this method).
+      const rows = this.#db.prepare(`SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid LIMIT ?`)
         .all(threadId, from, stop, maxMessages * 3 + 1);
       const messages = []; let used = 0, cursor = from, more = false;
       for (const [index, row] of rows.entries()) {
-        const full = row.role === 'assistant' ? stripFeelingTags(row.text).text : row.text;
-        const text = clientText(full, LIMITS.assistantChars, messageBytes);
+        const { text, full, body } = bodyOf(row);
         const cut = text.length < clientText(full, LIMITS.assistantChars, LIMITS.assistantBytes).length;
-        const body = text.trim() ? text : '';
         if (body && messages.length && (messages.length >= maxMessages || used + Buffer.byteLength(body) > maxBytes)) { more = true; break; }
         if (index === rows.length - 1 && rows.length > maxMessages * 3) { more = true; break; }
         cursor = row.r;
