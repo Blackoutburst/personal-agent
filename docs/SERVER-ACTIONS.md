@@ -113,8 +113,11 @@ The Ops app shows the last 50 of each in one list by time, under "Actions serveu
 yet). `agents_status` shows C-chan the last five of each. The helper also writes to syslog on its own:
 `journalctl -t cchan-server-action`.
 
-Off, at once and for all tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
-The helper checks it itself, so it also holds against the runner.
+Off, for all tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
+The helper checks it itself, so it also holds against the runner. An install that is already running stops at its last look,
+right before `apt-get install` (after the simulation); once `apt-get install` has started, the switch cannot stop it. The
+package switch below works the same way. If the helper cannot look a switch up for any reason other than "file not found", it
+answers `SWITCH_UNREADABLE` and does nothing.
 
 Off for package installs only: `sudo touch /etc/cchan-server-actions.no-packages` (on again: remove the file).
 `server_install_package` then answers `NO_PACKAGES`; the other tools work. The helper checks this too, and running the installer
@@ -135,6 +138,7 @@ sudo touch /etc/cchan-server-actions.no-packages  # first, if package installs a
 sudo sh ops/server-actions/install.sh
 sudo -l | grep cchan-server-action                # the seven allowed lines
 echo 'not valid;' | sudo -n /usr/local/sbin/cchan-server-action install-package    # {"ok": false, "code": "INVALID", ...}
+                                                  # with the package switch on, the answer is "NO_PACKAGES" instead
 sudo -n /usr/local/sbin/cchan-server-action logs-runner | tail -3
 ```
 
@@ -143,7 +147,10 @@ after a merge that changes `ops/server-actions/`; the deploy does not do or anno
 
 ## Check on the server (needs root, not covered by the tests)
 
-The tests use fake `systemd-run`, `apt-get` and `systemctl`. After the install, once: ask C-chan for a small package that is not
+The tests use fake `systemd-run`, `apt-get` and `systemctl`. With the package switch on (`/etc/cchan-server-actions.no-packages`),
+skip the live install check below: the helper refuses every install, so there is nothing to watch. Instead check once that
+`echo 'jq' | sudo -n /usr/local/sbin/cchan-server-action install-package` answers `NO_PACKAGES`. Without the switch, after the
+install, once: ask C-chan for a small package that is not
 installed yet, run `sudo systemctl restart cchan-agent-runner` while it installs, and check that Ops shows the install as done and
 `dpkg --audit` prints nothing.
 

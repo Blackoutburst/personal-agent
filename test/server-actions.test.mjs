@@ -149,7 +149,7 @@ test('helper: the fixed command lines of the logs, the repo, the project and the
 
 test('helper: the off switch stops every action, also with a dangling link', t => {
   const { bin, run } = bench(t);
-  symlinkSync('/nowhere', join(bin, 'off'));
+  mkdirSync(join(bin, 'off-switch')); symlinkSync('/nowhere', join(bin, 'off-switch', 'off'));
   for (const verb of ['logs-companion', 'logs-runner', 'install-package', 'add-repo', 'add-project', 'restart-runner', 'restart-companion']) {
     const r = run([verb], 'jq\n'); assert.equal(r.json.code, 'OFF'); assert.deepEqual(r.calls, []);
   }
@@ -157,12 +157,39 @@ test('helper: the off switch stops every action, also with a dangling link', t =
 
 test('helper: with package installs switched off nothing is installed, not by a unit that was started before either; the rest works', t => {
   const { bin, run } = bench(t);
-  symlinkSync('/nowhere', join(bin, 'no-packages'));
+  mkdirSync(join(bin, 'packages')); symlinkSync('/nowhere', join(bin, 'packages', 'no-packages'));
   for (const args of [['install-package'], ['package-unit', 'jq', JOB]]) {
     const r = run(args, `jq\n${JOB}\n`); assert.equal(r.json.code, 'NO_PACKAGES'); assert.equal(r.status, 2); assert.deepEqual(r.calls, []);
   }
   assert.equal(JSON.parse(readFileSync(join(bin, 'result', 'package.json'), 'utf8')).code, 'NO_PACKAGES', 'the unit leaves its refusal as the result');
   const logs = run(['logs-runner']); assert.equal(logs.status, 0); assert.equal(logs.calls[0][0], 'journalctl');
+});
+
+// A switch that cannot be looked up for any reason but "not found" refuses, for both switches (the tests run as an ordinary account).
+test('helper: a switch that cannot be looked up refuses', { skip: process.getuid() === 0 }, t => {
+  for (const [folder, verbs] of [['off-switch', ['logs-runner', 'install-package']], ['packages', ['install-package', 'package-unit']]]) {
+    const { bin, run } = bench(t); mkdirSync(join(bin, 'packages')); mkdirSync(join(bin, 'off-switch'));
+    chmodSync(join(bin, folder), 0o600);
+    try {
+      for (const verb of verbs) {
+        const r = run(verb === 'package-unit' ? [verb, 'jq', JOB] : [verb], `jq\n${JOB}\n`);
+        assert.equal(r.json.code, 'SWITCH_UNREADABLE', `${folder} ${verb}`); assert.equal(r.status, 2); assert.deepEqual(r.calls, []);
+      }
+    } finally { chmodSync(join(bin, folder), 0o755); }
+  }
+});
+
+// A switch set while apt simulates stops the real install: the second look comes right before it.
+test('helper: a switch set during the simulation stops the real install', t => {
+  for (const [path, code] of [[join('off-switch', 'off'), 'OFF'], [join('packages', 'no-packages'), 'NO_PACKAGES']]) {
+    const { bin, install } = bench(t, { 'apt-get.out': NEW });
+    mkdirSync(join(bin, 'packages')); mkdirSync(join(bin, 'off-switch'));
+    const fake = readFileSync(join(bin, 'apt-get'), 'utf8').replace("p=d+", `if '--simulate' in sys.argv: open(d+'/${path}','w').close()\np=d+`);
+    writeFileSync(join(bin, 'apt-get'), fake);
+    const r = install('jq');
+    assert.equal(r.json.code, code); assert.equal(r.status, 2);
+    assert.equal(r.calls.filter(call => call[0] === 'apt-get').length, 1, `${code}: only the simulation ran`);
+  }
 });
 
 const NEW = 'Inst libjq1 (1.6-2 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])\nInst jq (1.6-2 Ubuntu:22.04/jammy [amd64])\nConf jq (1.6-2 Ubuntu:22.04/jammy [amd64])\n';

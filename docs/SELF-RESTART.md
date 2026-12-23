@@ -146,6 +146,8 @@ command or, as from a terminal, also the `systemctl` it started. The command end
 - Several signals during the check count as one: the first decides how the command ends.
 - A signal that was ignored when the command started (`nohup sudo cchan-companion-restart restore`) stays ignored; the restore goes on
   when the terminal closes.
+- A restore that is **suspended** (Ctrl-Z) during a countdown holds the lock: the new process of the unit waits behind it, so no rollback runs, however late it gets, until `fg`
+  continues the restore or it is killed. Do not leave it suspended.
 - If the unit could not be started, the command says so at the start: nothing finishes the restore then if it is cut off. Leave it running, or run the same command again.
 
 This works because the command never stops the unit, it only restarts it: the new process of the unit waits until the command has ended, however
@@ -193,7 +195,8 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
 - After 30 minutes without an end (a disk that stays full) the runner's log says `UNCONFIRMED`; the guard goes on and the owner is still told.
 - If the arming process is killed in the instant between taking the release lock and noting it, the lock stays: see `RELEASE_RUNNING` above.
   The same holds for a restore by hand without a restart in progress that is killed without a chance to tidy up (`kill -9`, power loss) between taking
-  the lock and noting the restore, which is as long as the space check takes. A countdown goes on also after `kill -9`.
+  the lock and noting the restore, which is as long as the space check takes. A countdown goes on also after `kill -9`, but if a child of the restore (for example the
+  space check) still hangs on the disk, only when that child ends: the lock is held as long as any process has it open.
   Ctrl-C, a closed terminal and a plain `kill` leave the lock only if the restore could not be noted at all (the read-only disk above).
 - Discord messages are read afterwards up to 100 per outage. If the companion went down by itself, without a restart of hers, a restore by
   hand only reads those from the moment of the restore.
