@@ -32,6 +32,28 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
     the kernel/cgroup/clock protections.
   - Network: allowed (GitHub, npm, the model API).
 
+## Adding a repo
+
+1. As root, write `/var/lib/cchan-agents/repos.json` with ALL repos (the file may not exist yet; once it exists it
+   replaces the built-in list completely, so leaving out `personal-agent` or `agent-board` removes them):
+   ```json
+   {
+     "personal-agent": "https://github.com/Blackoutburst/personal-agent.git",
+     "agent-board": "https://github.com/Blackoutburst/agent-board.git",
+     "uhcos": "https://github.com/Blackoutburst/uhcos.git"
+   }
+   ```
+   Public HTTPS URLs only; the sandbox holds no credentials.
+2. Clone it: `sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs sync --repo uhcos` (creates `repos/uhcos.git`; a work launch would also do it).
+3. Install the repo's build tools for everyone, as root, since the sandbox user has no sudo and a read-only system. For
+   uhcos (network branch): `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
+   (the reason for each package is in [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos"). QEMU runs inside the sandbox
+   (no KVM needed: it runs under TCG, slower); `make all` itself does not start it.
+   uhcos also needs the separate `unholyc` tool on the sandbox PATH. The sandbox hides `/home` and `/opt`, so install it
+   system-wide, not under a home directory: the steps are in AGENT-RUNNER.md, step 5.
+4. Set its merge target in the runner config (`config.merge.repos.uhcos`): see
+   [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos".
+
 ## How to run something in it
 
 Always go through systemd. The Unix permissions alone are not the boundary: `/home/ubuntu` is traversable (0711),
