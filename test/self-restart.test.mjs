@@ -85,6 +85,8 @@ let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',async
   const code=/code: (\\S+)/.exec(prompt)[1];
   for(const value of ['wrong',code]){say(3,'tools/call',{name:'confirm_restart',arguments:{code:value}});answers.push((await next()).result.content[0].text);}
   child.stdin.end();}
+ const own=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.server;
+ if(prompt.startsWith('restart yourself')){const r=await fetch(own.env.COMPANION_SERVER_ACTIONS_URL,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+own.env.COMPANION_SERVER_ACTIONS_TOKEN},body:JSON.stringify({action:'restartCompanion',input:{requestId:'r'}})});answers.push(r.status);}
  fs.appendFileSync(path.join(home,'calls.jsonl'),JSON.stringify({args,prompt,answers,env:server&&server.env})+'\\n');
  console.log(JSON.stringify({type:'system',subtype:'init',session_id:'s1'}));console.log(JSON.stringify({type:'result',is_error:false,result:'ok',session_id:'s1'}));
 });`;
@@ -129,8 +131,16 @@ test('through the real server: the confirmation comes first, by the tool only; t
   assert.equal(app.store.db.prepare("SELECT count(*) AS n FROM conv_messages WHERE text LIKE 'I restarted and checked%'").get().n, 1);
   assert.equal(app.store.db.prepare('SELECT count(*) AS n FROM conv_messages WHERE text LIKE ?').get(`%${CODE}%`).n, 0);
 
-  // The real request path arms the hold in the running process.
-  const actions = calls().at(-1).args[calls().at(-1).args.indexOf('--mcp-config') + 1]; assert.ok(JSON.parse(actions).mcpServers.server, 'an owner chat has the server tools');
+  // The request itself, from her own turn through the server: from then on this process holds new messages, until the end.
+  const before = records.length, submit = (requestId, text) => post('/api/conversation', { action: 'submit', requestId, threadId, text });
+  const stateOf = id => app.store.db.prepare('SELECT state FROM conv_turns WHERE request_id=?').get(id).state;
+  files.put('status.json', { id: ID, state: 'armed', at: 6 });
+  let holds = 0; const hold = app.conversations.hold; app.conversations.hold = function () { holds++; return hold.call(this); };
+  await submit('m2', 'restart yourself'); await until(() => stateOf('m2') === 'complete');
+  assert.deepEqual(calls().at(-1).answers, [200]); assert.equal(records.length, before + 1); assert.equal(records.at(-1).action, 'restartCompanion');
+  assert.equal(holds, 1, 'the request alone starts the hold');
+  await submit('m3', 'sent after the request'); assert.equal(stateOf('m3'), 'queued'); assert.equal(calls().length, 3);
+  files.put('status.json', { id: ID, state: 'refused', reason: 'TURN_RUNNING', at: 7 }); await until(() => stateOf('m3') === 'complete');
 });
 
 test('both halves: the real guard program, a fake systemctl, and the companion part confirm, or go back by hand', async t => {
