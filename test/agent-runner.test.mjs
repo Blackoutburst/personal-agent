@@ -753,3 +753,12 @@ test('agents_status (#127) returns the projects the watch cannot read', async ()
   const status = await api('GET', '/status', {});
   assert.deepEqual(status.body.board.unreadableProjects.map(u => [u.projectId, u.reason]), [['B', 'BOARD_REFUSED: no access']]);
 });
+
+test('with the login relay on, every run gets the relay address and a placeholder; off by default (#129)', async t => {
+  for (const loginRelay of [undefined, true]) {
+    const { r, children } = runner(t, { loginRelay });
+    launch(r); await until(() => children.length === 1);
+    assert.equal(children[0].spec.env.ANTHROPIC_BASE_URL, loginRelay ? 'http://127.0.0.1:879' : undefined);
+    children[0].exit(0);
+  }
+});

@@ -63,6 +63,8 @@ const manager = new Manager({ file: managerFile, projects: config.projects, log,
 // Merge (#85): config.merge turns the merge step on; it needs `origin` (the push target, e.g. https://github.com/Blackoutburst/personal-agent.git). Defaults: Blackoutburst's configured git identity, `node --test`.
 const runner = new AgentRunner({ file: stateFile, ops: new SandboxOps(), log, limits: config.limits ?? {}, roster, manager,
   merge: config.merge && typeof config.merge === 'object' ? config.merge : null,
+  // Login relay (#129, docs/AGENT-REACH.md): off unless config.loginRelay is true.
+  loginRelay: config.loginRelay === true,
   // Desktop release after a merge (#90, docs/MANAGER.md): off unless config.release.desktop is true.
   release: config.release?.desktop === true ? { dataDir: join(HOME, 'personal-agent-data'), ...config.release } : null,
   // Server deploy after a merge (#100, docs/MANAGER.md): off unless config.deploy.server is true. selfCommit: the release
@@ -114,7 +116,7 @@ mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 if (existsSync(socket)) rmSync(socket);
 server.listen(socket, async () => {
   chmodSync(socket, 0o600);
-  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}`);
+  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}`);
   await runner.recover();
   await poll();
 });

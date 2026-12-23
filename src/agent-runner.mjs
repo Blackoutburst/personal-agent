@@ -167,7 +167,7 @@ export function reviewPrompt(run, ticket) {
 }
 
 export class AgentRunner extends EventEmitter {
-  #file; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
+  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
   // file: JSON state file. ops: sandbox operations (see SandboxOps). reporter: Board hooks (see BoardReporter).
   // roster: C-chan's agent roster (#73); with it, every launch must name an active roster agent and follows its policy.
@@ -178,10 +178,11 @@ export class AgentRunner extends EventEmitter {
   // deploy (#100): { server: true, stateFile, selfCommit, repo, releaseRoot, dataDir, releaseTool, ... } deploys main to the
   // server after a merge and restarts what changed (see src/server-deploy.mjs). Anything but server: true leaves it off.
   // manager: manager mode (#76); it reads the weekly usage from the runs' rate events and refuses Opus/Fable above budget.
-  constructor({ file, ops, reporter, roster = null, manager = null, merge = null, release = null, deploy = null, limits = {}, log = () => {}, now = Date.now }) {
+  constructor({ file, ops, reporter, roster = null, manager = null, merge = null, release = null, deploy = null, loginRelay = false, limits = {}, log = () => {}, now = Date.now }) {
     super();
     this.#file = file; this.#ops = ops; this.#reporter = reporter; this.#roster = roster; this.#manager = manager; this.#merge = merge; this.#limits = normalizeLimits(limits);
     this.#release = release && typeof release === 'object' && release.desktop === true ? release : null;
+    this.#loginRelay = loginRelay === true; // #129
     this.#deploy = deploy && typeof deploy === 'object' && deploy.server === true && typeof deploy.stateFile === 'string' ? deploy : null;
     this.#log = log; this.#now = now;
     this.#state = this.#load();
@@ -520,7 +521,7 @@ export class AgentRunner extends EventEmitter {
     }
 
     const { provider } = resolveModel(run.provider, run.modelAlias);
-    const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false });
+    const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false, loginRelay: this.#loginRelay });
     const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec });
     this.#children.set(run.id, child);
     this.#set(run, { state: run.stopReason ? 'stopping' : 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
