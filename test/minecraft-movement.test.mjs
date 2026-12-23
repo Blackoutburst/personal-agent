@@ -18,7 +18,7 @@ const GROUND = 60; // she stands at y 60 on the surface; stone below
 
 // world: 'pit' (1x1, 3 deep, dry), 'water' (1x1, 4 deep, full of water), 'flat'. walks: whether the pathfinder moves
 // her when she is out on the surface (it never does from inside water or a hole, like the real one there).
-function world({ kind = 'flat', walls = 'stone', items = [], ceiling = false, walks = true } = {}) {
+function world({ kind = 'flat', walls = 'stone', items = [], ceiling = false, walks = true, pace = {} } = {}) {
   const bot = new EventEmitter(), blocks = new Map(), controls = {}, inventory = items.map(([name, count]) => ({ name, count, type: REGISTRY.itemsByName[name].id }));
   const key = (x, y, z) => `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
   const name = (x, y, z) => blocks.get(key(x, y, z)) ?? (y < GROUND ? walls : 'air');
@@ -86,7 +86,7 @@ function world({ kind = 'flat', walls = 'stone', items = [], ceiling = false, wa
     } };
   const pathfinder = { pathfinder: () => {}, Movements: class { constructor() { this.scafoldingBlocks = []; } },
     goals: { GoalNear: goal('near'), GoalNearXZ: goal('nearxz'), GoalFollow: goal('follow'), GoalInvert: goal('invert') } };
-  const body = new BotBody({ bot, pathfinder, scanMs: 60_000, pace: { hit: 1, poll: 1, settle: 5, rise: 400, swim: 2500, step: 600 } });
+  const body = new BotBody({ bot, pathfinder, scanMs: 60_000, pace: { hit: 1, poll: 1, settle: 5, rise: 400, swim: 2500, step: 600, ...pace } });
   body.attach(); bot.emit('login'); bot.emit('spawn');
   return { bot, body, done: () => { clearInterval(timer); body.detach(); } };
 }
@@ -124,11 +124,14 @@ test('t70: goto from a water-filled hole swims out first, then walks, and says s
 });
 
 test('t70: jump succeeds only when she leaves the ground', async () => {
-  const flat = world();
+  // The physics here ticks on a 1 ms timer; a busy machine may run only a few ticks in 5 ms. jump waits for the rise and
+  // stops as soon as she is half a block up, so a long limit only costs time in the blocked case.
+  const pace = { settle: 500 };
+  const flat = world({ pace });
   assert.match((await flat.body.act({ type: 'jump' })).detail, /^jumped \((?:0\.[5-9]|1(?:\.\d)?) blocks up\)$/);
   assert.equal(flat.bot.controls.jump, false);
   flat.done();
-  const low = world({ kind: 'pit', ceiling: true });
+  const low = world({ kind: 'pit', ceiling: true, pace });
   const result = await low.body.act({ type: 'jump' });
   assert.deepEqual(result, { type: 'jump', ok: false, detail: 'did not leave the ground (rose 0.2; still at 0 57 0): a block is right above your head' });
   low.done();

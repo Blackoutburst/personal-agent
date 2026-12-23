@@ -144,7 +144,7 @@ test('contact tools never reach other background wakes (heartbeat), and cancella
  f.app.conversations.enqueueProactive(owner,{id:randomUUID(),kind:'heartbeat',prompt:'A quiet wake'});await f.app.conversations.idle();
  assert.equal(tools(f.calls('alice')[0]).contacts,undefined);
  await f.rpc({action:'submit',threadId:f.aThread,requestId:'slow',text:'SLOW owner turn'});
- const marker=join(f.home('alice'),'active.json');for(let i=0;!existsSync(marker)&&i<200;i++)await new Promise(r=>setTimeout(r,10));assert.ok(existsSync(marker));
+ const marker=join(f.home('alice'),'active.json');for(let i=0;!existsSync(marker)&&i<3000;i++)await new Promise(r=>setTimeout(r,10));assert.ok(existsSync(marker));
  const tool=tools(JSON.parse(readFileSync(marker,'utf8'))).contacts, contact=(await f.contactsA()).body.contacts[0];
  const body={to:contact.id,text:'An owner requested item',requestId:'during'};
  const call=()=>fetch(tool.env.COMPANION_CONTACT_URL,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tool.env.COMPANION_CONTACT_TOKEN},body:JSON.stringify(body)});

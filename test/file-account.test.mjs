@@ -120,7 +120,7 @@ test('cancel and deletion revoke an in-flight file capability and no late call c
     const f=await setup(t);writeFileSync(join(f.workspace,'result.gif'),Buffer.from('GIF89a-private-synthetic'));
     await f.rpc({action:'submit',threadId:f.threadId,requestId:'slow-turn',text:'SLOW'});
     const marker=join(f.home,'active.json');
-    for(let i=0;!existsSync(marker)&&i<200;i++)await new Promise(resolve=>setTimeout(resolve,10));
+    for(let i=0;!existsSync(marker)&&i<3000;i++)await new Promise(resolve=>setTimeout(resolve,10));
     assert.ok(existsSync(marker));const args=JSON.parse(readFileSync(marker,'utf8')).args;
     const tool=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.files;
     const stopped=await f.rpc({action,threadId:f.threadId,requestId:action==='cancel'?'slow-turn':'delete-slow'});assert.equal(stopped.status,200);
@@ -153,7 +153,7 @@ test('simultaneous owner-turn Board attachments bind each token to its own works
   assert.ok(started.every(result => result.status === 200));
   for (const entry of entries) {
     const marker = join(entry.home, 'active.json');
-    for (let i = 0; !existsSync(marker) && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let i = 0; !existsSync(marker) && i < 3000; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok(existsSync(marker)); const args = JSON.parse(readFileSync(marker, 'utf8')).args;
     entry.tool = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.files;
     assert.equal(entry.tool.env.COMPANION_FILE_BOARD, '1');

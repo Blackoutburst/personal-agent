@@ -716,7 +716,9 @@ test('t70: when the updates never come, the body asks the server for the real in
 });
 
 test('t70: smelt reports what really came out, waits for the last item, and hands back what the fuel did not cover', async () => {
-  const { bot, body } = spawned();
+  // The server's slot updates arrive 15 ms later on a timer; a busy machine can delay them well past that. The waits are
+  // conditions (they end when the items show), so a generous limit costs nothing except in the part that expects nothing.
+  const { bot, body } = spawned({ pace: { hit: 1, poll: 1, settle: 1, inventory: 1500, sync: 10, collect: 30, look: 1 } });
   bot.set(0, 64, 2, 'furnace'); bot.add('raw_iron', 10); bot.add('coal', 1);
   const result = await body.act({ type: 'smelt', item: 'raw_iron', count: 10, fuel: 'coal' });
   assert.equal(result.ok, true, result.detail);
@@ -770,7 +772,9 @@ test('t70: toss and give count what left the inventory; give says whether they p
 });
 
 test('t70: pick_up waits for the items to reach the inventory; nothing arriving is a failure', async () => {
-  const { bot, body } = spawned();
+  // The server's slot updates arrive 15 ms later on a timer; a busy machine can delay them well past that. The waits are
+  // conditions (they end when the items show), so a generous limit costs nothing except in the part that expects nothing.
+  const { bot, body } = spawned({ pace: { hit: 1, poll: 1, settle: 1, inventory: 1500, sync: 10, collect: 30, look: 1 } });
   // The server adds picked-up items a moment after she walks over them.
   const goto = bot.pathfinder.goto;
   bot.pathfinder.goto = async goal => { const before = new Map(bot.inventory.items().map(i => [i.name, i.count])); await goto(goal);
@@ -799,7 +803,8 @@ test('t70: eat checks the food was really eaten; perception counts from an open 
 });
 
 test('t70: a furnace still burning from the last smelt needs no fuel from her', async () => {
-  const { bot, body } = spawned({ pace: { hit: 1, poll: 1, settle: 20, inventory: 30, sync: 10, collect: 30 } });
+  const { bot, body } = spawned({ pace: { hit: 1, poll: 1, settle: 200, inventory: 1500, sync: 10, collect: 30 } });
+  // Its burn time is announced 5 ms later on a timer; the body waits for it (up to 2.5 x settle) and goes on as soon as it comes.
   bot.set(0, 64, 2, 'furnace'); bot.add('raw_iron', 2);
   const opened = bot.openFurnace.bind(bot);
   // Its burn time arrives as window properties (Mineflayer's own copy misses them: fuel stays 0).

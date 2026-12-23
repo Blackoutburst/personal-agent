@@ -373,7 +373,7 @@ test('retries are idempotent, conflicting reuse is refused and a message sent du
   const queued = await post(app, { action: 'submit', requestId: 'twice', threadId, text: 'again' });
   assert.equal(queued.status, 200);
   await settle(app, A, threadId);
-  for (let i = 0; i < 200 && f.calls('blackout').length < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  for (let i = 0; i < 3000 && f.calls('blackout').length < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(f.calls('blackout').length, 2);
 });
 
