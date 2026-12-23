@@ -16,7 +16,7 @@ let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',async
  const out=v=>console.log(JSON.stringify(v));
  fs.appendFileSync(path.join(home,'calls.jsonl'),JSON.stringify({args,prompt})+'\\n');
  if(codex)out({type:'thread.started',thread_id:'own-session'});else out({type:'system',subtype:'init',session_id:'own-session'});
- if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.json'),JSON.stringify({args}));setTimeout(()=>{},60000);return;}
+ if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.tmp'),JSON.stringify({args}));fs.renameSync(path.join(home,'active.tmp'),path.join(home,'active.json'));setTimeout(()=>{},60000);return;}
  if(prompt.endsWith('SEND the requested exact item')){
   const servers=codex?null:JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers;
   let tool=servers?.contacts;

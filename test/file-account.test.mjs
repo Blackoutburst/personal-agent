@@ -18,7 +18,7 @@ let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',async
  fs.appendFileSync(path.join(home,'calls.jsonl'),JSON.stringify({args,prompt,cwd:process.cwd()})+'\\n');
  const out=v=>console.log(JSON.stringify(v));
  if(codex)out({type:'thread.started',thread_id:'synthetic-session'});else out({type:'system',subtype:'init',session_id:'synthetic-session'});
- if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.json'),JSON.stringify({args}));setTimeout(()=>{},60000);return;}
+ if(prompt.startsWith('SLOW')){fs.writeFileSync(path.join(home,'active.tmp'),JSON.stringify({args}));fs.renameSync(path.join(home,'active.tmp'),path.join(home,'active.json'));setTimeout(()=>{},60000);return;}
  let text='Synthetic reply';
  if(prompt.startsWith('SEND')){
   const tool=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.files;
