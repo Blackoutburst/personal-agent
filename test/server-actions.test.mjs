@@ -155,6 +155,16 @@ test('helper: the off switch stops every action, also with a dangling link', t =
   }
 });
 
+test('helper: with package installs switched off nothing is installed, not by a unit that was started before either; the rest works', t => {
+  const { bin, run } = bench(t);
+  symlinkSync('/nowhere', join(bin, 'no-packages'));
+  for (const args of [['install-package'], ['package-unit', 'jq', JOB]]) {
+    const r = run(args, `jq\n${JOB}\n`); assert.equal(r.json.code, 'NO_PACKAGES'); assert.equal(r.status, 2); assert.deepEqual(r.calls, []);
+  }
+  assert.equal(JSON.parse(readFileSync(join(bin, 'result', 'package.json'), 'utf8')).code, 'NO_PACKAGES', 'the unit leaves its refusal as the result');
+  const logs = run(['logs-runner']); assert.equal(logs.status, 0); assert.equal(logs.calls[0][0], 'journalctl');
+});
+
 const NEW = 'Inst libjq1 (1.6-2 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-security [amd64])\nInst jq (1.6-2 Ubuntu:22.04/jammy [amd64])\nConf jq (1.6-2 Ubuntu:22.04/jammy [amd64])\n';
 test('helper: a package is simulated first and installed only when everything is new and from Ubuntu', t => {
   const { install } = bench(t, { 'apt-get.out': NEW, 'systemctl.out': 'ssh.service enabled\n' });

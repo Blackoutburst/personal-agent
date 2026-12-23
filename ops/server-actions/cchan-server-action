@@ -14,10 +14,12 @@ seconds with the id of the runner's record) is read from stdin and checked here 
 
 Prints one JSON object (logs: plain text). Exit 0 done or started, 2 refused or failed.
 Off switch: sudo touch /etc/cchan-server-actions.off
+Only package installs off: sudo touch /etc/cchan-server-actions.no-packages
 """
 import json, os, re, subprocess, sys, syslog
 
 OFF = '/etc/cchan-server-actions.off'
+NO_PACKAGES = '/etc/cchan-server-actions.no-packages'
 NODE = '/opt/blackoutburst-platform-runtime/node-v24.22.1'
 SANDBOX_NODE = '/var/lib/cchan-agents/bin/node'
 APPLY = '/usr/local/lib/cchan-server-actions/apply.mjs'
@@ -42,6 +44,7 @@ if os.geteuid() != 0:
         sys.exit('run through sudo')
     TOOLS = {name: os.path.join(fake, name) for name in TOOLS}
     OFF = os.path.join(fake, 'off')
+    NO_PACKAGES = os.path.join(fake, 'no-packages')
     SELF = os.path.abspath(__file__)
     RESULT = os.path.join(fake, 'result', 'package.json')
 
@@ -173,6 +176,8 @@ if unit:
     job = sys.argv[3]
 if os.path.lexists(OFF):
     refuse('OFF', 'Server actions are switched off on this server.')
+elif (unit or verb == 'install-package') and os.path.lexists(NO_PACKAGES):
+    refuse('NO_PACKAGES', 'Package installs are switched off on this server. The owner decided that; ask them for the package.')
 elif unit:
     install(sys.argv[2])
 elif verb in UNITS:

@@ -116,6 +116,13 @@ yet). `agents_status` shows C-chan the last five of each. The helper also writes
 Off, at once and for all tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
 The helper checks it itself, so it also holds against the runner.
 
+Off for package installs only: `sudo touch /etc/cchan-server-actions.no-packages` (on again: remove the file).
+`server_install_package` then answers `NO_PACKAGES`; the other tools work. The helper checks this too, and running the installer
+again keeps it. Taking the line out of the sudoers file is not enough on a server where the runner's account has wider sudo rights.
+
+**Decision (2026-12-23, #135): Blackout wants the helper without package installs, so this switch stays on** until a new decision
+from Blackout.
+
 ## Install (Blackout, once)
 
 After the review and the merge, from a clean checkout of the reviewed commit. `ops/sandbox/setup.sh` and
@@ -124,6 +131,7 @@ After the review and the merge, from a clean checkout of the reviewed commit. `o
 ```sh
 less ops/server-actions/cchan-server-action      # the parts that run as root
 less ops/server-actions/cchan-companion-restart
+sudo touch /etc/cchan-server-actions.no-packages  # first, if package installs are not wanted
 sudo sh ops/server-actions/install.sh
 sudo -l | grep cchan-server-action                # the seven allowed lines
 echo 'not valid;' | sudo -n /usr/local/sbin/cchan-server-action install-package    # {"ok": false, "code": "INVALID", ...}
@@ -192,7 +200,7 @@ sudo systemctl daemon-reload
 sudo rm /etc/sudoers.d/cchan-server-action /usr/local/sbin/cchan-server-action
 sudo rm -r /usr/local/lib/cchan-server-actions
 sudo rm -rf /var/lib/cchan-server-actions             # the last install's result
-sudo rm -f /etc/cchan-server-actions.off
+sudo rm -f /etc/cchan-server-actions.off /etc/cchan-server-actions.no-packages
 ```
 
 Not while an install runs (`systemctl is-active cchan-server-package`). The tools then answer `NOT_INSTALLED`. Backups, the log and installed packages stay.
