@@ -138,7 +138,7 @@ the run fails with `POLICY`, whatever the agent reported.
 **Other repos (#116).** The top-level `config.merge` (`origin`, `prepareCommand`, `testCommand`, optional `branch`, default
 `main`) is the settings of `personal-agent` and works unchanged. Every other repo needs its own entry,
 `config.merge.repos.<repo>`: `origin` (required), `testCommand` (required; no `node --test` default for another repo),
-`branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity` and `nodePath` are shared from
+`branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity`, `nodePath` and `isolated` are shared from
 `config.merge`. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
 `personal-agent` origin. The merge, the push and the `base` of its work and review launches use that repo's target branch
 (an explicit `base` on a work launch still wins); `main` is not touched when another branch is configured. The server
@@ -195,11 +195,13 @@ deploy and the desktop release after a merge only ever run for `personal-agent`.
 7. Make sure the agents' roster entries allow the repo (merger and coders have no repo limit by default).
 
 `config.merge` (see `ops/agent-runner/config.example.json`): `identity`, `nodePath` (optional; the node binary that runs a leading `node` in `prepareCommand`/`testCommand`. Default: `/var/lib/cchan-agents/bin/node` (the root-owned node that is also first on the sandbox PATH), passed as an explicit argv word through `cchan-sandbox-run`, so a bare `node` is never used, and `null`/empty in the config means the default, not bare `node` (#92). It must be visible inside the sandbox: `ops/sandbox/properties` hides `/opt` (and the rest of `/var/lib` except the bound `/var/lib/cchan-agents`), so the runner's own `process.execPath` under `/opt/...` does not work there; a custom path must live under `/var/lib/cchan-agents` and be executable by the sandbox user. Before any step the merge runs `node --version` in the test copy and refuses with a readable `MERGE_ERROR` naming the version found if it is older than `package.json` `engines.node`, or cannot be run), `testCommand` (default `["node","--test"]`),
-`prepareCommand` (runs before the tests; the example config uses `["node","ops/sandbox/install-deps.mjs"]` to link
-`node_modules`; its failure is `MERGE_ERROR`, not a test failure. Without it, a test run that cannot start because
+`prepareCommand` (runs before the tests; the example config uses `["node","ops/sandbox/install-deps.mjs","--fresh"]` to install
+`node_modules` from the lock file; its failure is `MERGE_ERROR`, not a test failure. Without it, a test run that cannot start because
 packages are missing is also `MERGE_ERROR`), and `origin` (required: the push target, in the example
 `https://github.com/Blackoutburst/personal-agent.git`). Git runs as the owner; making the test copy, the prepare step
-and the test run go through `sudo cchan-sandbox-run` like agent units. Releasing the server (restart, rollout) is not
+and the test run go through `sudo cchan-sandbox-run` like agent units. With `isolated: true` (#128, off by default, needs
+`setup.sh`) they run in one throw-away unit with its own user instead, out of the agents' reach, and `nodePath` is not used:
+[AGENT-REACH.md](AGENT-REACH.md#the-merge-check-128). Releasing the server (restart, rollout) is not
 part of the merge itself. With `config.deploy.server` (#100, off by default) the runner deploys the merge commit
 afterwards through `ops/release.mjs`, restarts the companion and, when runner code changed, itself via a guard in a
 transient unit, with health checks and automatic rollback: [MANAGER.md](MANAGER.md#server-deploy-after-a-merge-100).

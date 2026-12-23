@@ -6,7 +6,8 @@
 // --fresh does not touch the shared folder: agents can write there, so a merge must not run what it holds. It installs
 // from the lock file straight into the copy's own node_modules (any node_modules already there is removed first), and the
 // copy is thrown away afterwards. npm checks every package against the lock file's integrity hashes, also when it takes
-// the tarball from the npm download cache.
+// the tarball from the npm download cache. That alone does not keep agents out of the check (HOME, folders above the copy,
+// edits during the run): the isolated merge check does (config.merge.isolated, docs/AGENT-REACH.md).
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, copyFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';

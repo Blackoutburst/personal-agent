@@ -378,8 +378,8 @@ Only the owner can grant these on the Board and on the host:
    `"origin": "https://github.com/Blackoutburst/personal-agent.git"` (example in `ops/agent-runner/config.example.json`;
    without `origin` merges are refused); check that the owner account on the server can push there with its existing
    credentials, for example (as `ubuntu`, a dry run that changes nothing but needs push access):
-   `R=/var/lib/cchan-agents/repos/personal-agent.git; GIT_TERMINAL_PROMPT=0 git -c safe.directory=$R --git-dir $R push --dry-run https://github.com/Blackoutburst/personal-agent.git refs/remotes/origin/main:refs/heads/main`
-   (read access alone: `git -c safe.directory=$R --git-dir $R ls-remote https://github.com/Blackoutburst/personal-agent.git main`),
+   `R=$(mktemp -d); U=https://github.com/Blackoutburst/personal-agent.git; git clone -q --bare $U $R && GIT_TERMINAL_PROMPT=0 git --git-dir $R push --dry-run $U main:main`
+   (never run git as `ubuntu` in the agents' clone under `/var/lib/cchan-agents/repos`: agents can write its config, #128),
    and watch the real push of the first merge; make sure `node --test` works in a fresh clone in the sandbox (the
    packages for the suite, e.g. a `prepareCommand` such as `["node","ops/sandbox/install-deps.mjs","--fresh"]`); create a merger
    agent (`agents_save_agent`: `role: merger`, any model, it is not used). No directory has to be created: the sandbox
