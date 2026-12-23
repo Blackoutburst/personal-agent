@@ -208,6 +208,13 @@ test('queued waived launch: the Board cannot be read at the re-check -> today\'s
   await until(() => state().state === 'failed'); assert.equal(s.children.length, 0);
 });
 
+test('queued waived launch: approval gone, but the owner said yes on the ticket -> it starts and that yes is spent (#128)', async t => {
+  const { s, run, state } = await waived(t, s => { s.m.revoke({ projectId: P }); s.reporter.ownerApproval = async ({ used }) => used.includes('hr-1') ? null : { requestId: 'hr-1' }; });
+  await until(() => s.children.length === 1); assert.equal(s.needsYou.length, 0);
+  assert.equal(s.r.list().find(item => item.id === run.id).state, 'running');
+  assert.ok(state());
+});
+
 test('queued waived launch: nothing changed -> it starts as before, no Needs-you (#128)', async t => {
   const { s } = await waived(t, () => {});
   await until(() => s.children.length === 1); assert.equal(s.needsYou.length, 0);

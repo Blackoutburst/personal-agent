@@ -23,7 +23,11 @@ install -d -o root -g root -m 0755 $R/bin
 install -o root -g root -m 0755 "$NODE" $R/bin/node
 install -o root -g root -m 0755 "$CLAUDE" $R/bin/claude
 
-install -d -o root -g root -m 0755 $LIB $LIB/src $LIB/ops/sandbox
+install -d -o root -g root -m 0755 $LIB $LIB/src $LIB/ops/sandbox $LIB/bin
+# The merge check (#128) has its own node, outside the agents' folder. Its user is made by systemd per check.
+install -o root -g root -m 0755 "$NODE" $LIB/bin/node
+install -o root -g root -m 0644 "$SRC/ops/sandbox/properties-merge" $LIB/properties-merge
+install -o root -g root -m 0755 "$SRC/ops/sandbox/merge-check.sh" $LIB/merge-check.sh
 install -o root -g root -m 0644 "$SRC/src/sandbox.mjs" $LIB/src/sandbox.mjs
 install -o root -g root -m 0644 "$SRC/ops/sandbox/worktree.mjs" $LIB/ops/sandbox/worktree.mjs
 install -o root -g root -m 0644 "$SRC/ops/sandbox/properties" $LIB/properties
