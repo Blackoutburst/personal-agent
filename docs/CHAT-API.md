@@ -71,7 +71,12 @@ continue with `after=<cursor>` until `more` is `0`. You then have exactly those 
 missing, none twice. If the conversation has fewer than `n`, you get all of them. `last` together with `after`, a repeated
 `last`, or any other value answers `400 BAD_REQUEST`. A reply still being written is held back as below, and the cursor stays
 before it. Use it for the first read of a client instead of `after=0`, which pages through the whole history (20 per request).
-The cost of the request does not depend on the length of the conversation.
+The work of the request does not grow with the length of the conversation: the server reads from the end through indexes
+(created when the service starts, and kept up to date) and never sorts or scans the whole history. Messages without text
+(empty or only spaces, tabs and line breaks) are skipped by the index, however many there are in a row, and the cursor
+passes them in the same answer. The server looks at no more than 1000 candidate messages to find the start: if a very odd
+conversation needs more (for example many messages made only of other whitespace), you get fewer than `n` messages, never
+an error, and `more` and the cursor still lead to everything newer.
 
 ```
 GET /personal-agent-preview/api/chat/messages?last=2 HTTP/1.1

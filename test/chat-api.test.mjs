@@ -11,7 +11,7 @@ import { startServer } from '../server.mjs';
 import { BootstrapStore } from '../src/store.mjs';
 import { ChatTokens, RATE, TOKEN_SHAPE } from '../src/chat-tokens.mjs';
 import { Connectors } from '../src/connectors.mjs';
-import { Conversations } from '../src/conversations.mjs';
+import { Conversations, CHAT_ROW } from '../src/conversations.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const ISSUER = 'https://synthetic.invalid';
@@ -393,6 +393,55 @@ test('last=n starts at the newest n returnable messages; more and the cursor con
   conv.clientSend(owner, 'k-new', 'newer');
   assert.deepEqual(conv.clientRead(owner, page.cursor).messages.map(m => m.text), ['newer']);
   assert.deepEqual(conv.clientRead(owner, 0, { last: 1 }).messages.map(m => m.text), ['newer']);
+});
+
+test('last=n: query plans use an index (no sort, no scan), blank rows are skipped, work does not grow with length', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-plan-')), store = new BootstrapStore(dir, ROOT);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const owner = randomUUID(); let clock = 1_700_000_000_000;
+  const conv = new Conversations({ store, now: () => clock++, flushMs: 1, runner: { turn: async () => ({ text: 'ok' }) } });
+  t.after(() => conv.shutdown());
+  const thread = conv.ongoingThread(owner), db = store.db;
+  const insert = db.prepare('INSERT INTO conv_messages(id,thread_id,role,text,created_at) VALUES(?,?,?,?,?)');
+  const fill = (texts, blanks) => { db.exec('BEGIN'); for (let i = 0; i < texts; i++) insert.run(randomUUID(), thread, i % 2 ? 'assistant' : 'user', 'x' + i, clock++);
+    for (let i = 0; i < blanks; i++) insert.run(randomUUID(), thread, 'assistant', i % 2 ? '\n' : '', clock++); db.exec('COMMIT'); };
+  const time = fn => { const start = process.hrtime.bigint(); for (let i = 0; i < 20; i++) fn(); return Number(process.hrtime.bigint() - start) / 20e6; };
+  fill(50, 200);
+  const small = time(() => conv.clientRead(owner, 0, { last: 20 }));
+  // The plans of the four queries of one read.
+  const plans = {
+    latest: 'SELECT COALESCE(MAX(rowid),0) AS r FROM conv_messages WHERE thread_id=?',
+    open: `SELECT MIN(m.rowid) AS r FROM conv_messages m JOIN conv_turns t ON t.thread_id=m.thread_id AND t.assistant_message_id=m.id
+        WHERE m.thread_id=? AND m.role='assistant' AND t.state IN ('queued','running') AND m.created_at>?`,
+    back: `SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid DESC LIMIT 50`,
+    forward: `SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid LIMIT ?`
+  };
+  for (const [name, sql] of Object.entries(plans)) {
+    const args = Array.from({ length: sql.split('?').length - 1 }, (_, i) => i === 0 ? thread : 1_000_000);
+    const detail = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(r => r.detail).join(' | ');
+    assert.ok(!/TEMP B-TREE/.test(detail), name + ' needs no temporary sort: ' + detail);
+    assert.ok(!/SCAN (conv_messages|m)(?! USING)/.test(detail.replace(/SCAN (conv_messages|m) USING/g, 'USING')), name + ' does not scan the table: ' + detail);
+  }
+  // Many more messages, then thousands of blank rows (also newline-only) at the end.
+  fill(12000, 8000);
+  const large = time(() => conv.clientRead(owner, 0, { last: 20 }));
+  const page = conv.clientRead(owner, 0, { last: 20 });
+  assert.equal(page.messages.length, 20); assert.equal(page.more, false, 'blank tail: nothing left to fetch');
+  assert.equal(page.cursor, conv.clientRead(owner, 'now').cursor);
+  assert.ok(large < Math.max(small * 5, 20), `time does not grow with length: ${small.toFixed(2)} ms -> ${large.toFixed(2)} ms`);
+  // Text rows followed by thousands of blank rows: one read from the start passes them all.
+  const read = conv.clientRead(owner, 0, { last: 100 });
+  let got = read.messages.length, step = read, reads = 1;
+  while (step.more && reads < 10) { step = conv.clientRead(owner, step.cursor); got += step.messages.length; reads++; }
+  assert.equal(got, 100); assert.ok(reads <= 6);
+  // A long blank tail after a few text messages: one read from the start passes all of it (no 429 from many reads).
+  db.exec('DELETE FROM conv_messages WHERE rowid>50'); fill(0, 7950);
+  const tail = conv.clientRead(owner, 0, { last: 20 });
+  assert.equal(tail.more, false); assert.equal(tail.messages.length, 20);
+  assert.equal(tail.cursor, conv.clientRead(owner, 'now').cursor);
+  let walk = conv.clientRead(owner, 0), walked = 1;
+  while (walk.more && walked < 10) { walk = conv.clientRead(owner, walk.cursor); walked++; }
+  assert.equal(walk.more, false); assert.equal(walked, 3, '50 messages, 20 per read, blank tail passed in the last read');
 });
 
 test('last=n holds back a running reply and the cursor stays before it', async t => {

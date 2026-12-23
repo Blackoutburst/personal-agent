@@ -78,6 +78,12 @@ const ERROR_MESSAGES = {
   BUSY: 'Wait for the current reply to finish or stop it first.'
 };
 
+// #133: rows the chat client can ever get: the owner's and the companion's messages with some text (blank = only
+// space, tab, newline, ...). The partial index conv_messages_chat holds only these, so reading from the end never walks
+// blank rows. The query text must match this expression exactly for SQLite to use the index.
+export const CHAT_ROW = "role IN ('user','assistant') AND trim(text, char(9,10,11,12,13,32))<>''";
+const CHAT_WALK_ROWS = 1000;   // most rows examined to find the start for last=<n>
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS conv_threads(id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, title TEXT NOT NULL,
   provider_session TEXT, last_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -85,6 +91,8 @@ CREATE INDEX IF NOT EXISTS conv_threads_owner ON conv_threads(companion_id, upda
 CREATE TABLE IF NOT EXISTS conv_messages(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
   text TEXT NOT NULL, request_id TEXT, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS conv_messages_thread ON conv_messages(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS conv_messages_rows ON conv_messages(thread_id);
+CREATE INDEX IF NOT EXISTS conv_messages_chat ON conv_messages(thread_id) WHERE ${CHAT_ROW};
 CREATE TABLE IF NOT EXISTS conv_events(thread_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(thread_id, seq));
 CREATE TABLE IF NOT EXISTS conv_requests(companion_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
   result TEXT NOT NULL, PRIMARY KEY(companion_id, request_id));
@@ -577,20 +585,23 @@ export class Conversations {
       if (last) {
         // Start just before the newest `last` messages that would really be returned: walk back from the first row that may
         // still change, a small batch at a time, so nothing grows with the length of the conversation.
-        let below = stop, found = 0; from = 0;
-        const back = this.#db.prepare("SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND role IN ('user','assistant') AND TRIM(text)<>'' ORDER BY rowid DESC LIMIT 50");
+        let below = stop, found = 0, seen = 0; from = 0;
+        const back = this.#db.prepare(`SELECT rowid AS r, role, text FROM conv_messages WHERE thread_id=? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid DESC LIMIT 50`);
         scan: for (;;) {
           const batch = back.all(threadId, below);
           for (const row of batch) {
-            below = row.r;
+            below = row.r; seen++;
             if (bodyOf(row).body && ++found === last) { from = row.r - 1; break scan; }
+            // Cap: the client then gets fewer than `last` messages, starting here (never an error, nothing is skipped after it).
+            if (seen >= CHAT_WALK_ROWS) { from = row.r - 1; break scan; }
           }
           if (batch.length < 50) break;
         }
       }
       if (from === 'now') return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
       if (from > latest) return { cursor: cursorOf(Math.min(latest, stop - 1)), more: false, messages: [] };
-      const rows = this.#db.prepare("SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND role IN ('user','assistant') ORDER BY rowid LIMIT ?")
+      // Only rows with text are read; the cursor still passes the blank rows (see the end of this method).
+      const rows = this.#db.prepare(`SELECT rowid AS r, role, text, created_at FROM conv_messages WHERE thread_id=? AND rowid>? AND rowid<? AND ${CHAT_ROW} ORDER BY rowid LIMIT ?`)
         .all(threadId, from, stop, maxMessages * 3 + 1);
       const messages = []; let used = 0, cursor = from, more = false;
       for (const [index, row] of rows.entries()) {
