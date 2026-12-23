@@ -122,6 +122,16 @@ for (const countdown of [false, true]) test(`${countdown ? 'countdown' : 'idle'}
   });
 });
 
+// The folder lock (`by_hand or drive` in the script) only matters when the new unit really is at it: the tests above let the command go on at once. Here the command
+// waits 1.5 seconds after the unit has started, long enough for a new unit without that lock to take the countdown's lock first.
+test('countdown, a restore by hand: the new unit waits behind the folder lock for 1.5 seconds and the restore still takes over', async t => {
+  const m = await machine(t, true), old = Number(read(m.at('unit')));
+  m.pause('restart', DRIVE, 'after'); const child = m.restore(); await until(() => existsSync(m.at('reached')), 'the request is passed on');
+  await until(() => Number(read(m.at('unit'))) !== old && m.unit(), 'the new unit runs'); await new Promise(done => setTimeout(done, 1500));
+  writeFileSync(m.at('go'), ''); await until(child.ended, 'the restore ends', 10_000);
+  assert.deepEqual(JSON.parse(child.out), { ok: true, state: 'rolled_back' }); await m.finished('after the wait');
+});
+
 test('the unit cannot be restarted: a countdown that runs goes on and the answer says what to do; without one the restore works and says that nothing would finish it', async t => {
   for (const countdown of [true, false]) {
     const m = await machine(t, countdown), real = read(m.at('systemctl')); writeFileSync(m.at('systemctl'), real.replace("pause('before')\n", "if unit == conf['guard'] and verb in ('start', 'restart'):\n    sys.exit(1)\npause('before')\n"));
