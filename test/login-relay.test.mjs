@@ -161,7 +161,7 @@ test('the same probe does find the login when the CLI holds it itself, as before
     prepare: config => writeFileSync(join(config, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: FAKE, refreshToken: FAKE, expiresAt: Date.now() + 3_600_000, scopes: ['user:inference'], subscriptionType: 'max' } })) });
   const { leaks, looked } = probeResult(p.seen);
   t.diagnostic(JSON.stringify({ leaks, looked }));
-  for (const channel of ['process environment', 'files']) assert.ok(leaks.includes(channel), channel);
+  assert.ok(leaks.includes('process environment')); assert.ok(leaks.some(leak => leak.endsWith('/config/.credentials.json')));
 });
 
 test('a lost login ends the run as NOT_SIGNED_IN, from the relay or from the provider (#129)', cli, async t => {

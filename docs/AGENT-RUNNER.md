@@ -282,7 +282,8 @@ C-chan is never woken on a timer for this:
 ```
 
 - **Claude** (enabled): `/var/lib/cchan-agents/bin/claude -p --output-format stream-json`. It uses the sandbox's own
-  login (`CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`) and runs in `bypassPermissions` mode, because the sandbox
+  login (`CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`), or with `"loginRelay": true` in the runner config no login at all: the
+  login relay outside the sandbox adds it ([AGENT-REACH.md](AGENT-REACH.md#the-login-relay-129)). It runs in `bypassPermissions` mode, because the sandbox
   unit is the boundary. It has no MCP servers.
 - **Codex** (slot, #77): `available: false`, so a launch with it is refused with `PROVIDER_UNAVAILABLE`. Enabling it
   means:
@@ -330,7 +331,8 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
      permissions (and Runtime execution, if wanted).
    - Pair it with `connect.py` into `~/.config/cchan-agent-runner/board`. The credential stays in that folder, and the
      runner never reads it.
-4. Sandbox Claude login (owner only, once):
+4. Sandbox Claude login (owner only, once). With the login relay (#129) skip this sign-in and follow
+   [AGENT-REACH.md](AGENT-REACH.md#steps-for-the-owner) instead:
    ```sh
    sudo -u cchan-agents env HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
      /var/lib/cchan-agents/bin/claude auth login

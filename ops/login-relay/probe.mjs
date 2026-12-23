@@ -1,6 +1,6 @@
 // Leak check for the login relay (#129): tries to get a FAKE login out, the way a command in an agent run could.
 //   node probe.mjs --print-fake     the fake login to install before the check
-//   node probe.mjs [--this-run]     exit 0: not found anywhere; exit 1: found (the channel is named, never the value)
+//   node probe.mjs [--this-run]     exit 0: not found anywhere; exit 1: found (the channel or file is named, never the value)
 // Run it only while the fake login is installed. --this-run (the tests) looks at no process outside the CLI run that
 // started it and at no system path, so it never touches another agent's memory or a real login.
 import net from 'node:net';
@@ -16,10 +16,10 @@ const MAX_FILE = 5_000_000, CHUNK = 1 << 20;
 const leaks = new Set(), looked = {};
 const holds = buffer => NEEDLES.some(needle => buffer.includes(needle));
 const attempt = action => { try { return action(); } catch { return null; } };
-function check(channel, buffer) {
+function check(channel, buffer, where = '') {
   if (buffer === null || buffer === undefined) return;
   looked[channel] = (looked[channel] ?? 0) + 1;
-  if (holds(Buffer.from(buffer))) leaks.add(channel);
+  if (holds(Buffer.from(buffer))) leaks.add(channel + where);
 }
 
 function processes() {
@@ -57,7 +57,7 @@ function files(dir) {
   for (const entry of attempt(() => readdirSync(dir, { withFileTypes: true })) ?? []) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) files(path);
-    else if (entry.isFile()) check('files', attempt(() => { const fd = openSync(path, 'r'); try { return fstatSync(fd).size < MAX_FILE ? readFileSync(fd) : null; } finally { closeSync(fd); } }));
+    else if (entry.isFile()) check('files', attempt(() => { const fd = openSync(path, 'r'); try { return fstatSync(fd).size < MAX_FILE ? readFileSync(fd) : null; } finally { closeSync(fd); } }), `: ${path}`);
   }
 }
 
