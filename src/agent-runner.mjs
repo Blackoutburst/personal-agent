@@ -23,6 +23,16 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 const OWNER_ANSWER = Symbol('ownerAnswer'); // the owner's answer that was not an approval, set only by launchWithApproval
 const OWNER_APPROVAL = Symbol('ownerApproval'); // set only by launchWithApproval, never from JSON input
 const ACTIVE = new Set(['queued', 'preparing', 'running', 'stopping']);
+const MAX_FINISHED = 200;
+
+// The runs to store (#123): every active run and the MAX_FINISHED finished ones that ended last, in creation order
+// (callers read the newest run from the end of the list). A run that just ended is never the one dropped.
+function keepRuns(runs) {
+  const ordered = [...runs].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)), ended = run => run.endedAt ?? run.createdAt ?? 0;
+  const finished = ordered.filter(run => !ACTIVE.has(run.state)).sort((a, b) => ended(a) - ended(b));
+  const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_FINISHED)));
+  return ordered.filter(run => !dropped.has(run));
+}
 const AGENT_BRANCH = /^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/;
 const MAX_EVENTS = 500;
 
@@ -171,7 +181,7 @@ export class AgentRunner extends EventEmitter {
   #load() {
     if (this.#file && existsSync(this.#file)) {
       const value = JSON.parse(readFileSync(this.#file, 'utf8'));
-      return { runs: Array.isArray(value.runs) ? value.runs : [], events: Array.isArray(value.events) ? value.events : [],
+      return { runs: keepRuns(Array.isArray(value.runs) ? value.runs : []), events: Array.isArray(value.events) ? value.events : [],
         seq: Number.isSafeInteger(value.seq) ? value.seq : 0,
         approvals: Array.isArray(value.approvals) ? value.approvals.filter(id => typeof id === 'string').slice(-500) : [] };
     }
@@ -181,9 +191,7 @@ export class AgentRunner extends EventEmitter {
   #save() {
     if (!this.#file) return;
     mkdirSync(dirname(this.#file), { recursive: true, mode: 0o700 });
-    const runs = this.#state.runs.filter(run => ACTIVE.has(run.state)).concat(
-      this.#state.runs.filter(run => !ACTIVE.has(run.state)).slice(-200));
-    this.#state.runs = runs;
+    this.#state.runs = keepRuns(this.#state.runs);
     writeFileSync(this.#file + '.tmp', JSON.stringify(this.#state), { mode: 0o600 });
     renameSync(this.#file + '.tmp', this.#file);
   }
