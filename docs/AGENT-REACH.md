@@ -81,6 +81,10 @@ holds only a placeholder                         swaps the placeholder for it
 - passes on only `POST /v1/messages` and `POST /v1/messages/count_tokens`, only to `https://api.anthropic.com`, and follows no
   redirect. In particular an agent cannot ask the account to create another key or token;
 - drops the client's own credentials and cookies, and logs only method, path and status (`journalctl -u cchan-login-relay`);
+- takes the login out of every answer in which the provider repeats it: a response header with it is left out, and in a normal,
+  error or streamed body each copy becomes `*` characters, also when it is split over chunks. It asks for uncompressed answers and
+  refuses a compressed one (`502`), because it cannot search that. Streaming is not held up: only the end of a chunk that could
+  be the start of the login waits for the next chunk. What it cannot recognise is listed below;
 - reads the login from systemd (`LoadCredential`). The file `/etc/cchan-login-relay/login` is readable by root only, and the
   service runs as a user systemd makes for it (`DynamicUser`), so agents cannot read its files, memory or environment;
 - listens below port 1024, so no agent can take the port and pose as the relay while it is down.
@@ -111,9 +115,9 @@ holds only a placeholder                         swaps the placeholder for it
 ### Renewal
 
 The relay holds a one-year token from `claude setup-token`. Nothing renews it automatically, so two runs can never renew at the
-same time. Once a year, or when runs fail with `NOT_SIGNED_IN`, the owner repeats steps 5 and 6. A missing or refused login ends
+same time. Once a year, or when runs fail with `NOT_SIGNED_IN`, the owner repeats steps 5 and 6. An empty or refused login ends
 a run in seconds with that code. If the relay is down, the CLI retries for about 3 minutes and then fails with "Connection
-refused" (`PROVIDER_ERROR`).
+refused" (`PROVIDER_ERROR`). A login file that is missing altogether counts as down: the service does not start without it.
 
 ### What it does not protect against
 
@@ -122,63 +126,132 @@ refused" (`PROVIDER_ERROR`).
   others down.
 - **Other data.** Worktrees, transcripts and prompts are still readable by every agent, and the network is still open.
 - **Root or the owner's account.** Both can read the login or change the relay.
-- **The provider repeating the login in an answer.** The relay does not search answers for it.
+- **A changed copy of the login in an answer.** The relay finds exact copies only. If the provider sent the login back encoded
+  (base64, JSON `\u` escapes), cut short, with other text in between, or spread over several streamed events (as a model writes
+  text, a few characters per event), it would pass. The login travels only in the `Authorization` header, which is not part of
+  what the model is given to read, so this needs a fault at the provider.
+- **Spending when usage readings stop.** The budget guard allows Opus and Fable when it has no weekly reading
+  (`usage()` in `src/agent-manager.mjs`), and the last reading counts only until its week resets. It is **not verified** that a
+  real `setup-token` login still delivers the readings. If it does not, the guard is off without any message. Step 9 checks this.
 
 ### Steps for the owner
 
-No agent runs these. Run them from an up-to-date checkout of `main`. Until step 7 nothing changes for agent runs. Do them when
-no agent is running (`agents_status`).
+No agent runs these. Do them as `ubuntu`, not in a root shell; `sudo` is written where root is needed. Do them in this order, when
+no agent is running (`agents_status`). Agents cannot start from step 3 until step 7. The old login keeps working until
+step 8, so up to there going back is easy ("Undo").
 
-1. Install the files (starts nothing): `sudo ops/login-relay/install.sh`
-2. Stop new runs, then sign the old sandbox login out. Agents could have read it, so it must stop being valid:
+1. **The release with #129 must be live.** The runner runs from `/home/ubuntu/personal-agent/current`, not from a checkout, so a
+   merge to `main` alone changes nothing. Check:
    ```sh
-   sudo systemctl stop cchan-agent-runner
-   sudo -u cchan-agents env HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
-     /var/lib/cchan-agents/bin/claude auth logout
-   sudo test ! -e /var/lib/cchan-agents/claude/.credentials.json && echo "old login gone"
+   grep -c loginRelay /home/ubuntu/personal-agent/current/src/agent-runner.mjs
    ```
-   The documentation says a logout revokes the credential for Console sign-ins; for a subscription login that is an assumption.
-   Check in the Claude account's settings that this old session is gone, and end it there if it is not.
-3. Check the separation with a **fake** login first:
+   A number above 0: go on. `0`: the release is older. With `"deploy": { "server": true }` in the runner config the runner
+   releases a merge itself and restarts itself; wait for its report on the ticket. Otherwise release `main` by hand from
+   `~/src/personal-agent` ([OPERATIONS.md](OPERATIONS.md#release-tool)). That restarts the companion, **not** the runner; here
+   steps 3 and 7 do that.
+
+   *If you skip this:* an older runner ignores `"loginRelay": true` without any message. Runs keep using the old login, and after
+   step 8 they all fail with `NOT_SIGNED_IN`.
+2. **Install the relay's files** from that same release (starts nothing):
+   ```sh
+   sudo bash /home/ubuntu/personal-agent/current/ops/login-relay/install.sh
+   ```
+   You see `installed in /usr/local/lib/cchan-login-relay; not started.`
+3. **Stop the runner:** `sudo systemctl stop cchan-agent-runner`. No output. A run that is still active would be cut off.
+4. **Check the separation with a fake login:**
    ```sh
    L=/usr/local/lib/cchan-login-relay
    $L/node $L/probe.mjs --print-fake | sudo install -m 0600 /dev/stdin /etc/cchan-login-relay/login
-   sudo systemctl start cchan-login-relay
-   sudo journalctl -u cchan-login-relay -n 1 -o cat      # listening on 127.0.0.1:879 ... login present
-   curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:879/v1/messages      # as yourself: 403
+   sudo systemctl restart cchan-login-relay; sleep 2
+   sudo journalctl -u cchan-login-relay -n 5 -o cat
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:879/v1/messages
    sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node $L/probe.mjs; echo "exit $?"
+   sudo journalctl -u cchan-login-relay -n 40 -o cat | grep -c ' 401 '
    ```
-   The probe must print `"leaks":[]` and `exit 0`, and `looked` must contain `the relay`. If not, stop and undo.
-   One harmless exception: a transcript under `claude/projects` of an agent that printed the fake login while testing.
-4. The log must show `401` lines for the probe's requests: the relay reached the provider and the fake login was refused.
-5. Make the real token. The temporary folder keeps your own login out of it: `CLAUDE_CONFIG_DIR=$(mktemp -d) claude setup-token`
-6. Store it (typed hidden, not in the shell history) and restart:
+   You see, in this order:
+   - a line `listening on 127.0.0.1:879 for uid ...; login present`;
+   - `403`: you are not the sandbox user, so the relay refuses you;
+   - a `PROBE` line with `"leaks":[]` and with `"the relay"` under `looked`, then `exit 0`;
+   - a number above 0: the relay reached the provider, which refused the fake login.
+
+   Anything else: stop here and undo. One harmless exception: `exit 1` where every leak is a `files:` path under
+   `claude/projects`, the transcript of an agent that printed the fake login while testing. The probe also opens the old login
+   file, only to compare it with the fake one; it prints file names, never contents.
+5. **Make the real token.** The temporary folder keeps your own login out of it:
+   ```sh
+   T=$(mktemp -d); CLAUDE_CONFIG_DIR=$T /home/ubuntu/.local/bin/claude setup-token; rm -r "$T"
+   ```
+   Sign in as it asks. It prints a token that starts with `sk-ant-oat`. Copy it, and clear the terminal after step 6.
+6. **Store it** (typed hidden, not in the shell history) and restart the relay:
    ```sh
    sudo bash -c 'umask 077; read -rsp "Token: " t; printf %s "$t" > /etc/cchan-login-relay/login'
-   sudo systemctl enable cchan-login-relay && sudo systemctl restart cchan-login-relay
+   sudo systemctl enable cchan-login-relay; sudo systemctl restart cchan-login-relay; sleep 2
+   sudo journalctl -u cchan-login-relay -n 5 -o cat
    ```
-7. Put `"loginRelay": true` in `~/.config/cchan-agent-runner/config.json`, then `sudo systemctl start cchan-agent-runner`.
-8. Launch one small run each on haiku, sonnet and opus. Check that they finish and that `agents_status` shows new usage readings.
+   The last `listening` line must end with `login present`. `MISSING OR NOT A setup-token LOGIN` means a wrong paste: repeat.
+7. **Turn it on.** In `/home/ubuntu/.config/cchan-agent-runner/config.json` add `"loginRelay": true,` at the top level (next to
+   `"projects"`). Then:
+   ```sh
+   python3 -m json.tool /home/ubuntu/.config/cchan-agent-runner/config.json > /dev/null && echo "config ok"
+   sudo systemctl start cchan-agent-runner; sleep 3
+   sudo journalctl -u cchan-agent-runner --since -1min -o cat | grep -o 'login relay.*'
+   ```
+   You see `config ok` and `login relay on`. `login relay off`: the setting is not in the right place. Nothing: the runner is an
+   older release (step 1) or did not start (`systemctl status cchan-agent-runner`). Do not go on without `login relay on`.
+   Then let C-chan launch one small run on haiku. It must finish, and
+   `sudo journalctl -u cchan-login-relay -n 5 -o cat` must show `POST /v1/messages?beta=true 200`.
+8. **Sign the old sandbox login out.** Agents could have read it, so it must stop being valid. The gap is closed only after this:
+   ```sh
+   sudo -u cchan-agents env -C / HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
+     /var/lib/cchan-agents/bin/claude auth logout
+   sudo test ! -e /var/lib/cchan-agents/claude/.credentials.json && echo "old login gone"
+   ```
+   You see `old login gone`. If the CLI says that Anthropic did not confirm the revocation, the old login may still work: end it at
+   https://claude.ai/settings/claude-code. Look there in any case, and leave the new token's entry alone.
+9. **Check the models and the usage readings.** Launch one small run each on haiku, sonnet and opus. All must finish. **After each
+   one**, run:
+   ```sh
+   curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock http://localhost/status | python3 -c \
+     'import json,sys,time; w=json.load(sys.stdin)["manager"]["usage"]["weekly"]; print(w and (w["utilization"], time.ctime(w["at"]/1000)))'
+   ```
+   You see the weekly usage as a fraction and the time of the reading. That time must be **later than the start of the run**. An
+   older time or `None` means readings no longer arrive, and then nothing stops Opus at 80%: launch no Opus or Fable agents until
+   that is solved, or undo.
 
-A server release does not update the relay. After a change in `ops/login-relay/`, run step 1 again and restart the relay.
+Later releases:
 
-**Undo:** set `"loginRelay": false`, sign the sandbox in again (AGENT-RUNNER.md, Setup step 4), then:
+- A server release does not update the relay. After a change in `ops/login-relay/`, run step 2 again and
+  `sudo systemctl restart cchan-login-relay`.
+- Rolling the server back to a release from before #129 makes the runner ignore the setting. Runs then fail with `NOT_SIGNED_IN`
+  until a newer release is live again or the sandbox is signed in.
 
-```sh
-sudo systemctl restart cchan-agent-runner
-sudo systemctl disable --now cchan-login-relay
-sudo rm -r /etc/cchan-login-relay /usr/local/lib/cchan-login-relay /etc/systemd/system/cchan-login-relay.service
-sudo systemctl daemon-reload
-```
+### Undo
 
-Then end the `setup-token` session in the Claude account's settings.
+Do this when no agent is running.
+
+1. `sudo systemctl stop cchan-agent-runner`
+2. Set `"loginRelay": false` in `/home/ubuntu/.config/cchan-agent-runner/config.json`, or remove the line.
+3. Only if you did step 8: sign the sandbox in again with the command in [AGENT-RUNNER.md](AGENT-RUNNER.md#setup-once), Setup step 4.
+4. `sudo systemctl start cchan-agent-runner`. The check from step 7 now shows `login relay off`. One small run must finish.
+5. Remove the relay:
+   ```sh
+   sudo systemctl disable --now cchan-login-relay
+   sudo rm -r /etc/cchan-login-relay /usr/local/lib/cchan-login-relay /etc/systemd/system/cchan-login-relay.service
+   sudo systemctl daemon-reload
+   ```
+6. If you did step 5 above, end the new token at https://claude.ai/settings/claude-code.
+
+The sandbox then holds a login that agents can read again: gap 4 is open.
 
 ### Checked, and not checked
 
 - **Checked here**, with fake logins and a local fake provider, with the real CLI 2.1.356 (`test/login-relay.test.mjs`): runs on
   haiku, sonnet and opus finish and report usage; a command inside the run finds the login in no environment, process, open file
   handle, file, CLI command or relay answer; the same probe does find it when the CLI holds the login itself; a lost login gives
-  `NOT_SIGNED_IN`. The kernel refused to let a command read the CLI's memory.
+  `NOT_SIGNED_IN`. With a provider that repeats the login in headers, a normal, error, split, compressed or streamed answer, it
+  does not come back, and streamed events arrive one by one. The CLI uses the placeholder even while an old login is still stored
+  (steps 7 and 8). `auth logout` removes the login file. The kernel refused to let a command read the CLI's memory.
 - **Not checked here**, because it needs root or a real login: the separation between the two users and the unit file on this
-  server (step 3 does that), a real model answer through the relay, and the provider accepting and reporting usage for a
-  `setup-token` login (step 8).
+  server (step 4 does that), a real model answer through the relay (step 7), and the provider accepting and reporting usage for a
+  `setup-token` login (step 9). The steps were checked against the code, the deploy scripts and the installed runner unit, but
+  not run as a whole.

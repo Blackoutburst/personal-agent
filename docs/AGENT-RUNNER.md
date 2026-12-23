@@ -331,7 +331,7 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
      permissions (and Runtime execution, if wanted).
    - Pair it with `connect.py` into `~/.config/cchan-agent-runner/board`. The credential stays in that folder, and the
      runner never reads it.
-4. Sandbox Claude login (owner only, once). With the login relay (#129) skip this sign-in and follow
+4. Sandbox Claude login (owner only, once). If the login relay (#129) is on, skip this sign-in and follow
    [AGENT-REACH.md](AGENT-REACH.md#steps-for-the-owner) instead:
    ```sh
    sudo -u cchan-agents env HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \

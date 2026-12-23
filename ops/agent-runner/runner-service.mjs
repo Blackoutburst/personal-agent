@@ -116,7 +116,7 @@ mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 if (existsSync(socket)) rmSync(socket);
 server.listen(socket, async () => {
   chmodSync(socket, 0o600);
-  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}`);
+  log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}; login relay ${config.loginRelay === true ? 'on' : 'off'}`);
   await runner.recover();
   await poll();
 });

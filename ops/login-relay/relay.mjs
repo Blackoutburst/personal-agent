@@ -3,13 +3,15 @@
 // reaches it through ANTHROPIC_BASE_URL and only ever holds a placeholder.
 //   - only the sandbox user can use it: the kernel's owner of each connection is checked
 //   - it only talks to the provider, and only to the paths a model request needs
-//   - it never answers with, or logs, the login
+//   - it never logs the login, and takes it out of every answer in which the provider repeats it (an exact copy; the forms
+//     it cannot see are listed in the docs)
 // No renewal here: the login is a one-year token from `claude setup-token`, replaced by the owner.
 import http from 'node:http';
 import https from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pipeline, Transform } from 'node:stream';
 
 export const PROVIDER = 'https://api.anthropic.com';
 export const PORT = 879; // below 1024: no agent can take the port and pose as the relay while it is down
@@ -18,13 +20,32 @@ const ROUTES = new Set(['HEAD /', 'HEAD /api/hello', 'POST /v1/messages', 'POST 
   'POST /v1/messages/count_tokens', 'POST /v1/messages/count_tokens?beta=true']);
 const LOGIN = /^sk-ant-oat[\w-]{10,500}$/; // a subscription token only: an API key would cost money per request
 const MAX_ACTIVE = 64;
-// Never passed on: the client's own credentials, and headers that belong to one connection.
+// Never passed on: the client's own credentials, a request for part of an answer, and headers that belong to one connection.
 const DROP = new Set(['authorization', 'x-api-key', 'proxy-authorization', 'proxy-authenticate', 'cookie', 'set-cookie', 'host', 'connection',
-  'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'expect']);
+  'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'expect', 'range']);
 
 function forwarded(headers) {
   const named = String(headers.connection ?? '').toLowerCase().split(',').map(name => name.trim());
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !DROP.has(name) && !named.includes(name)));
+}
+
+// Takes the login out of an answer's body: each copy becomes as many '*', so Content-Length stays right. Everything is passed
+// on at once, except an end of a chunk that could be the start of the login; that waits for the next chunk. A streamed
+// event ends with an empty line, so it never waits.
+export function withoutLogin(login) {
+  const needle = Buffer.from(login);
+  let held = Buffer.alloc(0);
+  return new Transform({
+    transform(chunk, encoding, done) {
+      const data = Buffer.concat([held, chunk]);
+      for (let at = data.indexOf(needle); at !== -1; at = data.indexOf(needle, at + needle.length)) data.fill('*', at, at + needle.length);
+      let keep = Math.min(needle.length - 1, data.length);
+      while (keep > 0 && !data.subarray(data.length - keep).equals(needle.subarray(0, keep))) keep -= 1;
+      held = data.subarray(data.length - keep);
+      done(null, data.subarray(0, data.length - keep));
+    },
+    flush(done) { done(null, held); }
+  });
 }
 
 // The user that owns the other end of a loopback connection, from the kernel's table; null when it is not there (any more).
@@ -58,12 +79,18 @@ export function createRelay({ login, allowedUid, upstream = PROVIDER, log = () =
     active += 1;
     response.on('close', () => { active -= 1; outgoing.destroy(); });
     const outgoing = client.request({ protocol: target.protocol, hostname: target.hostname, port: target.port, method: 'POST', path: request.url,
-      agent: false, headers: { ...forwarded(request.headers), host: target.host, authorization: `Bearer ${login}` } });
+      agent: false, headers: { ...forwarded(request.headers), host: target.host, 'accept-encoding': 'identity', authorization: `Bearer ${login}` } });
     outgoing.on('response', incoming => {
       log(`POST ${request.url} ${incoming.statusCode}${incoming.statusCode === 401 ? ' (the provider refused the login: the owner must renew it)' : ''}`);
-      response.writeHead(incoming.statusCode, forwarded(incoming.headers));
-      incoming.on('error', () => response.destroy());
-      incoming.pipe(response);
+      // The login cannot be found in a compressed answer. The request asks for none, so one is refused, not unpacked.
+      if (!/^(identity)?$/i.test(incoming.headers['content-encoding'] ?? '') || !/^(chunked)?$/i.test(incoming.headers['transfer-encoding'] ?? '')) {
+        outgoing.destroy();
+        return refuse(502, 'api_error', 'the provider sent a compressed answer, which cannot be checked for the login.');
+      }
+      // A header with the login in its name or value is left out. Names arrive in lower case.
+      const headers = Object.entries(forwarded(incoming.headers)).filter(header => !header.join('\n').toLowerCase().includes(login.toLowerCase()));
+      response.writeHead(incoming.statusCode, Object.fromEntries(headers));
+      pipeline(incoming, withoutLogin(login), response, () => {}); // a broken answer closes the connection to the CLI
     });
     outgoing.on('error', error => {
       if (response.destroyed) return;

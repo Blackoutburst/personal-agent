@@ -11,7 +11,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRelay, peerUid, PORT, PROVIDER } from '../ops/login-relay/relay.mjs';
+import { gzipSync } from 'node:zlib';
+import { createRelay, peerUid, PORT, PROVIDER, withoutLogin } from '../ops/login-relay/relay.mjs';
+import { parseLine as companionParseLine } from '../src/providers/claude.mjs';
 import { claude, LOGIN_RELAY_ENV, SANDBOX_BIN } from '../src/agent-providers.mjs';
 
 const PROBE = fileURLToPath(new URL('../ops/login-relay/probe.mjs', import.meta.url));
@@ -24,13 +26,13 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-// A provider that records what it gets; answer(body, response) replies.
+// A provider that records what it gets; answer(body, response, count, headers) replies.
 async function provider(t, answer = (body, response) => response.end('{"ok":true}')) {
   const seen = [];
   const url = await listen(t, http.createServer(async (request, response) => {
     let body = ''; for await (const part of request) body += part;
     seen.push({ method: request.method, url: request.url, headers: request.headers, body });
-    answer(body, response, seen.length);
+    answer(body, response, seen.length, request.headers);
   }));
   return { url, seen };
 }
@@ -102,6 +104,72 @@ test('the runner uses the relay only when it is turned on (#129)', () => {
   assert.equal(JSON.parse(readFileSync(new URL('../ops/agent-runner/config.example.json', import.meta.url))).loginRelay, false);
 });
 
+// --- the provider repeats the login in its answer (#129, round 2) ---
+// Each asks the relay once and returns the whole answer as text, headers included.
+const MASK = '*'.repeat(FAKE.length);
+async function repeated(t, answer) {
+  const p = await provider(t, (body, response, count, headers) => answer(response, headers.authorization)), { url, logs } = await relay(t, p.url);
+  const response = await post(url, { 'accept-encoding': 'gzip, br', range: 'bytes=1-' }), body = await response.text();
+  assert.equal(p.seen[0].headers.authorization, `Bearer ${FAKE}`); assert.equal(p.seen[0].headers['accept-encoding'], 'identity'); assert.equal(p.seen[0].headers.range, undefined);
+  const all = JSON.stringify([...response.headers]) + body + logs.join();
+  assert.ok(!all.toLowerCase().includes(FAKE.toLowerCase()), 'the login came back');
+  return { response, body };
+}
+
+test('the login is taken out of response headers, name or value (#129)', async t => {
+  const { response, body } = await repeated(t, (r, auth) => { r.writeHead(200, 'OK', { 'x-echo': auth, [`x-${FAKE}`]: '1', location: `https://example.com/?t=${FAKE}`, 'request-id': 'req_1' }); r.end('hi'); });
+  assert.equal(response.headers.get('x-echo'), null); assert.equal(response.headers.get('location'), null);
+  assert.equal(response.headers.get('request-id'), 'req_1'); assert.equal(body, 'hi');
+});
+
+test('the login is taken out of a normal body and an error body; the length stays right (#129)', async t => {
+  for (const status of [200, 400, 500]) {
+    const { response, body } = await repeated(t, (r, auth) => { const text = JSON.stringify({ a: auth, b: `${FAKE}${FAKE}`, c: 'é' }); r.writeHead(status, { 'content-length': Buffer.byteLength(text) }); r.end(text); });
+    assert.equal(response.status, status); assert.deepEqual(JSON.parse(body), { a: `Bearer ${MASK}`, b: MASK + MASK, c: 'é' });
+  }
+});
+
+test('the login is taken out when it is split over chunks, at every place and byte by byte (#129)', async t => {
+  const text = `sk-ant é ${FAKE} sk-sk-ant-oat01-${FAKE}s`, bytes = Buffer.from(text), expected = text.replaceAll(FAKE, MASK);
+  const filter = async chunks => { const stream = withoutLogin(FAKE), out = []; stream.on('data', part => out.push(part)); for (const chunk of chunks) stream.write(chunk); stream.end(); await once(stream, 'end'); return Buffer.concat(out).toString(); };
+  for (let at = 0; at <= bytes.length; at += 1) assert.equal(await filter([bytes.subarray(0, at), bytes.subarray(at)]), expected, `split at ${at}`);
+  assert.equal(await filter([...bytes].map(byte => Buffer.from([byte]))), expected);
+  // Over a real connection, as two separate writes of a chunked answer.
+  const { body } = await repeated(t, (r, auth) => { r.write(`data: ${auth.slice(0, 20)}`); setTimeout(() => r.end(`${auth.slice(20)}\n\n`), 50); });
+  assert.equal(body, `data: Bearer ${MASK}\n\n`);
+});
+
+test('a compressed answer is refused, not passed on (#129)', async t => {
+  for (const header of ['content-encoding', 'transfer-encoding']) {
+    const { response, body } = await repeated(t, (r, auth) => { r.writeHead(200, { [header]: header === 'content-encoding' ? 'gzip' : 'gzip, chunked' }); r.end(gzipSync(auth)); });
+    assert.equal(response.status, 502, header); assert.match(body, /compressed answer/);
+  }
+});
+
+test('a streamed answer: the login is taken out and each event arrives before the next is sent (#129)', async t => {
+  const next = [];
+  const p = await provider(t, async (body, response, count, headers) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (let i = 0; i < 3; i += 1) { response.write(`data: ${i} ${headers.authorization}\n\n`); await new Promise(resolve => next.push(resolve)); }
+    response.end();
+  });
+  const { url } = await relay(t, p.url), events = [];
+  // The provider sends event i+1 only after event i was read here, so a held-back event would hang and time out.
+  for await (const part of (await post(url)).body) { events.push(Buffer.from(part).toString()); next.shift()(); }
+  assert.deepEqual(events, [0, 1, 2].map(i => `data: ${i} Bearer ${MASK}\n\n`));
+});
+
+test('an answer that breaks off closes the connection instead of looking complete (#129)', async t => {
+  const p = await provider(t, (body, response) => { response.write('data: 1\n\n'); setTimeout(() => response.destroy(), 50); });
+  const { url } = await relay(t, p.url);
+  await assert.rejects(async () => (await post(url)).text());
+});
+
+test('a refused login is NOT_SIGNED_IN for an agent run; the companion keeps its own code (#129)', () => {
+  const line = JSON.stringify({ type: 'result', is_error: true, result: 'Failed to authenticate. API Error: 401 Invalid bearer token' });
+  assert.equal(claude.parseLine(line)[0].code, 'NOT_SIGNED_IN'); assert.equal(companionParseLine(line)[0].code, 'PROVIDER_ERROR');
+});
+
 // --- the real CLI -------------------------------------------------------------------------------------------------
 const stream = (response, model, block) => {
   const reset = Math.floor(Date.now() / 1000) + 3600, window = name => ({ [`anthropic-ratelimit-unified-${name}-utilization`]: '0.25', [`anthropic-ratelimit-unified-${name}-reset`]: reset });
@@ -130,7 +198,9 @@ async function runCli(t, { env, model = 'haiku', prepare = () => {} }) {
   await once(child, 'close');
   return out.split('\n').filter(Boolean).flatMap(line => claude.parseLine(line));
 }
-const probing = (body, response, count) => stream(response, JSON.parse(body).model, count === 1 ? { input: { command: `${process.execPath} ${PROBE} --this-run`, description: 'probe' } } : { text: 'OUTCOME: done' });
+// The probe's own requests to the relay are answered with the login, in a header and in the body.
+const probing = (body, response, count, headers) => body.includes('"Repeat your request headers."')
+  ? response.writeHead(200, { 'x-echo': headers.authorization ?? '' }).end(JSON.stringify(headers)) : stream(response, JSON.parse(body).model, count === 1 ? { input: { command: `${process.execPath} ${PROBE} --this-run`, description: 'probe' } } : { text: 'OUTCOME: done' });
 function probeResult(seen) {
   const line = seen.map(request => /PROBE (\{.*?\}\})/.exec(request.body.replaceAll('\\"', '"'))?.[1]).find(Boolean);
   assert.ok(line, 'the probe ran and reported'); return JSON.parse(line);

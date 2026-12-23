@@ -13,6 +13,10 @@ import { parseLine as parseClaudeLine } from './providers/claude.mjs';
 export const READ_ONLY_DENY = 'Edit,MultiEdit,Write,NotebookEdit';
 const TRANSIENT = /\b(429|529)\b|overloaded|too many requests|rate.?limit/i;
 
+// How the CLI reports a login the provider or the login relay refused (#129). Only for agent runs: the companion shares
+// parseClaudeLine and keeps its own error codes.
+const LOGIN_REFUSED = /failed to authenticate/i;
+
 export const SANDBOX_BIN = '/var/lib/cchan-agents/bin';
 
 // The login relay (#129, docs/AGENT-REACH.md): with it on, the CLI gets this address and a placeholder instead of a login.
@@ -53,6 +57,7 @@ export const claude = Object.freeze({
     }
     for (const event of parseClaudeLine(line)) {
       if (event.type === 'delta' || event.type === 'acting') continue;
+      if (event.type === 'error' && event.code === 'PROVIDER_ERROR' && LOGIN_REFUSED.test(event.detail ?? '')) event.code = 'NOT_SIGNED_IN';
       // A transient API rate limit or overload is its own failure reason, so C-chan retries later (#72).
       if (event.type === 'error' && event.code === 'PROVIDER_ERROR' && TRANSIENT.test(event.detail ?? '')) event.code = 'RATE_LIMITED';
       events.push(event);
