@@ -6,7 +6,7 @@ Installed root:root 0755 by install.sh. Not in sudoers: C-chan reaches it only t
   arm <seconds> <id>   checks, saves the last working state, writes the code, starts the unit cchan-companion-restart
   drive                that unit: restarts the companion, waits for the code, else puts the saved state back. Also runs at
                        every boot and continues what a reboot or a crash cut off; without a restart in progress it ends at once
-  restore              by hand: ends a countdown and puts the last working state back now
+  restore [old]        by hand: ends a countdown and puts the last working state back now; `old` also when it is from another time
   status               where things are (no secrets)
 
 Root owns the state and does systemctl and the unit file. Everything in the companion account's folders is read and written
@@ -278,6 +278,7 @@ class Guard:
     def __init__(self, conf, system):
         self.conf, self.system = conf, system
         self.folder = os.path.join(conf.data, 'self-restart')
+        self.by_hand = False
         os.makedirs(conf.root, mode=0o700, exist_ok=True)
 
     def path(self, *names):
@@ -468,6 +469,9 @@ class Guard:
             return None
         if state['boot'] != self.system.boot():
             self.after_reboot(state)
+        return self.steps(state)
+
+    def steps(self, state):
         self.resumed = state['state']
         steps = {'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'confirming': self.confirmed,
                  'rolling_back': self.roll_back, 'checking': self.check}
@@ -556,6 +560,8 @@ class Guard:
                 if not is_full(error):
                     say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
                     return self.end(state, 'rollback_failed', state['reason'])
+            if self.by_hand:
+                raise Refused('NO_SPACE', 'The disk is full. Free some space: the restore then goes on by itself (journalctl -fu %s).' % self.conf.guard)
             # Nothing was restarted yet, so trying again is no loop: it goes on as soon as there is space.
             if not waiting:
                 say('the disk is full: free some space. The restore is tried again until it works')
@@ -577,16 +583,43 @@ class Guard:
 
     # ---------- By hand ----------
 
-    def restore(self):
-        if not self.manifest():
+    def fits(self, manifest):
+        """Whether saved/ is about now: a restart in progress or just failed, the running process, or exactly what is on disk."""
+        state = self.load()
+        if state and state['state'] not in FINAL:
+            return True
+        if manifest['invocation'] and manifest['invocation'] == self.system.service()['invocation']:
+            return True
+        now = self.attempt(self.current)
+        if not now:
+            return False
+        content = {item['path']: hashlib.sha256(base64.b64decode(item['data'])).hexdigest() for item in now['files']}
+        if now['release'] == manifest['release'] and content == {item['path']: item['sha256'] for item in manifest['files']}:
+            return True
+        return bool(state) and state['state'] == 'rollback_failed' and not self.changed({**now, 'missing': []}, state['endedAt'])
+
+    def may_restore(self, old):
+        """Before anything is stopped: says what would come back, and refuses a state from another time without the extra word."""
+        found = self.manifest()
+        if not found:
             raise Refused('NO_WORKING_STATE', 'There is no saved state yet.')
+        what = 'release %s, saved %s' % (found[1]['release'].split('/')[1][:12], time.strftime('%d %b %Y %H:%M UTC', time.gmtime(found[1]['savedAt'])))
+        if not old and not self.fits(found[1]):
+            raise Refused('OLD_STATE', 'The saved state is from another time: %s. It would replace the release, configuration and unit file of now. '
+                          'If you want that: sudo cchan-companion-restart restore old' % what)
+        say('putting back: %s' % what)
+
+    def restore(self):
+        # Waits for this process's lock and then finishes whatever is left, also when the terminal is closed.
+        self.system.systemctl('start', '--no-block', self.conf.guard)
         state = self.load()
         if not state or state['state'] in FINAL:
             if not self.owner(take_lock, self.conf.release_root):
                 raise Refused('RELEASE_RUNNING', 'A release is in progress. If none is, remove %s/.release-lock first.' % self.conf.release_root)
             state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': ''}
+        self.by_hand = True
         self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND')
-        return self.drive()
+        return self.steps(state)
 
 
 def say(text):
@@ -608,7 +641,9 @@ def main(args):
         print(json.dumps({'restart': {key: state.get(key) for key in ('id', 'state', 'reason')},
                           'saved': saved and {'release': saved[1]['release'], 'savedAt': saved[1]['savedAt'], 'files': [item['path'] for item in saved[1]['files']]}}))
         return 0
-    if args == ['restore']:  # stops the unit first; that ends its lock
+    by_hand = args in (['restore'], ['restore', 'old'])
+    if by_hand:  # stops the unit first; that ends its lock
+        guard.may_restore(len(args) == 2)
         guard.system.systemctl('stop', conf.guard)
     with open(guard.path('lock'), 'w') as lock:
         try:
@@ -617,7 +652,7 @@ def main(args):
             raise Refused('BUSY', 'A restart is already in progress.')
         if args == ['drive']:
             guard.drive()
-        elif args == ['restore']:
+        elif by_hand:
             result = guard.restore()
             print(json.dumps({'ok': result == 'rolled_back', 'state': result}))
             return 0 if result == 'rolled_back' else 2
@@ -625,7 +660,7 @@ def main(args):
             guard.arm(int(args[1]), args[2])
             print(json.dumps({'ok': True, 'state': 'started'}))
         else:
-            raise Refused('UNKNOWN', 'usage: cchan-companion-restart arm <seconds> <id> | drive | restore | status')
+            raise Refused('UNKNOWN', 'usage: cchan-companion-restart arm <seconds> <id> | drive | restore [old] | status')
     return 0
 
 

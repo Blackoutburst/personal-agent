@@ -182,7 +182,7 @@ test('the unit file, its drop-ins and the release link go back too', t => {
   assert.equal(r.state, 'rolled_back'); assert.equal(readFileSync(p.unit, 'utf8'), '[Service]\nModel=1\n'); assert.deepEqual(readdirSync(`${p.unit}.d`), ['good.conf']);
   assert.equal(readFileSync(join(p.state, 'failed', '3'), 'utf8') + readFileSync(join(p.state, 'failed', '4'), 'utf8'), 'goodnew');
   rmSync(join(p.release, 'current')); symlinkSync(join('releases', B), join(p.release, 'current'));
-  assert.equal(run({ do: 'restore' })[0].state, 'rolled_back'); assert.equal(readlinkSync(join(p.release, 'current')), `releases/${A}`);
+  assert.equal(run({ do: 'restore', old: true })[0].state, 'rolled_back'); assert.equal(readlinkSync(join(p.release, 'current')), `releases/${A}`);
 });
 
 test('refused: a second restart, too soon, a release in progress, a companion that is down, links instead of files', t => {
@@ -209,16 +209,41 @@ test('a running turn: nothing is restarted while it lasts, and after two minutes
   assert.equal(run(arm({ at: [confirm()] }))[0].state, 'confirmed', 'a note of a process that is gone does not count; a called-off restart costs no waiting time');
 });
 
+test('restore by hand: a saved state from another time is named with its release and date and needs an extra word', t => {
+  const DAY = 86_400, m = machine(t), look = () => [m.share('status.json').state, readlinkSync(join(m.p.release, 'current')), readFileSync(m.p.owners, 'utf8'), readFileSync(m.p.unit, 'utf8')];
+  const newer = { do: 'deploy', sha: B, later: DAY, edit: { [m.p.owners]: '{"owners":"newer"}', [m.p.unit]: 'newer unit' } };
+  const [, , refused] = m.run(arm({ at: [confirm()] }), newer, { do: 'restore', later: 30 * DAY });
+  assert.equal(refused.refused, 'OLD_STATE'); assert.match(refused.message, /release a{12}, saved 15 Jan 2027 \d\d:\d\d UTC.*restore old/); assert.ok(!refused.message.includes('newer'));
+  assert.deepEqual(refused.calls, [], 'also a countdown would not be stopped'); assert.deepEqual(look(), ['confirmed', `releases/${B}`, '{"owners":"newer"}', 'newer unit']); assert.ok(!existsSync(m.p.lock));
+  const [done] = m.run({ do: 'restore', old: true }); assert.equal(done.state, 'rolled_back'); assert.equal(done.restarts, 1);
+  assert.deepEqual(look(), ['rolled_back', `releases/${A}`, GOOD, '[Service]\nModel=1\n']);
+  // No extra word: the state that runs, the same files after another start, and a rollback that just failed.
+  const n = machine(t), good = n.run(arm({ at: [confirm()] }), { do: 'restore' }, { do: 'deploy', sha: A }, { do: 'restore' });
+  assert.deepEqual(good.map(step => step.state), ['confirmed', 'rolled_back', 'rolled_back', 'rolled_back']);
+  const f = machine(t), tried = f.run(...broken(f.p, { never_healthy: true }), { do: 'deploy', sha: B }, { do: 'restore' });
+  assert.equal(tried[1].state, 'rollback_failed'); assert.equal(tried[3].state, 'rolled_back');
+  const g = machine(t); g.run(...broken(g.p, { never_healthy: true })); const file = join(g.p.state, 'state.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), endedAt: 1 })); // everything changed after it ended
+  assert.equal(g.run({ do: 'deploy', sha: B }, { do: 'deploy', sha: B }, { do: 'restore' })[2].refused, 'OLD_STATE');
+});
+
+test('restore by hand on a full disk: says so at once, and the unit finishes it when there is space', t => {
+  const m = machine(t), r = m.run(arm({ at: [confirm()] }), { do: 'restore', fault: 'full', edit: { [m.p.owners]: BAD } }, { do: 'drive', fault: null });
+  assert.deepEqual([r[1].refused, r[1].restarts, r[1].config], ['NO_SPACE', 0, BAD]); assert.match(r[1].message, /Free some space/); assert.ok(r[1].calls.includes('start --no-block cchan-companion-restart.service'));
+  assert.deepEqual([r[2].state, r[2].restarts, r[2].config], ['rolled_back', 1, GOOD]); assert.ok(!existsSync(m.p.lock));
+});
+
 test('command line: restore by hand with a real process; bounds; nothing without root', t => {
   const { p, conf, run } = machine(t), bin = join(p.config, 'systemctl'), log = join(p.config, 'calls'); run(arm({ at: [confirm()] }));
   writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${log}\n[ "$1" != show ] || printf 'ActiveState=active\\nInvocationID=x\\nExecMainStartTimestampMonotonic=1\\n'\n`); chmodSync(bin, 0o755);
   const cli = (...args) => spawnSync(GUARD, args, { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CCHAN_RESTART_TEST: JSON.stringify({ ...conf, systemctl: bin, boot_id: p.pilot, health: 'http://127.0.0.1:1/', health_wait: 0 }) } });
   writeFileSync(p.owners, BAD);
-  const r = cli('restore');
+  assert.equal(JSON.parse(cli('restore').stdout).code, 'OLD_STATE'); assert.equal(readFileSync(p.owners, 'utf8'), BAD);
+  const r = cli('restore', 'old'); assert.match(r.stderr, /putting back: release a{12}, saved/);
   assert.equal(r.stderr.includes('Traceback'), false, r.stderr);
   assert.equal(readFileSync(p.owners, 'utf8'), GOOD); assert.deepEqual(JSON.parse(r.stdout), { ok: false, state: 'rollback_failed' }, 'no server answers here'); assert.equal(r.status, 2);
-  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter(line => !line.startsWith('show')), ['stop cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter(line => !line.startsWith('show')), ['stop cchan-companion-restart.service', 'start --no-block cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
   assert.equal(JSON.parse(cli('status').stdout).saved.release, `releases/${A}`);
-  for (const args of [[], ['arm'], ['arm', '59', 'x'], ['arm', '59', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '601', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '180', '../x'], ['restart']]) assert.equal(JSON.parse(cli(...args).stdout).code, 'UNKNOWN', args.join(' '));
+  for (const args of [[], ['arm'], ['arm', '59', 'x'], ['arm', '59', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '601', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '180', '../x'], ['restart'], ['restore', 'x']]) assert.equal(JSON.parse(cli(...args).stdout).code, 'UNKNOWN', args.join(' '));
   assert.match(spawnSync(GUARD, ['restore'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).stderr, /sudo/);
 });

@@ -101,8 +101,20 @@ delay the confirmation turn.
 sudo cchan-companion-restart restore
 ```
 
-It ends a running countdown, restores the last working state, restarts once and checks the health. `sudo cchan-companion-restart status`
-shows where things are.
+It ends a running countdown, restores the last working state, restarts once and checks the health. It first prints the saved release and
+its date. `sudo cchan-companion-restart status` shows where things are.
+
+**The saved state can be old.** Only C-chan's own restarts renew it, not a release and not a restart by hand. If a newer release or
+configuration runs since then, the command changes and stops nothing and answers `OLD_STATE`, with the saved release and its date. To go back to it anyway:
+
+```sh
+sudo cchan-companion-restart restore old
+```
+
+No extra word is needed during a countdown, when the saved state belongs to the running process or is exactly what is on disk, and
+after a failed rollback as long as nothing was changed since. To undo only a release, `ops/release.mjs rollback` is the right command.
+
+If it answers `NO_SPACE`, the disk is full: free some space. The unit then finishes the restore by itself; it does so too if the terminal is closed in the middle.
 
 If it answers `RELEASE_RUNNING` and no release is running, a lock was left behind: `rmdir ~/personal-agent/.release-lock`, then again.
 Before the first restart by C-chan there is no saved state (`NO_WORKING_STATE`); use `ops/release.mjs rollback` then.

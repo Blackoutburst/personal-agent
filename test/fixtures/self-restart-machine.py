@@ -132,6 +132,7 @@ def main():
     for number, step in enumerate(given['steps']):
         machine.plan, machine.calls = step.get('plan', {}), []
         machine.clock += step.get('later', 0)
+        machine.fault = step.get('fault', machine.fault)
         for path, text in step.get('edit', {}).items():
             write(path, text)
             machine.edited = True
@@ -153,7 +154,17 @@ def main():
                     except Cut:
                         result['cuts'] = result.get('cuts', 0) + 1
             elif step['do'] == 'restore':
+                watched.may_restore(step.get('old', False))
+                watched = guard.Guard(conf, machine)
                 watched.restore()
+            elif step['do'] == 'deploy':  # another release, started by the release tool or by hand
+                link = os.path.join(conf.release_root, 'current')
+                os.unlink(link)
+                os.symlink('releases/' + step['sha'], link)
+                machine.boot_companion()
+            elif step['do'] == 'drive':
+                watched = guard.Guard(conf, machine)
+                watched.drive()
         except guard.Refused as error:
             result['refused'], result['message'] = error.code, str(error)
         state = watched.load() or {}
