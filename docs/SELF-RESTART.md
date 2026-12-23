@@ -132,7 +132,12 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
 
 ## Known limits
 
-- With a full disk the guard cannot store its steps and may stop; then use the command above.
+- **Full disk.** The countdown goes on: its small files are overwritten in place, which needs no new space. Restoring does need space
+  (new copies of the configuration files). So free space first; the guard tries again every 10 seconds, without an end, and
+  then does its one restart. Until then the tried setup stays, releases answer `LOCKED`, and the journal says that the disk is full. A confirmation
+  needs a little space too, because the companion has to write a file. The copy in `failed/` is left out if it is what does not fit for more than a minute.
+- **A step that cannot be stored at all** (for example a read-only disk): the guard goes on from memory. Only if it is also killed just then
+  could the rollback restart happen twice.
 - On her own wakes the tool needs a ticket in an approved project, like the other server actions.
 
 ## Not covered by the tests

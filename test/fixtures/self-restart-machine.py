@@ -6,9 +6,25 @@ loader = importlib.machinery.SourceFileLoader('guard', os.path.join(os.path.dirn
 sys.dont_write_bytecode = True
 guard = importlib.util.module_from_spec(importlib.util.spec_from_loader('guard', loader))
 loader.exec_module(guard)
-guard.as_owner = lambda conf, work, *args: work(*args)  # no process per look; the command line tests use the real one
+guard.as_owner = lambda conf, work, *args: guard.result(guard.outcome(work, *args))  # no process per look; the command line tests use the real one
 guard.os.fsync = lambda fd: None  # the tests cut power only in the story
 JOB = '0f8fad5b-d9cb-469f-a165-70867728950%s'
+
+
+machine = None
+real_write = guard.write_file
+
+
+def write_file(path, *args):
+    """The event `fault`: 'full' means no space for a new file, 'broken' that state.json cannot be written at all."""
+    if machine and machine.fault == 'full':
+        raise OSError(guard.errno.ENOSPC, 'full')
+    if machine and machine.fault == 'broken' and path.endswith('state.json'):
+        raise OSError(guard.errno.EIO, 'broken')
+    return real_write(path, *args)
+
+
+guard.write_file = write_file
 
 
 class Cut(BaseException):
@@ -19,6 +35,7 @@ class Fake:
     def __init__(self, conf, plan):
         self.conf, self.plan, self.clock, self.boots, self.run, self.calls = conf, plan, 1000.0, 1, 1, []
         self.running, self.events, self.codes, self.start = True, [], [], self.time()
+        self.fault = None
         self.stamp()
 
     def time(self):
@@ -88,6 +105,8 @@ class Fake:
             self.clock = 5.0
             self.boot_companion()
             raise Cut()
+        elif kind == 'fault':
+            self.fault = event['fault']
         elif kind == 'kill_guard':
             raise Cut()
         elif kind == 'report':
@@ -100,6 +119,7 @@ class Fake:
 
 
 def main():
+    global machine
     given = json.load(sys.stdin)
     conf = guard.Conf()
     for key, value in given['conf'].items():
@@ -121,6 +141,7 @@ def main():
         try:
             if step['do'] == 'arm':
                 watched.arm(step.get('seconds', 180), JOB % format(number, 'x'))
+                machine.fault = 'full' if machine.plan.get('full_when_armed') else None
                 for path, text in step.get('edit_after_arm', {}).items():
                     write(path, text)
                 for _ in range(10):  # systemd starts the unit again after a crash or a boot

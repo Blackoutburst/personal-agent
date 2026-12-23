@@ -12,7 +12,7 @@ Installed root:root 0755 by install.sh. Not in sudoers: C-chan reaches it only t
 Root owns the state and does systemctl and the unit file. Everything in the companion account's folders is read and written
 by a child process with that account's rights. File contents and the code never go to the output.
 """
-import base64, fcntl, hashlib, hmac, json, os, re, secrets, shutil, stat, subprocess, sys, time, urllib.request
+import base64, errno, fcntl, hashlib, hmac, json, os, re, secrets, shutil, stat, subprocess, sys, time, urllib.request
 
 FINAL = ('confirmed', 'rolled_back', 'rollback_failed', 'refused')
 SECONDS = (60, 600)
@@ -21,6 +21,8 @@ RELEASE = r'releases/[0-9a-f]{40}'
 # What the companion may report about a failed confirmation turn. It only chooses the words of the message.
 REPORTS = ('USAGE_LIMIT', 'PROVIDER_DOWN', 'NOT_SIGNED_IN', 'TURN_FAILED', 'NOT_CALLED')
 MAX_FILE = 1 << 20
+BLOCK = 4096
+FULL = (errno.ENOSPC, errno.EDQUOT)
 
 
 class Conf:
@@ -39,12 +41,18 @@ class Conf:
     idle_wait = 120     # for running turns to end
     health_wait = 60
     poll = 1
+    space_poll = 10     # between two tries to restore on a full disk
+    copy_wait = 60      # that long the copy in failed/ is worth waiting for on a full disk
 
 
 class Refused(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+def is_full(error):
+    return error.code == 'NO_SPACE' if isinstance(error, Refused) else error.errno in FULL
 
 
 # ---------- The companion account's files ----------
@@ -63,14 +71,8 @@ def as_owner(conf, work, *args):
                 os.setresgid(who.pw_gid, who.pw_gid, who.pw_gid)
                 os.setresuid(who.pw_uid, who.pw_uid, who.pw_uid)
             os.umask(0o077)
-            try:
-                answer = {'ok': work(*args)}
-            except Refused as error:
-                answer = {'refused': [error.code, str(error)]}
-            except Exception as error:  # the type only: a message could hold content
-                answer = {'refused': ['FILES', '%s failed: %s' % (work.__name__, type(error).__name__)]}
             with os.fdopen(write, 'w') as out:
-                json.dump(answer, out)
+                json.dump(outcome(work, *args), out)
         finally:
             os._exit(0)
     os.close(write)
@@ -81,6 +83,20 @@ def as_owner(conf, work, *args):
         answer = json.loads(text)
     except ValueError:
         raise Refused('FILES', 'The companion\'s files could not be used.')
+    return result(answer)
+
+
+def outcome(work, *args):
+    try:
+        return {'ok': work(*args)}
+    except Refused as error:
+        return {'refused': [error.code, str(error)]}
+    except Exception as error:  # the type only: a message could hold content
+        full = isinstance(error, OSError) and is_full(error)
+        return {'refused': ['NO_SPACE' if full else 'FILES', '%s failed: %s' % (work.__name__, 'no space left' if full else type(error).__name__)]}
+
+
+def result(answer):
     if 'refused' in answer:
         raise Refused(*answer['refused'])
     return answer['ok']
@@ -123,6 +139,27 @@ def write_file(path, data, mode, gid=None):
     os.fsync(folder)
     os.close(folder)
     return True
+
+
+def store(path, value):
+    """A small JSON file, padded to whole blocks. On a full disk the file that is there is overwritten in place: that needs no space."""
+    data = json.dumps(value).encode()
+    data = data.ljust(-(-len(data) // BLOCK) * BLOCK)
+    try:
+        return write_file(path, base64.b64encode(data).decode(), 0o600)
+    except OSError as error:
+        if not is_full(error):
+            raise
+        if not os.path.isfile(path) or os.path.getsize(path) < len(data):
+            raise
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            size = os.fstat(fd).st_size
+            os.pwrite(fd, data.ljust(size), 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
 
 
 def read_config(files, release_root):
@@ -185,7 +222,7 @@ def share(folder, name, value):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, name)
     if value is not None:
-        return write_file(path, base64.b64encode(json.dumps(value).encode()).decode(), 0o600)
+        return store(path, value)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -268,12 +305,14 @@ class Guard:
             return None
 
     def save(self, state, /, **changes):
+        """The next step: on disk if possible, and in any case in memory, so that the countdown goes on. Whether it is on disk."""
         state.update(changes)
-        write_file(self.path('state.json'), base64.b64encode(json.dumps(state).encode()).decode(), 0o600)
+        self.stored = bool(self.attempt(store, self.path('state.json'), state))
         shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'downSince', 'attempt')}
         self.attempt(self.share, 'status.json', {**shown, 'at': self.system.wall()})
         if 'state' in changes:
             say('%s: %s%s' % (state['id'], state['state'], ' (%s)' % state['reason'] if state.get('reason') else ''))
+        return self.stored
 
     # ---------- Saved states ----------
 
@@ -316,7 +355,7 @@ class Guard:
                 os.fsync(out.fileno())
             files.append({**{key: item[key] for key in ('path', 'uid', 'gid', 'mode', 'system')}, 'sha256': hashlib.sha256(data).hexdigest()})
         manifest = {'release': state['release'], 'files': files, 'invocation': invocation, 'savedAt': self.system.wall()}
-        write_file(os.path.join(fresh, 'manifest.json'), base64.b64encode(json.dumps(manifest).encode()).decode(), 0o600)
+        store(os.path.join(fresh, 'manifest.json'), manifest)
         self.swap(fresh, target, old)
 
     def swap(self, fresh, target, old):
@@ -336,12 +375,11 @@ class Guard:
                 continue
         return None
 
-    def belongs(self, invocation):
-        folder, manifest = self.manifest()
-        manifest['invocation'] = invocation
-        write_file(os.path.join(folder, 'manifest.json'), base64.b64encode(json.dumps(manifest).encode()).decode(), 0o600)
+    def belongs(self, name, invocation):
+        folder, manifest = self.manifest(name)
+        store(os.path.join(folder, 'manifest.json'), {**manifest, 'invocation': invocation})
 
-    def put_back(self, state):
+    def put_back(self, state, wait_for_copy):
         found = self.manifest()
         if not found:
             raise Refused('NO_WORKING_STATE', 'There is no saved state.')
@@ -356,9 +394,13 @@ class Guard:
         if not state.get('kept'):  # once: a second try after a crash would keep files that are already restored
             try:
                 self.keep('failed', self.current(), None)
+                state['kept'] = True
             except (Refused, OSError) as error:  # e.g. a config file that became a link: the rollback matters more
+                if wait_for_copy and is_full(error):
+                    raise
                 say('replaced files not kept: %s' % type(error).__name__)
-            self.save(state, kept=True)
+                state['kept'] = not is_full(error)
+            self.save(state)
         self.owner(write_config, self.conf.release_root, manifest['release'], [item for item in files if not item['system']])
         system = [item for item in files if item['system']]
         for item in system:
@@ -415,6 +457,9 @@ class Guard:
         self.attempt(self.owner, drop_lock, self.conf.release_root)
         shutil.rmtree(self.path('next'), ignore_errors=True)
         self.save(state, state=result, reason=reason, endedAt=self.system.wall())
+        while not self.stored:  # else a later start would take the restart for unfinished
+            self.system.sleep(self.conf.space_poll)
+            self.save(state)
         return result
 
     def drive(self):
@@ -453,10 +498,11 @@ class Guard:
             self.system.sleep(self.conf.poll)
         try:
             self.keep('next', self.current(), None)
-        except Refused as error:
-            say('nothing restarted: %s' % error)
+        except (Refused, OSError) as error:
+            say('nothing restarted: %s' % (error if isinstance(error, Refused) else type(error).__name__))
             return self.end(state, 'refused', 'FILES')
-        self.save(state, state='restarting', before=self.system.service()['invocation'], downSince=self.system.wall())
+        if not self.save(state, state='restarting', before=self.system.service()['invocation'], downSince=self.system.wall()):
+            return self.end(state, 'refused', 'FILES')  # nothing has happened yet, so there is no need to go on from memory
 
     def start_again(self, state):
         """The one restart. After a crash of this process it is not repeated when systemd already did it."""
@@ -490,19 +536,31 @@ class Guard:
         known = isinstance(report, dict) and report.get('id') == state['id'] and report.get('code') in REPORTS
         self.save(state, state='rolling_back', reason=report['code'] if known else 'NO_ANSWER')
 
-    def confirmed(self, state):
+    def adopt(self):
         if os.path.isdir(self.path('next')):
+            self.belongs('next', self.system.service()['invocation'])
             self.swap(self.path('next'), self.path('saved'), self.path('saved.old'))
-        self.belongs(self.system.service()['invocation'])
+
+    def confirmed(self, state):
+        self.attempt(self.adopt)
         shutil.rmtree(self.path('failed'), ignore_errors=True)
         self.end(state, 'confirmed')
 
     def roll_back(self, state):
-        try:
-            self.put_back(state)
-        except (Refused, OSError) as error:
-            say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
-            return self.end(state, 'rollback_failed', state['reason'])
+        copy_until, waiting = self.system.now() + self.conf.copy_wait, False
+        while True:
+            try:
+                self.put_back(state, self.system.now() < copy_until)
+                break
+            except (Refused, OSError) as error:
+                if not is_full(error):
+                    say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
+                    return self.end(state, 'rollback_failed', state['reason'])
+            # Nothing was restarted yet, so trying again is no loop: it goes on as soon as there is space.
+            if not waiting:
+                say('the disk is full: free some space. The restore is tried again until it works')
+            waiting = True
+            self.system.sleep(self.conf.space_poll)
         self.save(state, state='checking', before=self.system.service()['invocation'], healthUntil=None)
 
     def check(self, state):
@@ -514,7 +572,7 @@ class Guard:
             if self.system.now() >= state['healthUntil']:
                 return self.end(state, 'rollback_failed', state['reason'])
             self.system.sleep(self.conf.poll)
-        self.belongs(self.system.service()['invocation'])
+        self.attempt(self.belongs, 'saved', self.system.service()['invocation'])
         return self.end(state, 'rolled_back', state['reason'])
 
     # ---------- By hand ----------

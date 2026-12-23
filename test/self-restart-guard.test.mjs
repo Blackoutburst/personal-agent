@@ -122,6 +122,34 @@ test('the guard is killed: same deadline, and a restart that happened is not rep
   assert.equal(readFileSync(join(n.p.state, 'failed', '1'), 'utf8'), BAD);
 });
 
+const fault = (kind, after, run = 3) => ({ do: 'fault', fault: kind, after, run });
+test('a full disk at the deadline: short or for hours, also with the guard killed meanwhile, it still ends in one rollback restart', t => {
+  for (const [events, waited] of [[[fault('full', 150), fault(null, 220)], '40 s'], [[fault('full', 10), fault(null, 3 * 60 * MINUTE)], '3 hours'],
+    [[fault('full', 150), { do: 'kill_guard', after: 200, run: 3 }, fault(null, 400)], 'killed']]) {
+    const m = machine(t), r = m.run(...broken(m.p, { at: events })).at(-1);
+    assert.deepEqual([r.state, r.reason, r.config, r.restarts], ['rolled_back', 'NO_ANSWER', GOOD, 2], waited);
+    assert.equal(readFileSync(join(m.p.state, 'failed', '1'), 'utf8'), BAD, waited); assert.ok(!existsSync(m.p.lock)); assert.equal(m.share('status.json').state, 'rolled_back');
+  }
+  // Confirming needs no space either.
+  const m = machine(t), r = m.run(...broken(m.p, { at: [confirm(20), fault('full', 20), fault(null, 9000)] })).at(-1);
+  assert.deepEqual([r.state, r.restarts, r.config], ['confirmed', 1, BAD]); assert.ok(r.waited < MINUTE, 'stored in place, not after the shortage'); assert.equal(m.share('status.json').state, 'confirmed'); assert.equal(readFileSync(join(m.p.state, 'saved', '1'), 'utf8'), BAD);
+});
+
+test('steps that cannot be stored at all: the guard goes on from memory and ends once the last one is on disk', t => {
+  const m = machine(t), r = m.run(...broken(m.p, { at: [fault('broken', 100), fault(null, 300, 4)] })).at(-1);
+  assert.deepEqual([r.state, r.config, r.restarts], ['rolled_back', GOOD, 2]);
+});
+
+test('a full disk before the restart: nothing is restarted', t => {
+  const m = machine(t), [, r] = m.run(arm({ at: [confirm()] }), arm({ full_when_armed: true }, { later: 11 * MINUTE }));
+  assert.deepEqual([r.state, r.reason, r.restarts], ['refused', 'FILES', 0]); assert.ok(!existsSync(m.p.lock));
+});
+
+const unitFile = readFileSync(join(HERE, '..', 'ops', 'server-actions', 'cchan-companion-restart.service'), 'utf8');
+test('the unit: no start limit may end the countdown', () => {
+  assert.match(unitFile, /^\[Unit\][^[]*^StartLimitIntervalSec=0$/m); assert.doesNotMatch(unitFile, /^StartLimitBurst=/m); assert.match(unitFile, /^Restart=on-failure$/m);
+});
+
 test('a rollback that fails stops there: not healthy, not startable, or a damaged copy', t => {
   const sick = machine(t), r = sick.run(...broken(sick.p, { never_healthy: true })).at(-1);
   assert.equal(r.state, 'rollback_failed'); assert.equal(r.restarts, 2); assert.equal(r.waited, 60); assert.equal(sick.share('status.json').state, 'rollback_failed'); assert.ok(!existsSync(sick.p.lock));
