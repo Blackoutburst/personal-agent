@@ -267,7 +267,8 @@ test('restore by hand on a full disk: says so at once, and the unit finishes it 
 test('command line: restore by hand with a real process; bounds; nothing without root', t => {
   const { p, conf, run } = machine(t), bin = join(p.config, 'systemctl'), log = join(p.config, 'calls'); run(arm({ at: [confirm()] }));
   writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${log}\n[ "$1" != show ] || printf 'ActiveState=active\\nInvocationID=x\\nExecMainStartTimestampMonotonic=1\\n'\n`); chmodSync(bin, 0o755);
-  const cli = (...args) => spawnSync(GUARD, args, { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CCHAN_RESTART_TEST: JSON.stringify({ ...conf, systemctl: bin, boot_id: p.pilot, health: 'http://127.0.0.1:1/', health_wait: 0 }) } });
+  const cliEnv = { PATH: '/usr/bin:/bin', CCHAN_RESTART_TEST: JSON.stringify({ ...conf, systemctl: bin, boot_id: p.pilot, health: 'http://127.0.0.1:1/', health_wait: 0 }) };
+  const cli = (...args) => spawnSync(GUARD, args, { encoding: 'utf8', env: cliEnv });
   writeFileSync(p.owners, BAD);
   assert.equal(JSON.parse(cli('restore').stdout).code, 'OLD_STATE'); assert.equal(readFileSync(p.owners, 'utf8'), BAD);
   const r = cli('restore', 'old'); assert.match(r.stderr, /putting back: release a{12}, saved/);
@@ -275,6 +276,9 @@ test('command line: restore by hand with a real process; bounds; nothing without
   assert.equal(readFileSync(p.owners, 'utf8'), GOOD); assert.deepEqual(JSON.parse(r.stdout), { ok: false, state: 'rollback_failed' }, 'no server answers here'); assert.equal(r.status, 2);
   assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').filter(line => !line.startsWith('show')), ['stop cchan-companion-restart.service', 'start --no-block cchan-companion-restart.service', 'daemon-reload', `reset-failed ${UNIT}`, `restart ${UNIT}`]);
   assert.equal(JSON.parse(cli('status').stdout).saved.release, `releases/${A}`);
+  // While an arm holds the lock, restore waits for it: it has just stopped the unit that the arm counts on.
+  const holder = 'import fcntl,subprocess,sys,time\nf=open(sys.argv[1],"w");fcntl.flock(f,2)\np=subprocess.Popen(sys.argv[2:],stdout=subprocess.PIPE,text=True,close_fds=True)\ntime.sleep(.5);print(p.poll());f.close();print(p.communicate()[0])';
+  const waits = spawnSync('python3', ['-c', holder, join(p.state, 'lock'), GUARD, 'restore', 'old'], { encoding: 'utf8', env: cliEnv }); assert.match(waits.stdout, /^None\n.*"rollback_failed"/);
   for (const args of [[], ['arm'], ['arm', '59', 'x'], ['arm', '59', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '601', '0f8fad5b-d9cb-469f-a165-70867728950e'], ['arm', '180', '../x'], ['restart'], ['restore', 'x']]) assert.equal(JSON.parse(cli(...args).stdout).code, 'UNKNOWN', args.join(' '));
   assert.match(spawnSync(GUARD, ['restore'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).stderr, /sudo/);
 });

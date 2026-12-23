@@ -682,7 +682,7 @@ def main(args):
         guard.system.systemctl('stop', conf.guard)
     with open(guard.path('lock'), 'w') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] else fcntl.LOCK_NB))
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args == ['drive'] or by_hand else fcntl.LOCK_NB))  # by hand: an arm takes moments
         except BlockingIOError:
             raise Refused('BUSY', 'A restart is already in progress.')
         if args == ['drive']:

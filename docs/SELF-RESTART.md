@@ -79,7 +79,7 @@ the code into the prompt, so it holds it for a moment; this protects against a b
 | `systemctl restart` fails | Rollback at once |
 | Confirmed, then crashed or stopped within 15 seconds | Rollback at once (`UNSTABLE`). A crash later than that is not noticed |
 | Usage limit or provider outage | **Rollback too**, but the message says so and that the new setup was not proven wrong |
-| Reboot before the confirmation | The boot counts as the restart, and one full new countdown starts. A second reboot: rollback |
+| Reboot before the confirmation, or in the 15 seconds after it | The boot counts as the restart, and one full new countdown starts. A second reboot: rollback |
 | Reboot during a rollback | The rollback is finished |
 | The guard itself is killed, by any signal, or crashes | systemd starts it again after 3 s, as often as needed; same deadline. Only `systemctl stop` ends it (until the next boot) |
 | Rollback fails (files cannot be restored, or not healthy within 60 s) | It stops there: one restart, no further try. `rollback_failed` |
@@ -158,9 +158,11 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
   needs a little space too, because the companion has to write a file. The copy in `failed/` is left out if it is what does not fit for more than a minute.
 - **A step that cannot be stored at all** (for example a read-only disk): the guard goes on from memory. Only if it is also killed just then
   could the rollback restart happen twice.
+- After 30 minutes without an end (a disk that stays full) the runner's log says `UNCONFIRMED`; the guard goes on and the owner is still told.
+- If the arming process is killed in the instant between taking the release lock and noting it, the lock stays: see `RELEASE_RUNNING` above.
 - On her own wakes the tool needs a ticket in an approved project, like the other server actions.
 
 ## Not covered by the tests
 
 They use a fake systemd, clock, provider and Discord. Not tried: root dropping to the companion's account, real `systemctl` and its
-unit, a real reboot, a real model turn.
+unit (also its new start after a signal), a disk that is really full, a real reboot, a real model turn.
