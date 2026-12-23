@@ -12,16 +12,30 @@ U=cchan-agents R=/var/lib/cchan-agents LIB=/usr/local/lib/cchan-sandbox
 NODE=${CCHAN_NODE:-/opt/blackoutburst-platform-runtime/node-v24.22.1}
 CLAUDE=${CCHAN_CLAUDE:-$(readlink -f /home/ubuntu/.local/bin/claude)}
 
+# $R belongs to the agents, so an agent can put a link to a system folder in place of an entry. Refuse before changing anything.
+# A link can still appear after this look, so below root never opens an entry by name without knowing what it got.
+for p in $R $R/{home,repos,worktrees,claude,logs,bin}; do
+  [ ! -L "$p" ] || { echo "refused: $p is a symbolic link; look who made it and where it points" >&2; exit 1; }
+done
+
 getent group $U >/dev/null || groupadd --system $U
 id -u $U >/dev/null 2>&1 || useradd --system --gid $U --home-dir $R/home --no-create-home \
   --shell /usr/sbin/nologin --comment "C-chan agent sandbox (#71)" $U
 passwd -l $U >/dev/null
 
 install -d -o $U -g $U -m 0750 $R
-for d in home repos worktrees claude logs; do install -d -o $U -g $U -m 0750 $R/$d; done
-install -d -o root -g root -m 0755 $R/bin
-install -o root -g root -m 0755 "$NODE" $R/bin/node
-install -o root -g root -m 0755 "$CLAUDE" $R/bin/claude
+# As the agents' user: behind a link there is nothing it could change that it could not change anyway.
+for d in home repos worktrees claude logs; do runuser -u $U -- install -d -m 0750 $R/$d; done
+# bin is root's. Enter it, look where we really are, and work on "." only: swapping the name afterwards changes nothing.
+# Once it is root's no agent can add a link in it; -T keeps an older link to a folder from being followed.
+mkdir -m 0755 $R/bin 2>/dev/null || true
+(
+  cd -P $R/bin && [ "$(/bin/pwd -P)" = "$R/bin" ] || { echo "refused: $R/bin is not a folder of its own" >&2; exit 1; }
+  chown root:root .
+  chmod 0755 .
+  install -T -o root -g root -m 0755 "$NODE" ./node
+  install -T -o root -g root -m 0755 "$CLAUDE" ./claude
+)
 
 install -d -o root -g root -m 0755 $LIB $LIB/src $LIB/ops/sandbox $LIB/bin
 # The merge check (#128) has its own node, outside the agents' folder. Its user is made by systemd per check.
