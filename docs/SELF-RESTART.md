@@ -34,7 +34,7 @@ A state is: the release `~/personal-agent/current` points to, `~/personal-agent-
 `~/.config/personal-agent/owners.json`, the unit file `personal-agent-account.service` and its drop-ins (`.service.d/*.conf`).
 Copies keep the owner and mode of the original; the folder above them is closed to everyone but root. Contents are never
 logged; messages name files only. There is never more than one of each folder: `saved/` is replaced by the next restart,
-`failed/` by the next rollback, and `failed/` is removed by the next confirmed restart.
+`failed/` by the next rollback, and `failed/` is removed by the next confirmed restart. Until then they stay, without a time limit.
 
 **Not saved and never rolled back:** conversations, memory, everything else in `~/personal-agent-data`, and logins and keys.
 A login that is put back could be an expired one. So an expired login is noticed and reported, but a rollback cannot repair it.
@@ -55,7 +55,7 @@ Often the configuration was edited just before the restart. Copying it at that m
 ## The sequence
 
 1. Checks: no other restart, at least 10 minutes since the last one ended, the companion is running, no release in progress. The
-   release tool's own lock (`~/personal-agent/.release-lock`) is taken until the end, so a deploy in between is refused with `LOCKED`.
+   release tool's own lock (`~/personal-agent/.release-lock`) is taken until the end, so a deploy in between fails with `LOCKED` and has to be repeated.
 2. The state is saved, the code and `state.json` are written, the guard's unit is started. **Armed.**
 3. The companion holds new messages: they are stored and wait. The guard waits at most 2 minutes until no turn is running
    (C-chan's own turn has to end too). Otherwise nothing is restarted (`TURN_RUNNING`).
@@ -91,7 +91,9 @@ companion, and there is no other route today. What is left: the app does not ans
 `status.json`, and the runner's log. If the companion comes up later, it sends the message then.
 
 **The owner's messages.** Messages sent while the server is up are stored and answered after the end, by whichever version won.
-While the process is really down (seconds), the app shows an error and keeps the text to send again.
+While the process is really down (seconds), the app shows an error and keeps the
+text to send again; Discord messages from that time are read afterwards. A group chat or game turn in the new process is not held and can
+delay the confirmation turn.
 
 ## By hand (plain terminal, needs nothing but Python)
 
@@ -101,3 +103,34 @@ sudo cchan-companion-restart restore
 
 It ends a running countdown, restores the last working state, restarts once and checks the health. `sudo cchan-companion-restart status`
 shows where things are.
+
+If it answers `RELEASE_RUNNING` and no release is running, a lock was left behind: `rmdir ~/personal-agent/.release-lock`, then again.
+Before the first restart by C-chan there is no saved state (`NO_WORKING_STATE`); use `ops/release.mjs rollback` then.
+
+## Install (Blackout, once; never run for real)
+
+After the review and the merge, from a clean checkout of the reviewed commit. Steps 1 to 3 change nothing about the running companion.
+
+```sh
+less ops/server-actions/cchan-companion-restart                    # 1. runs as root
+sudo sh ops/server-actions/install.sh                              # 2. also puts the #121 files in place again
+systemctl is-enabled cchan-companion-restart                       # 3. enabled
+systemctl show personal-agent-account -p InvocationID -p ExecMainStartTimestampMonotonic     # both have a value
+sudo cchan-companion-restart status                                # {"restart": {...null}, "saved": null}
+```
+
+4. Release this version as usual (companion and runner). Without it the companion does not know the confirmation, and every restart would roll back.
+5. Compare the paths in `class Conf` of the script with the installed unit (`systemctl cat personal-agent-account`): the
+   configuration files, the data folder, the port. They are fixed in the script; another path there means it saves the wrong file.
+6. First real try, at a quiet moment with a terminal open: ask C-chan to restart herself, and watch `journalctl -fu cchan-companion-restart`.
+   Expected: `armed`, `restarting`, `waiting`, `confirming`, `confirmed`, and her message.
+7. The rollback: put a model name that does not exist in `owners.json`, ask her to restart, and wait. Expected after about 3 minutes:
+   the old `owners.json` is back and she says why. Do this within the same run of the service as step 6, or it is refused with `NO_WORKING_STATE`.
+8. The reboot: only if a reboot is planned anyway, during step 6.
+
+Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progress still finishes. Remove: [SERVER-ACTIONS.md](SERVER-ACTIONS.md#remove).
+
+## Not covered by the tests
+
+They use a fake systemd, clock, provider and Discord. Not tried: root dropping to the companion's account, real `systemctl` and its
+unit, a real reboot, a real model turn.

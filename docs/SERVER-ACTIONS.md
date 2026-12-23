@@ -11,10 +11,11 @@ actions with valid input.
 | `server_add_repo` | `repo`: a name, `[a-z0-9-]` | Adds `"<repo>": "https://github.com/Blackoutburst/<repo>.git"` to the sandbox's `repos.json` |
 | `server_install_package` | `name`: an exact package name | Installs one new package from the Ubuntu repositories |
 | `server_restart_runner` | nothing | Restarts the agent runner and reports its health |
+| `server_restart_companion` | `confirmSeconds`: 60 to 600, optional | Restarts C-chan herself with a countdown: without her confirmation the last working state comes back ([SELF-RESTART.md](SELF-RESTART.md)) |
 
 Every tool except `server_logs` also takes a `requestId`: the same key never runs twice, it shows the result. No tool takes
 a command, a path, a URL, a version or a flag. The owner keeps: deleting, credentials, anything reachable from the internet,
-new package sources, restarting the companion, and changing this list.
+new package sources, and changing this list.
 
 **Left out on purpose:** `server_add_repo` does not write the repo's merge settings (`merge.repos.<repo>` in `config.json`).
 They contain a test *command* and turn on pushes to GitHub with the owner's keys. Work and review runs work without them;
@@ -31,7 +32,7 @@ merging in the new repo is refused until the owner adds them ([AGENT-RUNNER.md](
 3. **Runner** (`src/server-actions.mjs`, `POST /server-actions`): checks the input again. For an own wake (marked by the
    companion, never by the model) `ticketId` must be a ticket in a project with an active standing approval, read from the
    runner's own Board snapshot. One action at a time. Writes the log.
-4. **Root helper** (`/usr/local/sbin/cchan-server-action`): started as `sudo -n cchan-server-action <word>`. sudoers allows six
+4. **Root helper** (`/usr/local/sbin/cchan-server-action`): started as `sudo -n cchan-server-action <word>`. sudoers allows seven
    exact command lines without wildcards. The value goes through stdin and is checked again. Python with fixed argument lists,
    no shell, no caller environment.
 
@@ -112,7 +113,7 @@ The Ops app shows the last 50 of each in one list by time, under "Actions serveu
 yet). `agents_status` shows C-chan the last five of each. The helper also writes to syslog on its own:
 `journalctl -t cchan-server-action`.
 
-Off, at once and for all five tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
+Off, at once and for all tools: `sudo touch /etc/cchan-server-actions.off`. On again: `sudo rm /etc/cchan-server-actions.off`.
 The helper checks it itself, so it also holds against the runner.
 
 ## Install (Blackout, once)
@@ -121,9 +122,10 @@ After the review and the merge, from a clean checkout of the reviewed commit. `o
 `ops/deploy/install.sh` must have run before; the installer checks.
 
 ```sh
-less ops/server-actions/cchan-server-action      # the part that runs as root
+less ops/server-actions/cchan-server-action      # the parts that run as root
+less ops/server-actions/cchan-companion-restart
 sudo sh ops/server-actions/install.sh
-sudo -l | grep cchan-server-action                # the six allowed lines
+sudo -l | grep cchan-server-action                # the seven allowed lines
 echo 'not valid;' | sudo -n /usr/local/sbin/cchan-server-action install-package    # {"ok": false, "code": "INVALID", ...}
 sudo -n /usr/local/sbin/cchan-server-action logs-runner | tail -3
 ```
@@ -183,6 +185,10 @@ python3 -m json.tool server-actions.json > /dev/null  # says where the JSON is d
 ## Remove
 
 ```sh
+sudo systemctl disable --now cchan-companion-restart  # not while a restart is in progress: cchan-companion-restart status
+sudo rm /usr/local/sbin/cchan-companion-restart /etc/systemd/system/cchan-companion-restart.service
+sudo rm -rf /var/lib/cchan-self-restart               # holds copies of configuration files
+sudo systemctl daemon-reload
 sudo rm /etc/sudoers.d/cchan-server-action /usr/local/sbin/cchan-server-action
 sudo rm -r /usr/local/lib/cchan-server-actions
 sudo rm -rf /var/lib/cchan-server-actions             # the last install's result
@@ -193,7 +199,7 @@ Not while an install runs (`systemctl is-active cchan-server-package`). The tool
 
 ## Known limits
 
-- The sudoers file adds only these six lines. If `ubuntu` has wider sudo rights on this server, they are not reduced by it:
+- The sudoers file adds only these seven lines. If `ubuntu` has wider sudo rights on this server, they are not reduced by it:
   code running as `ubuntu` could use them directly. C-chan's turns have no shell, so she cannot.
 - `repos.json` lies in a folder the sandbox user owns, so a sandbox agent can already change it without this feature. Pushes
   do not depend on it (`config.merge` does).
