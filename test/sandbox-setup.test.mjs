@@ -28,6 +28,7 @@ function host(t, hook = {}) {
   for (const name of ['getent', 'passwd', 'systemctl', 'chown', 'useradd', 'groupadd', 'usermod']) command(name, 'exit 0');
   command('runuser', 'shift 3; AS=agents exec "$@"');
   command('install', 'a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; exec /usr/bin/install "${a[@]}"');
+  command('mv', 'exec /usr/bin/mv "$@"');
   for (const name of ['node', 'claude']) writeFileSync(join(dir, name), `new ${name}`);
   const run = () => spawnSync('bash', [join(dir, 'setup.sh')], { encoding: 'utf8', timeout: 30_000, env: { PATH: `${fake}:/usr/bin:/bin`, CCHAN_NODE: join(dir, 'node'), CCHAN_CLAUDE: join(dir, 'claude') } });
   const mode = statSync(victim).mode;
@@ -39,6 +40,11 @@ const installed = (h, bin = join(h.sys, 'lib', 'bin')) => { for (const name of [
 test('setup.sh: a normal run and a second one; root itself never makes the agents\' folders (#128)', t => {
   const h = host(t);
   for (let i = 0; i < 2; i++) { const r = h.run(); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /cchan sandbox installed/); }
+  // Installed as root's under another name, then renamed: a run that starts meanwhile never finds half a program or none.
+  const bin = join(h.sys, 'lib', 'bin'), steps = h.log().filter(line => /^root (install|mv) /.test(line) && line.includes(`${bin}/`));
+  const once = ['node', 'claude'].flatMap(name => [`root install -T -o root -g root -m 0755 ${join(h.dir, name)} ${bin}/.${name}.new`, `root mv -fT ${bin}/.${name}.new ${bin}/${name}`]);
+  assert.deepEqual(steps, [...once, ...once]);
+  assert.equal(h.log().filter(line => line.startsWith('root install -d -o root -g root -m 0755 ') && line.endsWith(` ${bin}`)).length, 2);
   installed(h); assert.equal(statSync(join(h.sys, 'lib', 'bin')).mode & 0o777, 0o755); assert.deepEqual(readdirSync(join(h.sys, 'lib', 'bin')).sort(), ['claude', 'node']);
   assert.deepEqual(readdirSync(h.R).sort(), [...ENTRIES].sort(), 'no programs in the agents\' folder (#130)');
   for (const name of ENTRIES) {

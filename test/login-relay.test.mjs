@@ -191,8 +191,12 @@ async function runCli(t, { env, model = 'haiku', prepare = () => {} }) {
   const config = join(dir, 'config'), home = join(dir, 'home'), cwd = join(dir, 'work');
   for (const path of [config, home, cwd]) mkdirSync(path);
   prepare(config);
-  const spec = claude.command({ model: claude.models[model], maxTurns: 4, loginRelay: true });
-  const child = spawn(CLI, spec.args, { cwd, env: { PATH: `${dirname(CLI)}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config, DISABLE_AUTOUPDATER: '1', ...spec.env, ...env } });
+  // The runner's pins (#130) win over the environment, so the test's own places and address go there too; a login does not.
+  const places = { PATH: `${dirname(CLI)}:/usr/bin:/bin`, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const pinned = { ...places, ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL, ...(env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: undefined } : {}) };
+  const spec = claude.command({ model: claude.models[model], maxTurns: 4, loginRelay: true, pinned });
+  assert.ok(!/api\.anthropic\.com|\/var\/lib\/cchan-agents\/claude/.test(spec.args.join(' ')), 'never the real provider or login from a test');
+  const child = spawn(CLI, spec.args, { cwd, env: { ...places, DISABLE_AUTOUPDATER: '1', ...spec.env, ...env } });
   t.after(() => child.kill('SIGKILL'));
   child.stdin.end('go'); child.stderr.resume();
   let out = ''; child.stdout.setEncoding('utf8').on('data', part => { out += part; });
