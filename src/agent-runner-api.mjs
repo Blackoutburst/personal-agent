@@ -5,16 +5,18 @@ import { AgentRunnerError } from './agent-runner.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError } from './agent-manager.mjs';
 import { buildOps } from './agent-ops.mjs';
+import { ServerActionError } from './server-actions.mjs';
 
 export const STATUS = { INVALID: 400, NOT_FOUND: 404, BUSY: 409, QUEUE_FULL: 429, HARD_LIMIT: 403, PROVIDER_UNAVAILABLE: 409,
   FORBIDDEN: 403, PAUSED: 409, CONFLICT: 409, EXISTS: 409, LIMIT: 429, BUDGET: 409, NO_REVIEW: 409, NOT_INDEPENDENT: 409,
-  STALE_REVIEW: 409, VERDICT_MISMATCH: 409, NO_ACCEPT: 409, ALREADY_MERGED: 409, NOT_APPROVED: 403 };
+  STALE_REVIEW: 409, VERDICT_MISMATCH: 409, NO_ACCEPT: 409, ALREADY_MERGED: 409, NOT_APPROVED: 403,
+  NOT_INSTALLED: 409, OFF: 403, AGENTS_RUNNING: 409, LOGS_FAILED: 502 };
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const PROJECT = /^[A-Za-z0-9_-]{1,100}$/;
 
 // tickets(): the watch's latest ticket snapshot for manager attention, or null before the first poll.
 export function createRunnerApi({ runner, roster, manager = null, opsBoard = null, projects = [], boardState = () => ({ ok: null }),
-  tickets = () => null, log = () => {} }) {
+  tickets = () => null, log = () => {}, serverActions = null }) {
   const waiters = new Set();
   runner.on('event', () => { for (const wake of waiters) wake(); waiters.clear(); });
   const ok = (status, body) => ({ status, body });
@@ -48,6 +50,7 @@ export function createRunnerApi({ runner, roster, manager = null, opsBoard = nul
         queued: runs.filter(run => run.state === 'queued').length, board: boardState(), projects, roster: roster.summary(),
         // unattendedGate (#94): this runner checks unattended calls against the approvals; the companion gives its own
         // wakes the manager tools only when it says so (an older runner would not check).
+        ...(serverActions ? { serverActions: serverActions.view(5) } : {}),
         ...(manager ? { manager: { approvals: manager.approvals().length, usage: manager.usage(), unattendedGate: true } } : {}) });
     }
     if (method === 'GET' && parts[0] === 'runs' && parts.length === 1) return ok(200, { runs: runner.list({ active: url.searchParams.get('active') === '1' }) });
@@ -61,12 +64,26 @@ export function createRunnerApi({ runner, roster, manager = null, opsBoard = nul
       if (opsBoard) {
         try { listed = await opsBoard.tickets(); } catch (error) { log(`ops: Board read failed: ${error.code ? `${error.code}: ${error.message}` : error.message}`); }
       }
-      return ok(200, buildOps({ runs: runner.list(), events: runner.events(0), tickets: listed, manager }));
+      return ok(200, buildOps({ runs: runner.list(), events: runner.events(0), tickets: listed, manager, serverActions: serverActions?.view(50) ?? null }));
     }
     if (method === 'GET' && parts[0] === 'tickets' && parts[2] === 'messages' && parts.length === 3 && /^[A-Za-z0-9_-]{1,100}$/.test(parts[1])) {
       let history = null;
       try { history = await opsBoard?.messages(parts[1]); } catch { return ok(502, { error: { code: 'BOARD_UNAVAILABLE', message: 'The Board is not reachable.' } }); }
       return history ? ok(200, history) : ok(404, { error: { code: 'NOT_FOUND', message: 'No such ticket.' } });
+    }
+    // Server actions (#121): { action, input, ticketId?, unattended? }. The companion sends unattended: true for its own
+    // wake; then the ticket must be in a project with an active standing approval, like a launch.
+    if (serverActions && method === 'POST' && url.pathname === '/server-actions') {
+      const call = unattended(body), { action, input, ticketId = null } = call.body, from = { wake: call.gate !== null, ticketId: typeof ticketId === 'string' ? ticketId.slice(0, 100) : null };
+      if (call.gate !== null) {
+        try { requireApproved({ ticketId: typeof ticketId === 'string' ? ticketId : '' }); }
+        catch (error) { serverActions.refuse(action, input, from, error.code, error.message); }
+      }
+      return ok(200, await serverActions.run(action, input, from));
+    }
+    if (serverActions && method === 'GET' && parts[0] === 'server-actions' && parts.length === 2) {
+      const record = serverActions.get(parts[1]);
+      return record ? ok(200, { record }) : ok(404, { error: { code: 'NOT_FOUND', message: 'No such server action.' } });
     }
     if (method === 'POST' && url.pathname === '/runs') {
       const launch = unattended(body);
@@ -132,7 +149,7 @@ export function createRunnerApi({ runner, roster, manager = null, opsBoard = nul
     try {
       return await route(method, new URL(path, 'http://runner'), body ?? {});
     } catch (error) {
-      const known = error instanceof AgentRunnerError || error instanceof RosterError || error instanceof ManagerError;
+      const known = error instanceof AgentRunnerError || error instanceof RosterError || error instanceof ManagerError || error instanceof ServerActionError;
       const code = known ? error.code : 'RUNNER_ERROR';
       if (!known) log(`request failed: ${error.message}`);
       return { status: STATUS[code] ?? 500, body: { error: { code, message: known ? error.message : 'The runner failed.' } } };

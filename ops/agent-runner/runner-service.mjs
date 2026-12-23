@@ -20,6 +20,8 @@
 //   POST /roster/agents/<name>/archive   { expectedVersion }
 //   POST /roster/teams               create or update a team { name, purpose?, members?, expectedVersion? }
 //   POST /roster/teams/<name>/archive    { expectedVersion, archiveMembers? }
+//   POST /server-actions             { action, input, ticketId?, unattended? }  one of the fixed server actions (#121)
+//   GET  /server-actions/<requestId> its record
 //   GET  /manager                    manager mode (#76): approvals, budget, attention findings, recent decisions
 //   POST /manager/approvals          { projectId, direction, requestId? }  a standing approval from Blackout (owner chat only)
 //   POST /manager/approvals/<project>/revoke
@@ -38,6 +40,7 @@ const { BoardReporter, BoardWatch, BoardRosterMirror } = await import(join(ROOT,
 const { Roster } = await import(join(ROOT, 'src', 'agent-roster.mjs'));
 const { Manager, managerSweep } = await import(join(ROOT, 'src', 'agent-manager.mjs'));
 const { createRunnerApi } = await import(join(ROOT, 'src', 'agent-runner-api.mjs'));
+const { ServerActions } = await import(join(ROOT, 'src', 'server-actions.mjs'));
 const { BoardClient } = await import(join(ROOT, 'src', 'board-client.mjs'));
 
 const HOME = process.env.HOME ?? '/home/ubuntu';
@@ -73,6 +76,10 @@ const runner = new AgentRunner({ file: stateFile, ops: new SandboxOps(), log, li
   reporter: new BoardReporter({ client: board, projects: config.projects, ownerId: config.ownerId, log }) });
 runner.on('event', event => log(`event ${event.seq} ${event.type} ${event.runId ?? ''} #${event.ticketNumber ?? '?'} ${event.state ?? event.kind ?? ''}`));
 
+// Server actions (#121, docs/SERVER-ACTIONS.md): only while the root-owned helper is installed and not switched off.
+const serverActions = new ServerActions({ runner, log, file: join(dirname(stateFile), 'server-actions.json'),
+  changeFile: join(HOME, 'personal-agent-data', 'agent-runner', 'server-change.json') }); // the fixed path apply.mjs uses
+
 const opsBoard = new OpsBoard({ client: board, projects: config.projects });
 const watch = new BoardWatch({ client: board, projects: config.projects });
 let boardState = { ok: null, at: null, error: null };
@@ -91,7 +98,7 @@ async function poll() {
 const watchTimer = setInterval(poll, Math.max(10, config.watchSeconds ?? 20) * 1000);
 
 const api = createRunnerApi({ runner, roster, manager, opsBoard, projects: config.projects, boardState: () => boardState,
-  tickets: () => watch.tickets(), log });
+  tickets: () => watch.tickets(), log, serverActions });
 
 async function body(request) {
   const chunks = []; let size = 0;
@@ -115,12 +122,13 @@ if (existsSync(socket)) rmSync(socket);
 server.listen(socket, async () => {
   chmodSync(socket, 0o600);
   log(`listening on ${socket}; limits ${JSON.stringify(runner.limits)}`);
+  serverActions.recover(); // before the runner starts queued runs: a restart may still be on probation
   await runner.recover();
   await poll();
 });
 
 const shutdown = () => {
   log('stopping: active runs are stopped and cleaned up on the next start');
-  clearInterval(watchTimer); runner.close(); board.close(); server.close(); process.exit(0);
+  clearInterval(watchTimer); runner.close(); serverActions.close(); board.close(); server.close(); process.exit(0);
 };
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
