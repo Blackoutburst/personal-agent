@@ -551,8 +551,9 @@ export class AgentRunner extends EventEmitter {
       // A review run (#73) only reads the ticket: the ticket stays in review, the reviewer never claims it.
       ticket = run.mode === 'review' ? await this.#reporter.beginReview(run) : await this.#reporter.begin(run);
       this.#set(run, { ticketNumber: ticket.number, ticketTitle: text(ticket.title, 200) });
+      this.#set(run, { preparing: true }); // a restart in the middle of this must still clean up (#141)
       const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base,
-        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null });
+        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null }).finally(() => { delete run.preparing; });
       startHead = workspace.head;
       this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed),
         ...(run.mode === 'review' ? { reviewHead: workspace.head } : {}) });
@@ -572,7 +573,7 @@ export class AgentRunner extends EventEmitter {
     child.stdin?.on('error', () => {});
     child.stdin?.end(agentPrompt(run, ticket));
 
-    let buffer = '', final = null, failure = null, rate = null;
+    let buffer = '', final = null, failure = null, rate = null, first = null;
     const handle = event => {
       if (event.type === 'turn') run.turns += 1;
       else if (event.type === 'rate') { rate = event; try { this.#manager?.noteRate(event); } catch (error) { this.#log(`usage reading failed: ${error.message}`); } }
@@ -585,7 +586,7 @@ export class AgentRunner extends EventEmitter {
       let end;
       while ((end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        if (line.trim()) provider.parseLine(line).forEach(handle);
+        if (line.trim()) { first ??= line; provider.parseLine(line).forEach(handle); }
       }
     });
     child.stderr?.resume?.();
@@ -599,6 +600,9 @@ export class AgentRunner extends EventEmitter {
     });
     clearInterval(beat); this.#timers.delete(run.id); this.#children.delete(run.id);
     if (buffer.trim()) provider.parseLine(buffer).forEach(handle);
+
+    // The start step refused (run-workspace.sh, #141): it says why in its only line.
+    if (final === null && !failure && first?.startsWith('{"ok":false,')) { try { failure = { code: 'WORKSPACE', detail: `The run was not started: ${JSON.parse(first).error}` }; } catch { /* not ours */ } }
 
     const elapsed = (this.#now() - run.startedAt) / 1000;
     let outcome;
@@ -636,14 +640,14 @@ export class AgentRunner extends EventEmitter {
   }
 
   async #wrapUp(run, outcome) {
-    let unitGone = false, worktreeRemoved = run.worktree === null;
+    let unitGone = false, worktreeRemoved = run.worktree === null && !run.preparing;
     if (run.mode === 'merge') unitGone = true; // no unit and no worktree: the merge works in a throw-away clone
     else try { unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
     // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
-    if (run.worktree && unitGone) {
+    if ((run.worktree || run.preparing) && unitGone) {
       try {
         const removed = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
           unit: run.unit, origin: this.#origin(run), worktree: run.worktree });
@@ -658,6 +662,7 @@ export class AgentRunner extends EventEmitter {
       const changed = run.mode === 'review' ? run.reviewHead && run.head !== run.reviewHead : run.commits > 0;
       if (changed) outcome = { ...outcome, state: 'failed', error: `${run.agent} may not commit, but its branch changed.`, errorCode: 'POLICY' };
     }
+    delete run.preparing;
     this.#set(run, { ...outcome, endedAt: this.#now(), cleanup: { unitGone, worktreeRemoved } }, 'run.ended',
       { cleanupConfirmed: unitGone && worktreeRemoved, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,
         mode: run.mode ?? 'work', verdict: outcome.result?.kind === 'review' ? outcome.result.verdict : null });

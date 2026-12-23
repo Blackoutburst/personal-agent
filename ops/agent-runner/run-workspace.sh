@@ -12,9 +12,12 @@ what=$1 ROOT=$2 ID=$3; shift 3
 G=$ROOT/runs/$ID.git
 
 stop() { printf '{"ok":false,"code":"%s","error":"%s"}\n' "$1" "$2"; exit 2; }
-# Git reads a repository's config whoever wrote it, and runs commands named there. So write it new before every use.
+# Git reads a repository's config whoever wrote it, and runs commands named there. So write it new before every use, with a rename:
+# another run may be reading the store.
 clean() { # repository, bare?, url
-  rm -rf "$1/config" "$1/config.worktree" "$1/hooks" && printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = %s\n[remote "origin"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' "$2" "$3" > "$1/config"
+  local new=$1/config.$ID.$BASHPID
+  rm -rf "$1/config.worktree" "$1/hooks" && printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = %s\n[remote "origin"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' "$2" "$3" > "$new" \
+    && { [ ! -d "$1/config" ] || rm -rf "$1/config"; } && mv -fT "$new" "$1/config"
 }
 has() { git --git-dir="$1" rev-parse --verify --quiet "$2^{commit}" > /dev/null; }
 
@@ -25,11 +28,11 @@ prepare)
   trap '[ $? = 0 ] || rm -rf "$G"' EXIT
   git init --quiet --bare --template= "$G" || stop FAILED "no new repository"
   clean "$G" false "$url" || stop FAILED "no new repository"
-  git --git-dir="$G" fetch --quiet --no-tags origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' >&2 || stop FETCH_FAILED "git could not fetch the repository"
-  if [ -d "$store" ]; then :; else git init --quiet --bare --template= "$store" || stop FAILED "no branch store"; fi
+  git --git-dir="$G" fetch --quiet --no-tags --no-write-fetch-head origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' >&2 || stop FETCH_FAILED "git could not fetch the repository"
+  [ -d "$store" ] || git init --quiet --bare --template= "$store" || stop FAILED "no branch store"
   clean "$store" true "$url" || stop FAILED "no branch store"
   # This run's own branch and the reviewed one must arrive whole. The others are only there to look at.
-  take() { git --git-dir="$G" fetch --quiet --no-tags "$store" "+refs/heads/$1:refs/heads/$1" >&2; }
+  take() { git --git-dir="$G" fetch --quiet --no-tags --no-write-fetch-head "$store" "+refs/heads/$1:refs/heads/$1" >&2; }
   if has "$store" "refs/heads/$branch"; then take "$branch" || stop DAMAGED "the branch in the store is damaged"; resumed=true; fi
   if [ -n "$review" ]; then take "$review" || stop NO_BRANCH "the branch to review is missing or damaged"; fi
   take 'agent/*' || echo "other agent branches were not fetched" >&2
@@ -37,7 +40,7 @@ prepare)
   head=$(git --git-dir="$G" rev-parse --verify --quiet "$from^{commit}") || stop NO_BASE "the base branch does not exist"
   git --git-dir="$G" update-ref "refs/heads/$branch" "$head" && git --git-dir="$G" symbolic-ref HEAD "refs/heads/$branch" || stop FAILED "could not set the branch"
   # Only for counting commits later; the merge fetches its own.
-  git --git-dir="$store" fetch --quiet --no-tags "$G" '+refs/remotes/origin/*:refs/remotes/origin/*' >&2 || true
+  git --git-dir="$store" fetch --quiet --no-tags --no-write-fetch-head "$G" '+refs/remotes/origin/*:refs/remotes/origin/*' >&2 || true
   printf '{"ok":true,"resumed":%s,"head":"%s"}\n' $resumed "$head" ;;
 start)
   TMP=$1 name=$2 branch=$3 head=$4; shift 4
@@ -57,7 +60,7 @@ finish)
   if [ -d "$G" ]; then
     clean "$G" false "$url" && clean "$store" true "$url" || stop FAILED "no branch store"
     if has "$G" "refs/heads/$branch"; then
-      git --git-dir="$store" fetch --quiet --no-tags "$G" "+refs/heads/$branch:refs/heads/$branch" >&2 || stop NOT_SAVED "the branch could not be saved; the repository of this run is kept"
+      git --git-dir="$store" fetch --quiet --no-tags --no-write-fetch-head "$G" "+refs/heads/$branch:refs/heads/$branch" >&2 || stop NOT_SAVED "the branch could not be saved; the repository of this run is kept"
     fi
     chmod -R u+rwX "$G" 2>/dev/null; rm -rf "$G"
   fi

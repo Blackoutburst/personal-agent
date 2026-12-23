@@ -9,13 +9,13 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
 - **User** `cchan-agents` (system user, locked password, `nologin` shell, no sudo). The owner account `ubuntu` is in
   its group, so it can read results (branches, logs) without sudo.
 - **Root** `/var/lib/cchan-agents` (0750, owned by the sandbox user):
-  - `home/`: `HOME` of every agent process (git identity "C-chan agents").
-  - `claude/`: `CLAUDE_CONFIG_DIR`, the sandbox's own Claude Code login. It is empty until the owner signs in once
+  - `home/`: `HOME` of the helper commands. Agent runs have their own, in their unit's `/tmp` ([#141](AGENT-REACH.md#each-run-starts-clean-141)).
+  - `claude/`: the sandbox's own Claude Code login; the rest of the config is new for each run. It is empty until the owner signs in once
     (#72). No owner credential is ever copied in. With the login relay on it holds no login
     ([AGENT-REACH.md](AGENT-REACH.md#the-login-relay-129)).
   - `repos/<repo>.git`: bare clones of the allowed repos over public HTTPS. The allowlist is `repos.json`
     (`{"name": "url"}`) when present, else `personal-agent` and `agent-board`.
-  - `worktrees/<repo>/<agent>-t<ticket>/`: one Git worktree per agent and ticket, on branch `agent/<agent>/t<ticket>`.
+  - `runs/<unit>.git`: the Git repository of an active run, deleted when it ends. `worktrees/` is used only by the manual commands below.
   - `logs/`: run logs (#72).
 - **Programs** `/usr/local/lib/cchan-sandbox/bin/`: root-owned `node` and `claude`, outside the root above, because agents own that
   folder and could rename what is in it ([AGENT-REACH.md](AGENT-REACH.md#the-programs-of-later-runs-130)).
@@ -87,13 +87,10 @@ uncommitted files but keeps the branch for review, unless `--delete-branch` is p
 
 ## How the runner (#72) uses it
 
-1. For a launch request (agent X, ticket Y, model Z): `worktree.mjs create` for the ticket's repo.
-2. Start headless Claude Code in that worktree as its own unit:
-   `cchan-sandbox-run --unit cchan-agent-<agent>-t<ticket> --cwd <worktree> --max-seconds <deadline> -- claude -p ...`.
-   The model, max turns and tools are `claude` flags. Concurrency is the runner's own counter, under the slice ceiling.
-   The unit name doubles as the run id: `systemctl is-active` is its status, `systemctl stop` stops it and kills every
-   child process.
-3. When the run ends: confirm the unit is gone, then `worktree.mjs remove`, and report cleanup to the Board.
+1. For a launch request (agent X, ticket Y, model Z): the `prepare` step of `ops/agent-runner/run-workspace.sh` makes the run's repository.
+2. The run is one unit, `cchan-agent-<run id>`: the `start` step makes HOME, config and checkout in the unit's private `/tmp` and becomes
+   `claude -p ...`. The unit's name is its handle: `systemctl is-active` is its status, `systemctl stop` stops it and every child process.
+3. When the run ends: confirm the unit is gone, then the `finish` step saves the branch and deletes the repository; report cleanup to the Board.
 4. Publishing: the sandbox holds no GitHub or SSH credentials. The finished branch stays in
    `/var/lib/cchan-agents/repos/<repo>.git`. Review and integration (rebase, tests, push as Blackoutburst) happen
    outside the sandbox, by the reviewer flow (#76) or the server agent.
@@ -102,10 +99,10 @@ uncommitted files but keeps the branch for review, unless `--delete-branch` is p
 `NoNewPrivileges` and cannot use sudo. The runner therefore runs as its own small service (#72) rather than inside
 the companion process.
 
-## Tests and the verification browser in a worktree (#78)
+## Tests and the verification browser in a checkout (#78)
 
-A fresh worktree has no `node_modules`. Run `node ops/sandbox/install-deps.mjs` once: it installs the lock file's pinned
-packages into `/var/lib/cchan-agents/deps/<lock sha256>` and links `./node_modules`, so `node --test` passes. The
+A fresh checkout has no `node_modules`. Run `node ops/sandbox/install-deps.mjs` once: it installs the lock file's pinned
+packages into `./node_modules`, so `node --test` passes. The
 browser used to operate the app is set up by `node ops/verify/verify.mjs setup`; see [VERIFICATION.md](VERIFICATION.md).
 
 ## Install, update and verify

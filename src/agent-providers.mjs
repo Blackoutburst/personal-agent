@@ -36,8 +36,9 @@ export const runEnv = () => ({
   MAVEN_OPTS: `-Duser.home=${HOME}`, GRADLE_USER_HOME: `${HOME}/.gradle`, GIT_SSH_COMMAND: 'ssh -F /dev/null'
 });
 
-// The second layer (#130, kept in #141): an `env` block in .claude.json or in the branch's own .claude/settings.json overrides the environment the runner
-// gives the CLI. An earlier run can no longer write the first, but a run that is active at the same moment can. Values in --settings win over it. The CLI cannot unset a variable this way,
+// The second layer (#130, kept in #141): an `env` block in .claude.json or in the branch's own .claude/settings.json overrides the
+// environment the runner gives the CLI. An earlier run can no longer write the first, but a run that is active at the same moment
+// can. Values in --settings win over it. The CLI cannot unset a variable this way,
 // so '' stands for "not set"; only variables for which that was seen to be harmless are here. The rest, with the reasons, is in
 // docs/AGENT-REACH.md. These values are visible to other processes: never a login or token.
 const EMPTY = [
@@ -82,7 +83,8 @@ export const claude = Object.freeze({
   // reports for it.
   // readOnly (#73): an agent without the commit action gets no file-editing tools. Its Bash can still run tests, so the
   // runner also checks afterwards that the branch did not change.
-  // --setting-sources (#130): the user's settings, skills and CLAUDE.md are not loaded; since #141 there are none. A read-only run (every review) does not load the repo's
+  // --setting-sources (#130): the user's settings, skills and CLAUDE.md are not loaded; since #141 there are none.
+  // A read-only run (every review) does not load the repo's
   // either: the reviewed branch could bring hooks along that run inside its own review. The prompt says to read CLAUDE.md.
   // --settings (#130): see pinnedEnv. `pinned` replaces single values, for tests that run the CLI outside the sandbox.
   command({ model, maxTurns, systemPrompt = null, readOnly = false, loginRelay = false, pinned = {} }) {

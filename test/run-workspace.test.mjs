@@ -4,7 +4,7 @@
 // /tmp is private and deleted); the runner looks for the deletion after every run and the start step refuses a shared /tmp.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -151,6 +151,29 @@ test('cleanup after a stop, a timeout and a runner restart: the folders are gone
 test('cleanup is not confirmed while the unit\'s /tmp is still there (#141)', { ...cli, timeout: 60_000 }, async t => {
   const w = await world(t, { keep: true }), run = await w.end(w.launch('a', 'T', {}));
   assert.equal(run.state, 'succeeded'); assert.deepEqual(run.cleanup, { unitGone: true, worktreeRemoved: false });
+});
+
+test('a runner restart while a run is being prepared cleans up too, and a refused start says why (#141)', async t => {
+  const w = await world(t), id = w.launch('a', 'T', {}), saved = join(w.dir, 'later.json');
+  await until(() => existsSync(join(w.root, 'runs')) && readdirSync(join(w.root, 'runs')).length, 'the repository'); writeFileSync(saved, readFileSync(w.state));
+  assert.equal(JSON.parse(readFileSync(saved)).runs[0].preparing, true);
+  await until(() => !w.r.get(id).preparing, 'prepared'); w.r.stop(id); await w.end(id); mkdirSync(join(w.root, 'runs', `cchan-agent-${id}.git`)); // as a killed step leaves it
+  const next = w.runner(saved); await next.recover(); const run = await w.end(id, next); assert.equal(run.state, 'interrupted'); clean(w, run); assert.equal('preparing' in run, false);
+  writeFileSync(join(w.dir, 'wrapper.cjs'), WRAPPER.replace('fs.mkdirSync(tmp);', "fs.mkdirSync(path.join(tmp, 'left-by-somebody'), { recursive: true });"));
+  const refused = await w.end(w.launch('b', 'T2', {})); assert.equal(refused.errorCode, 'WORKSPACE'); assert.match(refused.error, /is not empty/); clean(w, refused); assert.equal(w.seen.length, 0);
+});
+
+test('many runs that start and end at once share one store without errors, also when it does not exist yet (#141)', async t => {
+  const w = await world(t), text = readFileSync(SCRIPT, 'utf8');
+  const step = (...args) => new Promise(done => execFile('/bin/bash', ['-c', text, 'x', ...args], { env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }, (error, stdout, stderr) => { assert.ok(!error, `${args[0]} ${args[2]}: ${stdout}${stderr}`); done(JSON.parse(stdout)); }));
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    for (let round = 0; round < 3; round++) {
+      const branch = `agent/a${i}/t1`, id = `u${i}-${round}`, made = await step('prepare', w.root, id, 'demo', w.origin, branch, 'main'); assert.equal(made.resumed, round > 0);
+      const repo = join(w.root, 'runs', id + '.git'), next = w.git(repo, 'commit-tree', '-p', made.head, '-m', `${round}`, 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
+      await step('finish', w.root, id, 'demo', w.origin, branch); assert.equal(w.git(join(w.root, 'repos', 'demo.git'), 'rev-parse', branch), next);
+    }
+  }));
+  assert.deepEqual(readdirSync(join(w.root, 'repos', 'demo.git')).filter(name => name.startsWith('config')), ['config']);
 });
 
 test('the start step refuses a /tmp that is used or shared, and a branch that moved (#141)', async t => {
