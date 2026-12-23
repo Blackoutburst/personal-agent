@@ -100,7 +100,8 @@ kill at that moment does not lose it. If the folder stays unusable the guard giv
 **The owner's messages.** Messages sent while the server is up are stored and answered after the end, by whichever version won, or
 after 15 minutes without a result. The result is still told when it comes later.
 While the process is really down (seconds), the app shows an error and keeps the
-text to send again; Discord messages from that time are read afterwards. A group chat or game turn in the new process is not held and can
+text to send again; Discord messages from that time are read afterwards, also after a restore by hand. If that restore follows a failed
+rollback, they are read from the start of the whole outage, and the owner gets one message for both. A group chat or game turn in the new process is not held and can
 delay the confirmation turn.
 
 ## By hand (plain terminal, needs nothing but Python)
@@ -168,6 +169,8 @@ Off: `sudo touch /etc/cchan-server-actions.off` stops new restarts; one in progr
   could the rollback restart happen twice.
 - After 30 minutes without an end (a disk that stays full) the runner's log says `UNCONFIRMED`; the guard goes on and the owner is still told.
 - If the arming process is killed in the instant between taking the release lock and noting it, the lock stays: see `RELEASE_RUNNING` above.
+- Discord messages are read afterwards up to 100 per outage. If the companion went down by itself, without a restart of hers, a restore by
+  hand only reads those from the moment of the restore.
 - On her own wakes the tool needs a ticket in an approved project, like the other server actions.
 
 ## Not covered by the tests

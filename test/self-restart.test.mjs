@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -171,6 +172,42 @@ test('both halves: the real guard program, a fake systemctl, and the companion p
       await until(() => seen.includes('release')); assert.match(seen[2], /by hand/); assert.equal(readFileSync(path('owners.json'), 'utf8'), 'working'); assert.equal(readFileSync(path('run'), 'utf8'), '1x\nx\n');
     }
     await app.close();
+  }
+});
+
+test('a failed rollback, then a restore by hand: one message to the owner, and what was written on Discord in the whole outage is read', async t => {
+  for (const early of [true, false]) { // the companion comes up before or after the restore ended
+    const dir = tmp(t), sha = 'a'.repeat(40), path = (...names) => join(dir, ...names), folder = path('data', 'self-restart');
+    for (const name of ['data', 'units', 'state', `release/releases/${sha}`]) mkdirSync(path(name), { recursive: true });
+    symlinkSync(`releases/${sha}`, path('release', 'current')); writeFileSync(path('release', 'releases', sha, 'server.mjs'), ''); writeFileSync(path('units', 'personal-agent-account.service'), 'unit');
+    writeFileSync(path('owners.json'), 'working'); writeFileSync(path('boot'), 'b1'); writeFileSync(path('run'), '1');
+    // Every restart fails until the file `repaired` is there; the health check answers once `up` is there.
+    writeFileSync(path('systemctl'), `#!/bin/sh\ncd ${dir}\ncase "$1" in show) printf 'ActiveState=active\\nInvocationID=run%s\\nExecMainStartTimestampMonotonic=9000000000000000\\n' "$(cat run)";; restart) [ -e repaired ] || exit 1; echo x >> run;; esac\n`); chmodSync(path('systemctl'), 0o755);
+    const web = createServer((req, res) => res.writeHead(existsSync(path('up')) ? 200 : 503).end(JSON.stringify({ service: { mode: 'account' }, storage: { state: 'ready' } })));
+    await new Promise(done => web.listen(0, '127.0.0.1', done)); t.after(() => web.close());
+    const conf = { owner: userInfo().username, root: path('state'), release_root: path('release'), data: path('data'), files: [path('owners.json')], units: path('units'), systemctl: path('systemctl'), boot_id: path('boot'), health: `http://127.0.0.1:${web.address().port}/`, poll: 0.02 };
+    const guard = (...args) => new Promise(done => { const child = spawn(join(ROOT, 'ops', 'server-actions', 'cchan-companion-restart'), args, { env: { PATH: '/usr/bin:/bin', CCHAN_RESTART_TEST: JSON.stringify(conf) }, stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = ''; child.stdout.on('data', c => { out += c; }); child.on('close', () => done(out)); });
+    const status = () => share(folder).get('status.json');
+    assert.equal(JSON.parse(await guard('arm', '180', ID)).ok, true); await guard('drive'); const failed = status(); assert.equal(failed.state, 'rollback_failed'); assert.ok(failed.downSince);
+
+    const link = { companion_id: 'me', token: 'T', user_id: '100001', channel_id: '200001', problem: null }, seen = [], said = [], asked = [], kept = {};
+    const bridge = new DiscordBridge({ links: { all: () => [link], get: () => link }, files: { asr: null }, log: text => assert.fail(text), conversations: { taken: () => false, ongoingThread: () => 'th', handle: async (id, op) => { said.push(op.text); } },
+      fetchImpl: async url => { asked.push(String(url)); return new Response(JSON.stringify(/messages\?/.test(url) ? [{ id: '300002', author: { id: '100001' }, content: 'sent during the outage' }] : {}), { status: 200 }); } }); t.after(() => bridge.stop());
+    let caught = 0; const make = () => { const app = new SelfRestart({ dir: folder, pollMs: 10, owner: () => 'me', store: { get: () => kept.told, put: (a, b, value) => { kept.told = value; } }, turn: () => assert.fail('nothing to confirm'),
+      conversations: { hold: () => {}, release: () => {}, notice: (id, text) => seen.push(text) }, after: async ({ downSince }) => { await bridge.catchUp(downSince * 1000 - 5000); caught++; } }); t.after(() => app.close()); app.start(); return app; };
+    writeFileSync(path('repaired'), ''); const restored = guard('restore');
+    await until(() => status().state === 'checking'); if (early) make();
+    writeFileSync(path('up'), ''); assert.deepEqual(JSON.parse(await restored), { ok: true, state: 'rolled_back' });
+    if (!early) make();
+    await until(() => caught); bridge.settled({ companionId: 'me', requestId: 'discord-300002', state: 'cancelled' });
+    assert.equal(status().downSince, failed.downSince); assert.deepEqual(said, ['sent during the outage']);
+    assert.equal(/after=(\d+)/.exec(asked[0])[1], String(BigInt(Math.floor(failed.downSince * 1000 - 5000) - 1420070400000) << 22n), 'from the start of the outage');
+    assert.equal(seen.length, 1); assert.match(seen[0], /last working state is back.*by hand/); make(); assert.equal(seen.length, 1);
+
+    // Restored once more while the companion works: only the seconds of that restart are read again.
+    const before = Date.now() / 1000; await guard('restore'); assert.ok(status().downSince >= before);
+    writeFileSync(path('state', 'state.json'), JSON.stringify(failed)); await guard('restore'); assert.ok(status().downSince >= before, 'it came up by itself after the failed rollback and has read them');
   }
 });
 

@@ -701,7 +701,9 @@ class Guard:
                 raise nothing if is_full(error) else error
             if not locked:
                 raise Refused('RELEASE_RUNNING', 'A release is in progress. If none is, remove %s/.release-lock first.' % self.conf.release_root)
-            state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': ''}
+            # After a failed rollback the companion was away since then, unless it came up later and has read what it missed.
+            away = state.get('downSince') if state and state['state'] == 'rollback_failed' and not self.system.healthy() else None
+            state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': '', 'downSince': away or self.system.wall()}
         space = self.has_space(state)
         if not space and not going:
             self.attempt(self.owner, drop_lock, self.conf.release_root)
