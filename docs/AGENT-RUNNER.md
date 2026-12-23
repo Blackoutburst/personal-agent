@@ -30,7 +30,9 @@ agents cannot see it, because `ProtectHome` hides `/home`.
    own Board identity.
 3. **Workspace.** It makes a new Git repository for this run (`runs/<unit>.git`) on branch `agent/<agent>/t<number>`. An existing
    branch is resumed at the head the runner recorded for it, and refused or set aside otherwise
-   ([which branch a run may continue](AGENT-REACH.md#which-branch-a-run-may-continue)). HOME, the Claude config and the checkout (`/tmp/<agent>-t<number>`) are made in the unit's private `/tmp`
+   ([which branch a run may continue](AGENT-REACH.md#which-branch-a-run-may-continue)). The recorded head also covers a commit that another
+   run, active at the same moment, put on this branch; `maxConcurrent: 1` closes that
+   ([why](AGENT-REACH.md#every-route-that-was-open)). HOME, the Claude config and the checkout (`/tmp/<agent>-t<number>`) are made in the unit's private `/tmp`
    ([AGENT-REACH.md](AGENT-REACH.md#each-run-starts-clean-141)).
 4. **Runtime execution.** `reserve_execution` and `start_execution` record the run on the Board, which then shows
    capacity and heartbeats. If the Board refuses this (the profile has no Runtime grant), the run continues with lease
@@ -42,8 +44,8 @@ agents cannot see it, because `ProtectHome` hides `/home`.
 6. **Heartbeats.** Every minute the runner sends `heartbeat_execution`; if the Board says `should_stop`, the run is
    stopped. Every fifth minute it sends `renew_ticket` with a progress line (turn count). If the claim is lost, the
    run stops.
-7. **Cleanup.** When the process ends: check the unit is gone (stop it if not), save the branch in the bare clone, delete the
-   run's repository, read the branch head and commit count. Cleanup is *confirmed* only when the unit, that repository and the
+7. **Cleanup.** When the process ends: check the unit is gone (stop it if not), save the branch in the store (`repos/<repo>.git`) and read it back, record its head,
+   delete the run's repository, count the commits. A branch that cannot be saved is `NOT_SAVED` in the log, and cleanup is not confirmed. Cleanup is *confirmed* only when the unit, that repository and the
    unit's `/tmp` are gone.
    `finish_execution` reports `cleanup_confirmed` to the Board accordingly.
 8. **Board result.**
@@ -55,7 +57,7 @@ agents cannot see it, because `ProtectHome` hides `/home`.
    - Every step is also posted on the ticket's thread.
 
 Run states: `queued`, `preparing`, `running`, `stopping`, then `succeeded`, `blocked`, `failed` (`errorCode`
-`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `RUNNER_ERROR`), `timeout`, `stopped`,
+`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `STORE_DAMAGED` (links in the branch store, [what to do](AGENT-REACH.md#steps-for-the-owner-141)), `RUNNER_ERROR`), `timeout`, `stopped`,
 `cancelled` or `interrupted`.
 
 `USAGE_LIMIT` (the subscription quota is used up) and `RATE_LIMITED` (a transient API rate limit or overload, such as

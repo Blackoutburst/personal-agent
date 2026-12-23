@@ -90,7 +90,7 @@ uncommitted files but keeps the branch for review, unless `--delete-branch` is p
 1. For a launch request (agent X, ticket Y, model Z): the `prepare` step of `ops/agent-runner/run-workspace.sh` makes the run's repository.
 2. The run is one unit, `cchan-agent-<run id>`: the `start` step makes HOME, config and checkout in the unit's private `/tmp` and becomes
    `claude -p ...`. The unit's name is its handle: `systemctl is-active` is its status, `systemctl stop` stops it and every child process.
-3. When the run ends: confirm the unit is gone, then the `finish` step saves the branch and deletes the repository; report cleanup to the Board.
+3. When the run ends: confirm the unit is gone, then the `save` step puts the branch in the store and, once the runner recorded it, `remove` deletes the repository; report cleanup to the Board.
 4. Publishing: the sandbox holds no GitHub or SSH credentials. The finished branch stays in
    `/var/lib/cchan-agents/repos/<repo>.git`. Review and integration (rebase, tests, push as Blackoutburst) happen
    outside the sandbox, by the reviewer flow (#76) or the server agent.

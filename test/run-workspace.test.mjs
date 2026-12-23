@@ -340,9 +340,11 @@ test('the store is only objects and refs: links in it are refused, work from an 
   rmSync(join(store, 'objects'), { recursive: true }); renameSync(away, join(store, 'objects'));
   assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next); step('remove', 'u'); assert.equal(resume('v', next).head, next);
 
-  // A damaged object: the run's work is not deleted when it cannot be read back.
+  // One damaged file of an earlier commit, which a fetch of the new commit alone does not notice: the run's work is not deleted when it cannot be read back.
   const again = join(w.root, 'runs', 'v.git'), last = w.git(again, 'commit-tree', '-p', next, '-m', 'LAST', 'HEAD^{tree}'); w.git(again, 'update-ref', `refs/heads/${branch}`, last);
-  for (const file of readdirSync(join(store, 'objects', 'pack')).filter(name => name.endsWith('.pack'))) { const path = join(store, 'objects', 'pack', file), bytes = readFileSync(path); bytes.fill(0, 12, bytes.length - 20); rmSync(path); writeFileSync(path, bytes); }
+  renameSync(join(store, 'objects', 'pack'), away); mkdirSync(join(store, 'objects', 'pack'));
+  for (const file of readdirSync(away).filter(name => name.endsWith('.pack'))) execFileSync('git', ['--git-dir', store, 'unpack-objects', '-q'], { input: readFileSync(join(away, file)) });
+  const blob = w.git(store, 'rev-parse', `${next}:f`), loose = join(store, 'objects', blob.slice(0, 2), blob.slice(2)); rmSync(loose); writeFileSync(loose, 'damaged');
   assert.equal(step('save', 'v', 'demo', w.origin, branch).code, 'NOT_SAVED'); assert.equal(w.git(again, 'rev-parse', branch), last);
 });
 
