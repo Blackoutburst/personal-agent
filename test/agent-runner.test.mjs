@@ -9,6 +9,7 @@ import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/a
 import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
 import { BoardReporter, BoardWatch, runSummary } from '../src/agent-runner-board.mjs';
+import { runSchedulerMcp } from '../src/scheduler-mcp.mjs';
 import { eventsPrompt } from '../src/agent-runner-client.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -555,4 +556,37 @@ test('a refused launch carries the owner\'s exact non-approving answer (#119 r2)
   assert.equal(raised.length, 1, 'the launch still gets an open question');
   // JSON input cannot fake the answer.
   assert.throws(() => r.launch({ ...input, requestId: 'req-b' }), error => error.code === 'HARD_LIMIT' && !error.message.includes('earlier question'));
+});
+
+test('the owner\'s whole custom answer reaches C-chan through the scheduler tool, even with a long request id (#119 r3)', async t => {
+  const { r, reporter } = runner(t);
+  reporter.hardLimit = async () => {};
+  const answer = 'Not now. ' + 'Wait for the staging check first, then ask me again after the release. '.repeat(8) + 'END-OF-ANSWER';
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-' + 'a'.repeat(150), answer } });
+  const input = { agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet', instructions: 'Then deploy it to production.', requestId: 'req-long' };
+  const failure = await r.launchWithApproval(input).then(() => null, error => error);
+  const stdin = new PassThrough(), stdout = new PassThrough(); let raw = ''; stdout.setEncoding('utf8'); stdout.on('data', c => { raw += c; });
+  const running = runSchedulerMcp({ input: stdin, output: stdout, endpoint: 'http://127.0.0.1:49123/internal/scheduler', token: 'a'.repeat(64),
+    fetchImpl: async () => new Response(JSON.stringify({ error: { code: failure.code, message: failure.message } }), { status: 409 }) });
+  const send = value => stdin.write(JSON.stringify(value) + '\n');
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agents_launch', arguments: { requestId: 'k1', agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet' } } });
+  for (let i = 0; i < 20; i++) await tick();
+  stdin.end(); await running;
+  const reply = raw.split('\n').filter(Boolean).map(line => JSON.parse(line)).find(m => m.id === 2);
+  const shown = reply.result.content[0].text;
+  assert.ok(shown.startsWith('HARD_LIMIT:'));
+  assert.ok(shown.includes(JSON.stringify(answer)), 'the full answer is in the tool result');
+  assert.ok(shown.includes('not an approval'));
+});
+
+test('a CHOICES line starting just before or just after the 8000-character limit is read whole (#119 r3)', () => {
+  for (const start of [7990, 8010]) {
+    const line = 'CHOICES: sqlite | postgres | something-longer-than-the-gap';
+    const got = parseReport(`BLOCKED: ${'x'.repeat(start - 1)}\n${line}`);
+    assert.deepEqual(got.choices, ['sqlite', 'postgres', 'something-longer-than-the-gap'], `start ${start}`);
+    assert.equal(got.question.length, 2000);
+    assert.doesNotMatch(got.question, /CHOICES/);
+  }
 });

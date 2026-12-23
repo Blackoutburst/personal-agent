@@ -333,7 +333,7 @@ export async function runSchedulerMcp({ input = process.stdin, output = process.
       if (!response.ok) {
         // Say why (invalid, conflict, not found) so the model can fix its request; messages are fixed server text.
         const code = typeof data.error?.code === 'string' ? data.error.code.slice(0, 60) : 'UNAVAILABLE';
-        const message = typeof data.error?.message === 'string' ? data.error.message.slice(0, 200) : 'The request could not be completed.';
+        const message = typeof data.error?.message === 'string' ? data.error.message.slice(0, 8000) : 'The request could not be completed.';
         return result({ content: [{ type: 'text', text: `${code}: ${message}` }], isError: true });
       }
       return result({ content: [{ type: 'text', text: JSON.stringify(data) }], isError: false });

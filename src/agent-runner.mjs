@@ -58,11 +58,11 @@ const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '
 //   EVIDENCE: tests run, commits, proof
 export function parseReport(message) {
   const body = text(message, 40000);
-  const field = name => {
+  const field = (name, max = 8000) => {
     const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):|(?![\\s\\S]))`, 'm'));
-    return match ? match[1].trim().slice(0, 8000) : '';
+    return match ? match[1].trim().slice(0, max) : '';
   };
-  const blocked = field('BLOCKED');
+  const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
   if (blocked) {
     // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
     const { question, choices } = splitBlockedChoices(blocked);
