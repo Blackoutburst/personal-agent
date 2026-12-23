@@ -36,6 +36,15 @@ function keepRuns(runs) {
 const AGENT_BRANCH = /^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/;
 const MAX_EVENTS = 500;
 
+// The owner's answer goes to C-chan whole. The scheduler tool cuts messages at 8000 characters without a mark, so only an
+// answer too long for that is shortened here, and then the text says so.
+const ANSWER_SHOWN = 6000;
+function ownerAnswerText(answer) {
+  const whole = JSON.stringify(answer);
+  if (whole.length <= ANSWER_SHOWN) return whole;
+  return `${JSON.stringify(answer.slice(0, ANSWER_SHOWN - 200))} [answer shortened: first ${ANSWER_SHOWN - 200} of ${answer.length} characters shown]`;
+}
+
 export class AgentRunnerError extends Error {
   constructor(code, message) { super(message); this.name = 'AgentRunnerError'; this.code = code; }
 }
@@ -293,7 +302,7 @@ export class AgentRunner extends EventEmitter {
       Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId, mode }))
         .catch(error => this.#log(`hard-limit Needs-you for ${agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
       throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`
-        + (input[OWNER_ANSWER] ? ` The owner answered an earlier question (request ${input[OWNER_ANSWER].requestId}) with ${JSON.stringify(input[OWNER_ANSWER].answer)}. That is not an approval; read it and decide.` : ''));
+        + (input[OWNER_ANSWER] ? ` The owner answered an earlier question (request ${input[OWNER_ANSWER].requestId}) with ${ownerAnswerText(input[OWNER_ANSWER].answer)}. That is not an approval; read it and decide.` : ''));
     }
     // The roster (#73): the agent must exist and be active, and its policy decides model, repos, actions and limits.
     // An unknown name with a model becomes a per-task coder for this ticket, so a plain launch still works.

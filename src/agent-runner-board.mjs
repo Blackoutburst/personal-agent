@@ -131,7 +131,7 @@ export class BoardReporter {
     if (found) return { requestId: found.id };
     // The owner answered, but not with a whole "yes": nothing is approved, and C-chan gets the answer exactly as written.
     const last = answered[answered.length - 1];
-    return last ? { declined: { requestId: last.id, answer: String(last.answer ?? '').slice(0, 1000) } } : null;
+    return last ? { declined: { requestId: last.id, answer: String(last.answer ?? '') } } : null;
   }
 
   async begin(run) {

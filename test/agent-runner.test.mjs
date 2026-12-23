@@ -639,3 +639,24 @@ test('several active runs at the limit: each stays when it ends, also one that s
   const reloaded = new AgentRunner(options); t.after(() => reloaded.close());
   for (const run of runs) assert.equal(reloaded.get(run.id).state, 'succeeded');
 });
+
+test('an owner answer over 1000 characters reaches C-chan whole; an answer too long for the tool message is shortened with a note (#119 r4)', async t => {
+  const long = 'Not now. ' + 'Wait for staging, then ask again. '.repeat(45) + 'END-OF-ANSWER'; // about 1500 characters
+  assert.ok(long.length > 1000);
+  const question = escalationQuestion({ label: 'deployment' }, { agent: 'coder', number: 4, instructions: 'deploy' });
+  const human = { event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: 'n' } };
+  const ask = answer => new BoardReporter({ client: fakeBoard({
+    get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: [{ id: 'n', status: 'resolved', answer, question }] } }, list_activity: [human] }),
+    projects: ['P'], ownerId: 'o' }).ownerApproval({ ticketId: 'T', limit: { id: 'deployment', label: 'deployment' } });
+  assert.deepEqual(await ask(long), { declined: { requestId: 'n', answer: long } });
+  const { r, reporter } = runner(t);
+  reporter.hardLimit = async () => {};
+  const input = { agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet', instructions: 'Then deploy it to production.', requestId: 'req-long' };
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-1', answer: long } });
+  const whole = await r.launchWithApproval(input).then(() => null, error => error);
+  assert.ok(whole.message.includes(JSON.stringify(long)));
+  const huge = 'x'.repeat(9000) + 'END';
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-2', answer: huge } });
+  const cut = await r.launchWithApproval({ ...input, requestId: 'req-huge' }).then(() => null, error => error);
+  assert.ok(cut.message.length < 8000 && /answer shortened: first \d+ of 9003 characters/.test(cut.message));
+});
