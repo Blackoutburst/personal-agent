@@ -6,7 +6,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mergeAccepted } from '../src/agent-merge.mjs';
+import { mergeAccepted, mergeSettingsFor } from '../src/agent-merge.mjs';
 import { AgentRunner } from '../src/agent-runner.mjs';
 import { BoardReporter } from '../src/agent-runner-board.mjs';
 import { Manager } from '../src/agent-manager.mjs';
@@ -269,17 +269,19 @@ const workRun = (over = {}) => ({ id: 'coder-1-aaaaaa', agent: 'coder-1', ticket
 const reviewRun = (over = {}) => ({ id: 'rev-1-bbbbbb', agent: 'rev-1', role: 'reviewer', ticketId: TICKET, ticketNumber: 85, repo: 'personal-agent', base: 'main',
   mode: 'review', reviewBranch: BRANCH, reviewHead: HEAD, state: 'succeeded', endedAt: 2000, createdAt: 1500, result: { kind: 'review', verdict: 'approve' }, cleanup: {}, ...over });
 
-function setup(t, { runs = [workRun(), reviewRun()], head = HEAD, mergeResult = { status: 'merged', mergeCommit: 'c'.repeat(40), output: 'ok' }, merge: mergeConfig = {} } = {}) {
+function setup(t, { runs = [workRun(), reviewRun()], head = HEAD, mergeResult = { status: 'merged', mergeCommit: 'c'.repeat(40), output: 'ok' }, merge: mergeConfig = {}, extra = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'merge-gate-85-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'runs.json'), JSON.stringify({ runs, events: [], seq: 0 }));
   const roster = new Roster({ file: join(dir, 'roster.json') });
   roster.create({ name: 'merger-1', role: 'merger', kind: 'standing', model: 'sonnet' });
   roster.create({ name: 'coder-t85', role: 'coder', kind: 'task', ticketId: TICKET, model: 'sonnet' });
   const manager = new Manager({ file: join(dir, 'manager.json'), projects: ['proj'] });
-  const calls = { merge: [], board: [] };
+  const calls = { merge: [], board: [], release: [], deploy: [] };
   const ops = {
     async branchInfo() { return { head, commits: 1 }; },
     async merge(request) { calls.merge.push(request); return typeof mergeResult === 'function' ? mergeResult(request) : mergeResult; },
+    async releaseDesktop(request) { calls.release.push(request); return { status: 'released', commit: request.commit, output: '' }; },
+    async deployServer(request) { calls.deploy.push(request); return { status: 'deployed', commit: request.commit, output: '' }; },
     async unitActive() { return false; }, async stopUnit() {}
   };
   const reporter = {
@@ -287,7 +289,7 @@ function setup(t, { runs = [workRun(), reviewRun()], head = HEAD, mergeResult = 
     async finish(run) { calls.board.push(['finish', run.state, run.errorCode ?? null]); return { done: run.state === 'succeeded' }; }
   };
   const runner = new AgentRunner({ file: join(dir, 'runs.json'), ops, reporter, roster, manager, merge: mergeConfig === null ? null
-    : { origin: 'https://github.com/Blackoutburst/personal-agent.git', identity: { name: 'Blackoutburst', email: 'github@blackoutburst.dev' }, ...mergeConfig } });
+    : { origin: 'https://github.com/Blackoutburst/personal-agent.git', identity: { name: 'Blackoutburst', email: 'github@blackoutburst.dev' }, ...mergeConfig }, ...extra });
   t.after(() => runner.close());
   const accept = (over = {}) => manager.decide({ kind: 'accept', ticketId: TICKET, reviewRunId: 'rev-1-bbbbbb', reason: 'approved', ...over }, runner.list());
   const launch = (over = {}) => runner.launch({ mode: 'merge', agent: 'merger-1', ticketId: TICKET, repo: 'personal-agent', branch: BRANCH, ...over });
@@ -496,4 +498,123 @@ test('SandboxOps.merge default node is visible inside the sandbox: /opt is hidde
   assert.ok(bound.some(b => under(node, b)), 'the default node is under a BindPaths entry, re-exposed after the hidden /var/lib');
   assert.ok(!hidden.some(h => under(h, '/opt') && under(node, h)), 'and not under /opt');
   assert.ok(props.includes('PATH=/var/lib/cchan-agents/bin:'), 'the same dir is first on the sandbox PATH');
+});
+
+// ---------- Other repos (#116) ----------
+
+const UHCOS = 'https://github.com/Blackoutburst/uhcos.git';
+const PERSONAL = 'https://github.com/Blackoutburst/personal-agent.git';
+const uhcosRuns = () => [workRun({ repo: 'uhcos', base: 'network' }), reviewRun({ repo: 'uhcos', base: 'network' })];
+const uhcosMerge = { repos: { uhcos: { origin: UHCOS, branch: 'network', prepareCommand: ['sudo-free-prepare'], testCommand: ['make', 'all'] } } };
+
+test('merge settings: a repo without settings of its own is refused with a reason and never uses the personal-agent origin (#116)', t => {
+  const s = setup(t, { runs: uhcosRuns() });
+  s.accept();
+  assert.throws(() => s.launch({ repo: 'uhcos' }), error => error.code === 'FORBIDDEN' && /uhcos/.test(error.message) && /config\.merge\.repos\.uhcos/.test(error.message));
+  assert.equal(s.calls.merge.length, 0);
+  // a repo entry without its own test command is refused too (no node --test default for another repo)
+  const noTest = setup(t, { runs: uhcosRuns(), merge: { repos: { uhcos: { origin: UHCOS } } } });
+  noTest.accept();
+  assert.throws(() => noTest.launch({ repo: 'uhcos' }), error => error.code === 'FORBIDDEN' && /testCommand/.test(error.message));
+  // an entry without origin does not borrow the top-level origin
+  const noOrigin = setup(t, { runs: uhcosRuns(), merge: { repos: { uhcos: { testCommand: ['make'] } } } });
+  noOrigin.accept();
+  assert.throws(() => noOrigin.launch({ repo: 'uhcos' }), error => error.code === 'FORBIDDEN' && /origin/.test(error.message));
+});
+
+test('merge settings: uhcos merges with its own origin, branch and commands; personal-agent keeps the top-level config (#116)', async t => {
+  const s = setup(t, { runs: uhcosRuns(), merge: { ...uhcosMerge, prepareCommand: ['node', 'ops/sandbox/install-deps.mjs'], nodePath: '/n/node' } });
+  s.accept();
+  const run = s.launch({ repo: 'uhcos' });
+  assert.equal(run.base, 'network');
+  await s.ended();
+  const call = s.calls.merge[0];
+  assert.equal(call.origin, UHCOS); assert.equal(call.base, 'network'); assert.deepEqual(call.testCommand, ['make', 'all']);
+  assert.deepEqual(call.prepareCommand, ['sudo-free-prepare']); assert.equal(call.nodePath, '/n/node'); assert.equal(call.identity.name, 'Blackoutburst');
+  // the old single config still works for personal-agent, on main, with node --test
+  const p = setup(t, { merge: { ...uhcosMerge, prepareCommand: ['node', 'ops/sandbox/install-deps.mjs'] } });
+  p.accept();
+  assert.equal(p.launch().base, 'main');
+  await p.ended();
+  const old = p.calls.merge[0];
+  assert.equal(old.origin, PERSONAL); assert.equal(old.base, 'main'); assert.deepEqual(old.testCommand, ['node', '--test']); assert.deepEqual(old.prepareCommand, ['node', 'ops/sandbox/install-deps.mjs']);
+});
+
+test('merge settings: server deploy and desktop release only follow a personal-agent merge (#116)', async t => {
+  const extra = { release: { desktop: true, dataDir: '/x' }, deploy: { server: true, stateFile: '/nonexistent/deploy.json' } };
+  const s = setup(t, { runs: uhcosRuns(), merge: uhcosMerge, extra });
+  s.accept();
+  s.launch({ repo: 'uhcos' });
+  await s.ended(); await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(s.calls.merge.length, 1);
+  assert.equal(s.calls.release.length, 0); assert.equal(s.calls.deploy.length, 0);
+  const p = setup(t, { merge: uhcosMerge, extra: { release: extra.release } });
+  p.accept();
+  p.launch();
+  await p.ended(); await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(p.calls.release.length, 1);
+  assert.equal(p.calls.release[0].origin, PERSONAL);
+});
+
+test('work launches default to the repo target branch; an explicit base wins (#116)', t => {
+  const s = setup(t, { merge: uhcosMerge });
+  const work = over => s.runner.launch({ agent: 'coder-t1', ticketId: 'ticket-x', model: 'sonnet', ...over });
+  assert.equal(work({ repo: 'uhcos' }).base, 'network');
+  const s2 = setup(t, { merge: uhcosMerge });
+  assert.equal(s2.runner.launch({ agent: 'coder-t2', ticketId: 'ticket-y', model: 'sonnet', repo: 'uhcos', base: 'main' }).base, 'main');
+  const s3 = setup(t, { merge: uhcosMerge });
+  assert.equal(s3.runner.launch({ agent: 'coder-t3', ticketId: 'ticket-z', model: 'sonnet', repo: 'personal-agent' }).base, 'main');
+  const s4 = setup(t, { merge: uhcosMerge });
+  assert.equal(s4.runner.launch({ agent: 'coder-t4', ticketId: 'ticket-w', model: 'sonnet', repo: 'other' }).base, 'main');
+});
+
+test('merge: lands on the configured target branch of a repo without package.json, using make; main is untouched (#116)', async t => {
+  const r = repos(t);
+  git(r.seed ?? join(r.root, 'seed'), 'checkout', '-b', 'network');
+  const seed = join(r.root, 'seed');
+  rmSync(join(seed, 'package.json')); rmSync(join(seed, 'a.test.mjs'));
+  writeFileSync(join(seed, 'Makefile'), 'test:\n\ttest -f feature.txt\n');
+  git(seed, 'add', '-A'); git(seed, 'commit', '-m', 'network: make'); git(seed, 'push', 'origin', 'network');
+  git(r.sandbox, 'fetch', '--quiet', r.origin, 'network:network');
+  const mainBefore = r.mainOf();
+  git(join(r.root, 'agent'), 'fetch', '--quiet', 'origin');
+  const agent = join(r.root, 'agent');
+  git(agent, 'checkout', '-B', BRANCH, 'origin/network');
+  writeFileSync(join(agent, 'feature.txt'), 'f\n'); git(agent, 'add', '.'); git(agent, 'commit', '-m', 'feature');
+  git(agent, 'push', '--quiet', '--force', r.sandbox, `${BRANCH}:refs/heads/${BRANCH}`);
+  const head = git(agent, 'rev-parse', 'HEAD');
+  const result = await merge(r, head, { base: 'network', testCommand: ['make', 'test'] });
+  assert.equal(result.status, 'merged', result.output);
+  assert.equal(git(r.origin, 'rev-parse', 'refs/heads/network'), result.mergeCommit);
+  assert.equal(r.mainOf(), mainBefore, 'main is not touched');
+  assert.equal(git(r.origin, 'show', 'refs/heads/network:feature.txt'), 'f');
+  // a failing make target is a test failure and nothing is pushed
+  git(agent, 'fetch', '--quiet', 'origin');
+  git(agent, 'checkout', '-B', BRANCH, 'origin/network');
+  writeFileSync(join(agent, 'other.txt'), 'o\n'); git(agent, 'add', '.'); git(agent, 'commit', '-m', 'other');
+  git(agent, 'push', '--quiet', '--force', r.sandbox, `${BRANCH}:refs/heads/${BRANCH}`);
+  const networkBefore = git(r.origin, 'rev-parse', 'refs/heads/network');
+  const bad = await merge(r, git(agent, 'rev-parse', 'HEAD'), { base: 'network', testCommand: ['make', 'nope'] });
+  assert.equal(bad.status, 'tests_failed');
+  assert.equal(git(r.origin, 'rev-parse', 'refs/heads/network'), networkBefore);
+});
+
+test('merge settings: inherited names are not repo entries and get the normal refusal (#116)', t => {
+  for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    const { settings, refusal } = mergeSettingsFor(uhcosMerge, name);
+    assert.equal(settings, undefined, name);
+    assert.match(refusal, new RegExp(`Merging is not set up for ${name}`));
+  }
+  const s = setup(t, { runs: [workRun({ repo: 'constructor' }), reviewRun({ repo: 'constructor' })], merge: uhcosMerge });
+  s.accept();
+  assert.throws(() => s.launch({ repo: 'constructor' }), error => error.code === 'FORBIDDEN' && /not set up for constructor/.test(error.message));
+  assert.equal(s.calls.merge.length, 0);
+});
+
+test('merge gate: a review run for another repo than the one named is refused (#116)', t => {
+  // the accepted approval is for personal-agent work; naming uhcos (which has settings) must not merge it there
+  const s = setup(t, { merge: uhcosMerge });
+  s.accept();
+  assert.throws(() => s.launch({ repo: 'uhcos' }), error => error.code === 'INVALID' && /was for personal-agent, not uhcos/.test(error.message));
+  assert.equal(s.calls.merge.length, 0);
 });

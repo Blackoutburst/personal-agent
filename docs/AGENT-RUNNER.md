@@ -135,6 +135,61 @@ the run fails with `POLICY`, whatever the agent reported.
   thread says why, and the Manager line is `merge_failed`. Retrying after an interruption is safe: a head that is
   already part of `main` is reported as merged.
 
+**Other repos (#116).** The top-level `config.merge` (`origin`, `prepareCommand`, `testCommand`, optional `branch`, default
+`main`) is the settings of `personal-agent` and works unchanged. Every other repo needs its own entry,
+`config.merge.repos.<repo>`: `origin` (required), `testCommand` (required; no `node --test` default for another repo),
+`branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity` and `nodePath` are shared from
+`config.merge`. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
+`personal-agent` origin. The merge, the push and the `base` of its work and review launches use that repo's target branch
+(an explicit `base` on a work launch still wins); `main` is not touched when another branch is configured. The server
+deploy and the desktop release after a merge only ever run for `personal-agent`.
+
+**Add a repo (example: uhcos, UnholyC OS, on branch `network`).** The owner runs these once; agents never get GitHub credentials.
+
+1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)). As root, write `/var/lib/cchan-agents/repos.json`
+   with ALL repos, because a `repos.json` that exists replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`),
+   so an entry left out is no longer allowed:
+   ```json
+   {
+     "personal-agent": "https://github.com/Blackoutburst/personal-agent.git",
+     "agent-board": "https://github.com/Blackoutburst/agent-board.git",
+     "uhcos": "https://github.com/Blackoutburst/uhcos.git"
+   }
+   ```
+   Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
+2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/network` from a clone of uhcos,
+   then fetch it into the sandbox clone (`sudo -u cchan-agents git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`).
+3. As root, install what its build and tests need, system-wide (the sandbox user has no sudo and no writable system).
+   The list comes from what the `network` branch uses (`GNUmakefile`, `kernel/get-deps`, `sdk/unholy-cc`):
+   `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
+   `build-essential`/`make`: GNU make and the host C compiler (`HOST_CC := cc`, builds `limine`); nasm is not needed (the `network` branch has no `.asm` files). `clang` and `lld`: `sdk/unholy-cc` (`CC=clang`, `LD=ld.lld`); `xorriso`: the ISO; `mtools`: `mformat`/`mcopy`
+   for the disk images; `gdisk`: `sgdisk` for the `.hdd`; `curl`: downloads of limine and the OVMF firmware; `git`:
+   `kernel/get-deps` clones its helper repos. `qemu-system-x86` is not needed by `make all`; it is there for the headless
+   boot test that is coming (`make run` also uses it). The build downloads from GitHub, which the sandbox network allows.
+   Measured on this server (Ubuntu 22.04, `network` @ e16d653): with the default `cc` the build fails (see `CC=gcc` below); with `CC=gcc CXX=g++`, or `TOOLCHAIN=llvm`, it builds and merges. The ISO builds in about 45 s and boots in QEMU without KVM, stopping at "no FAT32 disk found" because no data disk was attached.
+4. Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
+   `"merge": { ..., "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
+   `CC=gcc CXX=g++` is needed on Ubuntu 22.04: there `cc`/`c++` are GCC 10.5, which rejects the kernel's
+   general-regs-only attribute, while `gcc`/`g++` are 11.4. The build needs GCC 11 or newer, or clang (use
+   `["make","all","TOOLCHAIN=llvm"]` instead). Installing `build-essential` alone does not change the default `cc`.
+   `make all` only builds (the network branch has no `test` target). Once uhcos has a headless boot test, change
+   `testCommand` to that target. Add `"prepareCommand": [...]` only if the repo needs a step before its tests.
+5. **unholyc must be on the sandbox PATH.** It is a separate repo (https://github.com/Blackoutburst/unholyc), not part of
+   uhcos, and `sdk/unholy-cc` dies with "unholyc not found in PATH" for `.uhc` sources without it (the uhcos programs and `make sdk` use `.uhc` files). `make all` itself needs it too: `kernel/GNUmakefile` always runs
+   it and stops with "unholyc failed" without it. The sandbox hides `/home` and `/opt`, and its root is `/var/lib/cchan-agents`,
+   so an install under your home (the installer's default, `$HOME/.local`) is invisible there. Build it as yourself and
+   install it into a root-owned prefix that is on the sandbox PATH, e.g. `/usr/local` (the sandbox sees the system `/usr`):
+   `git clone https://github.com/Blackoutburst/unholyc.git /tmp/unholyc && cd /tmp/unholyc && bash build-all.sh && sudo bash install.sh /usr/local`
+   (needs `g++`/`c++` and `ar`, both from `build-essential`; its stdlib is found in `/usr/local`, one of the places
+   `unholyc` searches). `install.sh` also appends to your own shell profile when the prefix is not on your PATH; that is harmless.
+   Check as the sandbox user: `sudo cchan-sandbox-run -- sh -c 'command -v unholyc && unholyc --version'`.
+   Measured: unholyc @ 34e2fab builds with `build-all.sh`; `install.sh` works with a temporary prefix; `/usr/local` is visible in the
+   sandbox and `/usr/local/bin` is on its PATH. Not verified: `install.sh /usr/local` run as root, a merge through the real
+   sudo wrapper, and a real push to GitHub.
+6. Restart the runner (`sudo systemctl restart cchan-agent-runner`), then check with a work launch on `uhcos`: its
+   worktree should be based on `origin/network`.
+7. Make sure the agents' roster entries allow the repo (merger and coders have no repo limit by default).
+
 `config.merge` (see `ops/agent-runner/config.example.json`): `identity`, `nodePath` (optional; the node binary that runs a leading `node` in `prepareCommand`/`testCommand`. Default: `/var/lib/cchan-agents/bin/node` (the root-owned node that is also first on the sandbox PATH), passed as an explicit argv word through `cchan-sandbox-run`, so a bare `node` is never used, and `null`/empty in the config means the default, not bare `node` (#92). It must be visible inside the sandbox: `ops/sandbox/properties` hides `/opt` (and the rest of `/var/lib` except the bound `/var/lib/cchan-agents`), so the runner's own `process.execPath` under `/opt/...` does not work there; a custom path must live under `/var/lib/cchan-agents` and be executable by the sandbox user. Before any step the merge runs `node --version` in the test copy and refuses with a readable `MERGE_ERROR` naming the version found if it is older than `package.json` `engines.node`, or cannot be run), `testCommand` (default `["node","--test"]`),
 `prepareCommand` (runs before the tests; the example config uses `["node","ops/sandbox/install-deps.mjs"]` to link
 `node_modules`; its failure is `MERGE_ERROR`, not a test failure. Without it, a test run that cannot start because
