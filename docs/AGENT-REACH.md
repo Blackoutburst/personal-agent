@@ -63,6 +63,20 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    folder in its place, so an agent could swap the `claude` or `node` of later runs. Read from the permissions, not tried.
    With the relay on, a swapped CLI still finds no login, but it can falsify other runs. A fix would make the root folder
    root-owned.
+7. **The merge's test run loaded the agents' package cache (found in #120, fixed in #128).** `deps/<lock-sha>/node_modules`
+   is writable by the sandbox user and was linked into every worktree and into the merge's test copy, so an agent could change
+   a package there and the run that decides a merge would load it. `test/install-deps.test.mjs` shows it. **Now:** the merge
+   runs `node ops/sandbox/install-deps.mjs --fresh` as its `prepareCommand`: it deletes any `node_modules` in the throw-away
+   test copy and runs `npm ci --ignore-scripts --no-bin-links` from the merged commit's lock file straight into it. The shared
+   cache is neither read nor written. npm checks each package against the lock file's integrity hashes, also when it reuses a
+   download from its own cache, so a changed cached download is refused. Install scripts do not run. There is no gap between
+   check and use, because nothing is checked: the copy is new for each merge attempt. Why not verify the cache: a check leaves
+   a window in which an agent can change a file before it is loaded, and hashing 500 MB costs about what an install does.
+   **Time added per merge:** about 3.4 s (3.3 to 4.3 s measured, with a warm and an empty npm download cache) on one
+   merge; three installs started at once on the busy server took 22 s. Agent worktrees still use the shared cache, which is fine
+   for them: their test runs decide nothing. The tampered-cache test is `test/install-deps.test.mjs`.
+   **Owner step:** the runner config must say `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]`; see
+   "Steps for the owner (#128)" below. Until then merges still use the cache and this gap is open.
 
 ## The login relay (#129)
 
@@ -255,3 +269,13 @@ The sandbox then holds a login that agents can read again: gap 4 is open.
   server (step 4 does that), a real model answer through the relay (step 7), and the provider accepting and reporting usage for a
   `setup-token` login (step 9). The steps were checked against the code, the deploy scripts and the installed runner unit, but
   not run as a whole.
+
+## Steps for the owner (#128)
+
+No `setup.sh` run is needed. After this is merged and deployed:
+
+1. Edit `/home/ubuntu/.config/cchan-agent-runner/config.json`: in `merge`, set
+   `"prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"]` (and in any `merge.repos.<name>` that used
+   `install-deps.mjs`). A prepareCommand without `--fresh` keeps the old behaviour.
+2. `sudo systemctl restart cchan-agent-runner` when no agent is running.
+3. Check: the next merge's log shows `{"ok":true,"fresh":true,...}` from the prepare step.

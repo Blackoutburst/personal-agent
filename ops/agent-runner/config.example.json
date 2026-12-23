@@ -5,7 +5,7 @@
   "watchSeconds": 20,
   "loginRelay": false,
   "manager": { "premiumMaxWeekly": 0.8 },
-  "merge": { "origin": "https://github.com/Blackoutburst/personal-agent.git", "identity": { "name": "Blackoutburst", "email": "github@blackoutburst.dev" }, "prepareCommand": ["node", "ops/sandbox/install-deps.mjs"], "testCommand": ["node", "--test"], "nodePath": "/var/lib/cchan-agents/bin/node",
+  "merge": { "origin": "https://github.com/Blackoutburst/personal-agent.git", "identity": { "name": "Blackoutburst", "email": "github@blackoutburst.dev" }, "prepareCommand": ["node", "ops/sandbox/install-deps.mjs", "--fresh"], "testCommand": ["node", "--test"], "nodePath": "/var/lib/cchan-agents/bin/node",
     "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "prepareCommand": null, "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } },
   "release": { "desktop": false, "dataDir": "/home/ubuntu/personal-agent-data" },
   "deploy": { "server": false, "releaseRoot": "/home/ubuntu/personal-agent", "dataDir": "/home/ubuntu/personal-agent-data", "idleWaitMs": 300000, "runnerWaitMs": 1800000 },
