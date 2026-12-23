@@ -6,7 +6,8 @@
 #   finish  ROOT ID REPO URL BRANCH                        the run's branch goes back to the store, its repository is deleted;
 #                                                          BRANCH - : the run never started, there is nothing to save
 # ROOT/repos/REPO.git is only a store for agent branches. Earlier runs can write there, so nothing in it is used but the
-# branches: a fetch computes every object's hash again, and a branch is only continued or reviewed at the head the runner recorded. TMP is the unit's private /tmp, which systemd deletes with the unit.
+# branches: a fetch computes every object's hash again, and a branch is only continued or reviewed at the head the runner recorded.
+# TMP is the unit's private /tmp, which systemd deletes with the unit.
 # prepare and finish print one JSON line; start prints nothing on stdout unless it refuses.
 # This text is an argument of a systemd unit, and systemd changes arguments: a variable in braces is replaced by the unit's
 # environment unless a colon follows its name, and two dollar signs become one. So write $name, and BASHPID for the process number. Tested.

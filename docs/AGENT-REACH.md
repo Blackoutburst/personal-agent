@@ -169,21 +169,43 @@ Until #141 all runs used one HOME, one Claude config folder and one clone. That 
 
 ## Each run starts clean (#141)
 
-**The rule:** a run reads nothing that an earlier run could have written, except its own branch and data that is checked or never run.
-**State: works as soon as the release is live; nothing has to be installed.** Two things stay open: runs that are active at the same moment,
-and the shared login file (both below).
+**The rule:** a run reads nothing that an earlier run could have written, except the work on its own branch (or the branch it reviews) as
+the runner recorded it, and data that is checked or never run.
+**State: works as soon as the release is live; nothing has to be installed.** What stays open: runs that are active at the same moment, the
+shared login file, what a branch's own commits contain, and `/dev/shm` (all in the table below).
 
 | Part of a run | Where it is now | Who could have written there before |
 |---|---|---|
 | HOME, Claude config, checkout, npm/Maven/Gradle/browser downloads | The unit's own `/tmp` (`/tmp/home`, `/tmp/claude`, `/tmp/<agent>-t<number>`) | Nobody: systemd makes it empty for this unit and deletes it with the unit, also after a timeout, a stop or a restart of the runner |
 | Git repository | `/var/lib/cchan-agents/runs/<unit>.git`, new for each run, deleted by the cleanup | Nobody: `origin` is fetched from the owner's address, agent branches from the store |
 | The steps that make all this | `ops/agent-runner/run-workspace.sh`, passed as text from the runner's release under `/home` | Only the owner |
-| Agent branches | `/var/lib/cchan-agents/repos/<repo>.git`, now only a store | Earlier runs. A fetch recomputes every hash; the store's config, hooks, tags, attributes and replaced commits are not used |
+| Agent branches | `/var/lib/cchan-agents/repos/<repo>.git`, now only a store | Earlier runs. A fetch recomputes every hash; the store's config, hooks, tags, attributes and replaced commits are not used. A branch is continued or reviewed only at the head the runner recorded, see [below](#which-branch-a-run-may-continue) |
 | Login | One file, `/var/lib/cchan-agents/claude/.credentials.json` | Earlier runs, see below |
 
 A run does not start when its `/tmp` is not empty or not private, or when the checkout is not the prepared commit. Cleanup counts as
-confirmed only when the unit, its repository and its `/tmp` are gone. If the branch cannot be saved, the run's repository is kept and
-cleanup is not confirmed.
+confirmed only when the unit, its repository and its `/tmp` are gone. If the branch cannot be saved, also because the repository is
+damaged or the branch in it is gone, the run's repository is kept and cleanup is not confirmed. The same when a link is in its place: the
+link is not followed.
+
+### Which branch a run may continue
+
+Every run can write to the branch store, so a branch name there proves nothing. When a run ends, the runner reads the head from that run's
+own repository and records it in its state file under `/home`, which agents cannot see. The record is one line per branch and is **not**
+pruned with the old runs.
+
+| Branch in the store | Work run | Review of it |
+|---|---|---|
+| At the recorded head | Resumed | Reviewed |
+| At another head | Refused: `BRANCH_CHANGED`, with both commits | Refused: `BRANCH_CHANGED` |
+| Recorded, but gone | Refused: `BRANCH_GONE`, with the last commit | Refused: `NO_BRANCH` |
+| There, but never recorded | Not used. The run starts from the base branch, and the found one is kept as `agent/<agent>/t<number>-found-<commit>`. The ticket thread and the runner's log name it | Refused: `NOT_RECORDED` |
+
+- **Branches from before this change:** at its first start the runner takes the heads from the finished runs in its state file. Those are
+  trusted as they are. A branch whose run was already pruned then counts as never recorded: it is set aside, not lost.
+- **After a refusal** nothing was changed. Launch an agent with another name on the ticket; it can look at the old branch, and at the
+  commit in the message if it is still in the store. Whether to take work from there is a decision for C-chan or the owner: that branch may be planted.
+- **A false refusal is possible:** if the runner is killed in the moment between saving a branch and writing its record, the next run on
+  that branch is refused (or, after a first run, the branch is set aside). The work is still in the store.
 
 **What changes in use:** a branch reaches the store when its run ends, not while it works. Transcripts are deleted with the run; turn
 counts, usage and reports are not affected, the runner reads those from the output. Packages cost about 6 s per run and the
@@ -201,6 +223,10 @@ verification browser about 19 s and 320 MB of disk while the run lasts (measured
 | Config and hooks of the shared clone; tags or branches named like `origin/main` | Closed: see the table above |
 | `deps/`, `verify/` | Closed for this repo: its tools no longer use them. **Open** for a repo whose own scripts name a folder there, such as `browser/` (Pixel Starship). A root-owned copy, as for its merge check (#136), closes it |
 | `repos.json` | Closed for repos with an `origin` in the runner's merge config and for the built-in two. **Open** for others: an agent could change where they come from. Give each repo its merge setting |
+| A branch planted or rewritten in the store by a run on another ticket | Closed: only the recorded head is used, see above. A run can still damage the store, which stops work or loses it (gap 3), but does not steer a later run |
+| What a branch's own commits contain | **Open** on purpose: `CLAUDE.md` and `.claude/` committed by a run are read when the same agent resumes that ticket, and by the review of that branch. They are the work itself. The pins below limit an `env` block there; hooks and text are not limited. A reviewer's approval of a branch with changes in those files deserves a second look |
+| Other agents' branches | Each run gets a copy to look at, as they are in the store. None is checked out, so the CLI does not load anything from them. A run that reads one should treat it as unchecked text |
+| `/dev/shm` | **Open:** writable, shared by all units, and not emptied after a run. The runner, its script and the CLI's settings read nothing there, so files left there do nothing by themselves. A program that opens a *fixed* name there could meet one an earlier run left; and full, it takes memory from everybody. An own empty one per unit (`TemporaryFileSystem=/dev/shm` in `ops/sandbox/properties`) would close it; that is a change to the sandbox for the owner to decide, not made or tried here |
 | The login file | **Open**, see below |
 | Runs that are active at the same moment | **Open**, see below |
 | The merge check, the desktop release (gap 10) | Not changed |
@@ -246,7 +272,8 @@ None are needed to turn it on. As `ubuntu`, after the deploy:
    ```
 
 **Undo #141:** go back to the release before it ([OPERATIONS.md](OPERATIONS.md#release-tool)), when no agent is running. It finds the stores as
-it left them. If you did step 3, undo that too.
+it left them. If you did step 3, undo that too. The older release drops the recorded heads; a later return to this one takes them from the
+run records again, as at the first start.
 
 ### Checked, and not checked (#141)
 
@@ -255,6 +282,10 @@ it left them. If you did step 3, undo that too.
   hooks, config, attributes, tags and replaced commits in the store. A later work run, a review and a resumed run on the same branch see
   none of it. Three runs at once; a stop, a timeout and a runner restart; the login in one file and in no argument, log or leftover. Putting
   the shared config, HOME, store tags, store config or a login copy back makes these tests fail.
+- **Checked** the same way: a run on ticket 1 pushes a commit with a `SessionStart` hook and a changed `CLAUDE.md` to the branch of ticket 2,
+  once before its first run and once between two runs. The hook does not run and the text reaches no prompt; the first is set aside, the
+  second refused, also for a review. Without the head check these tests fail. Also: a pruned record, a state file without heads, a damaged
+  repository, a link in its place.
 - **Not checked, because it needs root:** a stand-in played systemd. That `/tmp` is private was seen in a live run on this server; that systemd deletes it is
   its documented behaviour, and the runner looks after every run (step 1 shows it). A run through the real `sudo` and wrapper was not tried.
 - **Not checked:** a real renewal of a login (only the lock), the relay on the server, and the other repos' own scripts.

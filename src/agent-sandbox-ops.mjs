@@ -88,7 +88,8 @@ export class SandboxOps {
     return { branch: `agent/${agent}/t${ticket}` };
   }
 
-  // After the unit is gone: keep the branch (and return its head, read from the run's own repository), delete the run's repository, and see that systemd deleted its private /tmp.
+  // After the unit is gone: keep the branch (and return its head, read from the run's own repository), delete the run's repository,
+  // and see that systemd deleted its private /tmp.
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
   async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');

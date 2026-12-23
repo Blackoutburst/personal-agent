@@ -29,7 +29,8 @@ agents cannot see it, because `ProtectHome` hides `/home`.
 2. **Claim.** The runner reads the ticket and refuses projects outside its config. Then it claims the ticket with its
    own Board identity.
 3. **Workspace.** It makes a new Git repository for this run (`runs/<unit>.git`) on branch `agent/<agent>/t<number>`. An existing
-   branch is resumed. HOME, the Claude config and the checkout (`/tmp/<agent>-t<number>`) are made in the unit's private `/tmp`
+   branch is resumed at the head the runner recorded for it, and refused or set aside otherwise
+   ([which branch a run may continue](AGENT-REACH.md#which-branch-a-run-may-continue)). HOME, the Claude config and the checkout (`/tmp/<agent>-t<number>`) are made in the unit's private `/tmp`
    ([AGENT-REACH.md](AGENT-REACH.md#each-run-starts-clean-141)).
 4. **Runtime execution.** `reserve_execution` and `start_execution` record the run on the Board, which then shows
    capacity and heartbeats. If the Board refuses this (the profile has no Runtime grant), the run continues with lease
@@ -54,7 +55,7 @@ agents cannot see it, because `ProtectHome` hides `/home`.
    - Every step is also posted on the ticket's thread.
 
 Run states: `queued`, `preparing`, `running`, `stopping`, then `succeeded`, `blocked`, `failed` (`errorCode`
-`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `RUNNER_ERROR`), `timeout`, `stopped`,
+`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `RUNNER_ERROR`), `timeout`, `stopped`,
 `cancelled` or `interrupted`.
 
 `USAGE_LIMIT` (the subscription quota is used up) and `RATE_LIMITED` (a transient API rate limit or overload, such as
