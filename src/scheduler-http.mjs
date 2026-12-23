@@ -4,6 +4,7 @@ import { githubOperation } from './github.mjs';
 import { xOperation } from './x-posts.mjs';
 import { videoOperation } from './video-watch.mjs';
 import { mailOperation } from './mail.mjs';
+import { roomOperation } from './room.mjs';
 import { studioCalendarOperation } from './studio-calendar.mjs';
 import { agentsOperation } from './agent-runner-client.mjs';
 
@@ -14,7 +15,7 @@ const exact = (value, keys) => value && typeof value === 'object' && !Array.isAr
 // Shared by the freshly authenticated owner UI and the application-owned tool broker.
 // Only the browser path may change quiet hours or opt in to proactive heartbeats.
 // Calendar actions (#44) travel the same two paths.
-export async function schedulerOperation(scheduler, companionId, payload, { allowSettings = false, calendar = null, github = null, x = null, video = null, mail = null, studioCalendar = null, agents = null, unattended = false } = {}) {
+export async function schedulerOperation(scheduler, companionId, payload, { allowSettings = false, calendar = null, github = null, x = null, video = null, mail = null, studioCalendar = null, agents = null, unattended = false, room = null } = {}) {
   // C-chan's agent runner (#72): companion tool path only, for the owners allowed to manage agents.
   if (!allowSettings && exact(payload, ['action', 'input']) && payload.action === 'agents') return agentsOperation(agents, companionId, payload.input, { unattended: unattended === true });
   // GitHub tools (#45) exist only on the companion's tool path; the owner manages the link in Me › Connectors.
@@ -30,6 +31,10 @@ export async function schedulerOperation(scheduler, companionId, payload, { allo
     const { op, ...rest } = payload.input && typeof payload.input === 'object' && !Array.isArray(payload.input) ? payload.input : {};
     const action = { list: 'calendar', create: 'createEvent', update: 'updateEvent', delete: 'deleteEvent' }[op];
     return studioCalendarOperation(studioCalendar, companionId, action ? { action, input: rest } : { action: 'invalid' }, { kind: 'companion' });
+  }
+  // The companion's room (#124): its own tools only; the owner reads the room through /api/companion and never changes it.
+  if (!allowSettings && payload && typeof payload === 'object' && ['roomGet', 'roomUpdate'].includes(payload.action)) {
+    return roomOperation(room, companionId, payload.action === 'roomGet' ? { action: 'roomGet' } : { action: 'roomUpdate', input: payload.input });
   }
   if (payload && typeof payload === 'object' && isCalendarAction(payload.action)) return calendarOperation(calendar, companionId, payload, { allowSettings });
   if (!scheduler) return failure(503, 'SCHEDULER_UNAVAILABLE', 'Reminders are unavailable right now.');

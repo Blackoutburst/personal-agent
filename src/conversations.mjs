@@ -1,3 +1,4 @@
+import { ROOM_TOOLS } from './room.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { RunnerError } from './runner.mjs';
 import { splitFeeling, stripFeelingTags } from './wardrobe.mjs';
@@ -56,6 +57,8 @@ const baseWakeFilter = kind => name => !WEB_TOOLS.includes(name) && !['mcp__sche
   // A standing approval (#76) is the owner's yes in chat: no wake of any kind (Board, own, contact, mail...) may record or
   // withdraw one, so Board text can never grant C-chan autonomy.
   && !['mcp__scheduler__agents_approve_project', 'mcp__scheduler__agents_revoke_project'].includes(name)
+  // The room (#124) is the companion's own: owner chats and its own wakes (check-in, follow-up, heartbeat) only.
+  && !(ROOM_TOOLS.includes(name) && !MANAGER_WAKES.includes(kind))
   // Nor do they change the shared Studio calendar (#65); mail, connector and Board wakes may, like mail_send.
   && !(TALKING_WAKES.includes(kind) && name.startsWith('mcp__scheduler__studio_calendar_') && name !== 'mcp__scheduler__studio_calendar_list')
   && (!name.startsWith(BOARD_PREFIX) || kind === 'board' || READ_ONLY_BOARD_TOOLS.includes(name.slice(BOARD_PREFIX.length)));
@@ -67,6 +70,9 @@ const DISCORD_NOTE = '\n\n(Channel note from the app, not from the owner: this m
 const WEB_SPENT_NOTE = '\n\n(App note, not from the owner: your web search allowance for today is used up, so web tools are off for this reply. '
   + 'Say so if current information is needed; it resets tomorrow.)';
 const withoutWeb = name => !WEB_TOOLS.includes(name);
+// The chat-only token API (#118) starts a normal owner turn; the room stays out of any turn it takes part in (#124).
+const withoutRoom = name => !ROOM_TOOLS.includes(name);
+const fromTokenApi = burst => burst.some(item => item.request_id.startsWith('cl-'));
 const ERROR_MESSAGES = {
   INTERRUPTED: 'The server restarted during this reply. Send your message again to retry.',
   BUSY: 'Wait for the current reply to finish or stop it first.'
@@ -1236,7 +1242,7 @@ export class Conversations {
       const webSpent = this.#webBudget ? !this.#webBudget.available(companionId) : false;
       const turnInput = {
         prompt: user.text + filePrompt + burst.map(item => this.#turnNote?.(companionId, item.request_id) ?? '').join('') + (this.#boardInbox?.turnNote(threadId) ?? '') + (linked?.prompt ?? '') + notes + (requestId.startsWith('discord-') ? DISCORD_NOTE : '') + (webSpent ? WEB_SPENT_NOTE : ''),
-        ...((filter => filter ? { toolFilter: filter } : {})(this.#filter(companionId, webSpent ? withoutWeb : null))), images: [...incoming.filter(file => file.mime.startsWith('image/')).map(file => file.path), ...(linked?.images ?? [])].slice(0, 8), appServers: fileTools.servers,
+        ...((filter => filter ? { toolFilter: filter } : {})(this.#filter(companionId, ((own, noRoom) => noRoom ? (own ? name => own(name) && withoutRoom(name) : withoutRoom) : own)(webSpent ? withoutWeb : null, fromTokenApi(burst))))), images: [...incoming.filter(file => file.mime.startsWith('image/')).map(file => file.path), ...(linked?.images ?? [])].slice(0, 8), appServers: fileTools.servers,
         resume, boardConversationKey: threadId, systemPrompt: this.#systemPrompt(companionId, { fresh: !resume, recent }), allowedTools: this.#allowedTools, signal: controller.signal,
         onEvent: event => {
           if (event.type === 'session' && live() && currentSession()) this.#db.prepare('UPDATE conv_threads SET provider_session=? WHERE id=?').run(event.id, threadId);

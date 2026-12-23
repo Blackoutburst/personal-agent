@@ -27,6 +27,7 @@ import { createCompanionHttp } from './src/companion-http.mjs';
 import { SchedulerStore, SchedulerService } from './src/scheduler.mjs';
 import { createSchedulerHttp, schedulerOperation } from './src/scheduler-http.mjs';
 import { Calendar } from './src/calendar.mjs';
+import { Room } from './src/room.mjs';
 import { GitHub } from './src/github.mjs';
 import { AgentRunnerClient, AgentEvents } from './src/agent-runner-client.mjs';
 import { Mail } from './src/mail.mjs';
@@ -145,7 +146,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   let companionHttp;
   let studioHttp;
   let ownerProfileHttp, desktopHttp;
-  let schedulerHttp, schedulerService, schedulerStore, calendar = null, studioCalendar = null, github = null, mail = null, x = null, video = null, discord = null;
+  let schedulerHttp, schedulerService, schedulerStore, calendar = null, room = null, studioCalendar = null, github = null, mail = null, x = null, video = null, discord = null;
   let groupChat = null, groupHttp = null;
   let asr = null, files = null, fileHttp, contacts = null, weather = null, boardCompanion = null, agents = null, agentEvents = null, agentOwners = [], pushDevices = null, pushNotifier = null, webPush = null, webPushNotifier = null, connectors = null, chatApi = null;
   let activeClients = null, pushHold = null, minecraft = null;
@@ -255,8 +256,11 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) {
           return fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Use application/json.');
         }
-        const parsed = await readJsonBody(req, 16384);
-        const result = parsed.failure ?? await schedulerOperation(schedulerService, companionId, parsed.value, { calendar, github, mail, x, video, studioCalendar, agents,
+        // A room update (#124) may carry 64 KB; every other tool keeps 16 KB.
+        const roomUpdate = req.headers['x-room-update'] === '1';
+        const parsed = await readJsonBody(req, roomUpdate ? 65536 + 4096 : 16384);
+        if (!parsed.failure && roomUpdate && parsed.value?.action !== 'roomUpdate') return fail(400, 'SCHEDULER_INVALID_REQUEST', 'Invalid reminder request.');
+        const result = parsed.failure ?? await schedulerOperation(schedulerService, companionId, parsed.value, { calendar, room, github, mail, x, video, studioCalendar, agents,
           unattended: unattendedTokens.has(token) });
         if (result.closeConnection) res.setHeader('connection', 'close');
         return send(result.status, result.body);
@@ -356,7 +360,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
             return [...additional, { name: 'scheduler', command: process.execPath, args: [join(ROOT, 'src', 'scheduler-mcp.mjs')],
               env: { COMPANION_SCHEDULER_URL: `http://127.0.0.1:${server.address().port}/internal/scheduler`,
                 COMPANION_SCHEDULER_TOKEN: tokenFor(companionId, unattended === true) }, allowedTools: ['create_schedule', 'list_schedules', 'cancel_schedule', 'schedule_followup', 'cancel_followup', 'create_release_watch', 'create_topic_watch', 'update_release_watch',
-                  'list_calendar', 'create_event', 'update_event', 'delete_event',
+                  'list_calendar', 'create_event', 'update_event', 'delete_event', 'room_get', 'room_update',
                   'github_list_repos', 'github_repo', 'github_pulls', 'github_pull', 'github_create_repo', 'read_x_post', 'watch_x_video', 'watch_video',
                   'mail_status', 'mail_inbox', 'mail_read', 'mail_send', 'mail_mark_handled', 'mail_opt_out',
                   'studio_calendar_list', 'studio_calendar_create', 'studio_calendar_update', 'studio_calendar_delete',
@@ -374,6 +378,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
         return owner ? { owner, dir: runner.paths(owner).workspace } : null;
       };
       const personality = new PersonalityStore({ store, workspaceFor });
+      room = new Room({ store });
       weather = new Weather({ store, ...(weatherOptions.fetchImpl ? { fetchImpl: weatherOptions.fetchImpl } : {}) });
       const displayLabel = (value, fallback) => {
         let text='';
@@ -641,7 +646,7 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
             return workspace ? appendDiary(workspace.dir, localDate(Date.now(), profiles.get(companionId)?.timezone ?? 'UTC'), text) : false;
           }, ...minecraftSettings });
       }
-      companionHttp = createCompanionHttp({ access, profiles, workspaceFor, personality, contacts, weather,
+      companionHttp = createCompanionHttp({ access, profiles, workspaceFor, personality, contacts, weather, room,
         runtimeStatus: async companionId => runner ? runner.status(companionId) : { state: 'unconfigured' },
         discord, push: pushDevices, webPush, activeClients, connectors, github, x,
         assertMemoryIdle: companionId => conversations.assertMemoryIdle(companionId),
