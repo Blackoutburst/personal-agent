@@ -6,8 +6,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
+import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
 import { BoardReporter, BoardWatch, runSummary } from '../src/agent-runner-board.mjs';
+import { runSchedulerMcp } from '../src/scheduler-mcp.mjs';
 import { eventsPrompt } from '../src/agent-runner-client.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -224,11 +226,22 @@ test('hard-limit escalation claims the ticket, then asks the owner with the clai
   const asked = client.calls[2][1];
   assert.deepEqual([asked.ticket_id, asked.owner_id, asked.expected_version], ['T', 'o', 6]);
   assert.match(asked.idempotency_key, /^hardlimit-[0-9a-f]{40}$/);
+  assert.deepEqual(asked.choices, ['yes, go ahead', 'no, do not']);
+  assert.doesNotMatch(asked.question, /Choices:/);
+  assert.match(asked.summary, /^Let rev work on this ticket\? \(flagged: deploy\)$/);
   // A retry: the ticket is already blocked on this request, the claim is refused, and the same key is sent again.
   const retry = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', status: 'blocked', version: 7 } }, claim_ticket: new Error('blocked') });
   await new BoardReporter({ client: retry, projects: ['P'], ownerId: 'o' })
     .hardLimit({ ticketId: 'T', agent: 'rev', limit: { id: 'deploy', label: 'deploying' }, instructions: 'deploy it', requestId: null });
   assert.equal(retry.calls[2][1].idempotency_key, asked.idempotency_key);
+  assert.equal(retry.calls[2][1].question, asked.question);
+  assert.deepEqual(retry.calls[2][1].choices, asked.choices);
+  // A request raised before this change (old text, same key): the retry raises nothing new.
+  const old = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', number: 9, status: 'blocked', version: 7, human_requests: [
+    { id: 'old', status: 'open', question: legacyEscalationQuestion({ label: 'deploying' }, 'rev was asked to: deploy it') }] } } });
+  await new BoardReporter({ client: old, projects: ['P'], ownerId: 'o' })
+    .hardLimit({ ticketId: 'T', agent: 'rev', limit: { id: 'deploy', label: 'deploying' }, instructions: 'deploy it', requestId: null });
+  assert.deepEqual(old.calls.map(([name]) => name), ['get_ticket']);
   // Outside the allowed projects nothing is asked.
   const outside = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'X', status: 'todo', version: 1 } } });
   await assert.rejects(new BoardReporter({ client: outside, projects: ['P'], ownerId: 'o' })
@@ -348,6 +361,14 @@ test('Board reporter: only a "yes" the owner gave in person, to the runner\'s qu
     { id: 'spent', status: 'resolved', answer: 'yes, go ahead', question: q('deployment') },
     { id: 'good', status: 'resolved', answer: 'yes, go ahead', question: q('deployment') }
   ];
+  const fresh = escalationQuestion({ label: 'deployment' }, { agent: 'coder', number: 4, instructions: 'deploy' });
+  for (const [answer, expected] of [['yes, go ahead', 'n1'], ['yes', 'n1'], ['no, do not', null]]) {
+    const one = [{ id: 'n1', status: 'resolved', answer, question: fresh }];
+    const c = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: one } },
+      list_activity: [{ event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: 'n1' } }] });
+    const got = await new BoardReporter({ client: c, projects: ['P'], ownerId: 'o' }).ownerApproval({ ticketId: 'T', limit: { id: 'deployment', label: 'deployment' } });
+    assert.deepEqual(got, expected ? { requestId: expected } : { declined: { requestId: 'n1', answer } }, answer);
+  }
   const human = id => ({ event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: id } });
   const activity = { result: [
     { event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'agent', companion_for: 'o', owner_id: 'o' }, detail: { request_id: 'by-companion' } },
@@ -356,7 +377,7 @@ test('Board reporter: only a "yes" the owner gave in person, to the runner\'s qu
   const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' });
   const limit = { id: 'deployment', label: 'deployment' };
   assert.deepEqual(await reporter.ownerApproval({ ticketId: 'T', limit, used: ['spent'] }), { requestId: 'good' });
-  assert.equal(await reporter.ownerApproval({ ticketId: 'T', limit, used: ['spent', 'good'] }), null);
+  assert.deepEqual(await reporter.ownerApproval({ ticketId: 'T', limit, used: ['spent', 'good'] }), { declined: { requestId: 'said-no', answer: 'no, do not' } });
   // A different human owner does not count.
   const other = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: requests } },
     list_activity: [{ ...human('good'), actor: { kind: 'human', owner_id: 'someone-else' } }] });
@@ -432,6 +453,144 @@ test('Board watch restarts since when the blocked reason changes (t109)', async 
   assert.equal(watch.tickets()[0].since, 3000);
 });
 
+test('a BLOCKED report with an explicit CHOICES line carries choices; the prompts state the format', () => {
+  assert.deepEqual(parseReport('BLOCKED: Which db?\nCHOICES: sqlite | postgres'), { kind: 'blocked', question: 'Which db?', choices: ['sqlite', 'postgres'] });
+  assert.deepEqual(parseReport('BLOCKED: Which db, sqlite or postgres?'), { kind: 'blocked', question: 'Which db, sqlite or postgres?' });
+  const run = { agent: 'a', repo: 'r', branch: 'b', base: 'main' };
+  assert.match(agentPrompt(run, { number: 1, title: 't' }), /CHOICES: <answer 1> \| <answer 2>/);
+});
+
+// A Board that, like the real one, refuses a reused idempotency key with different content, and a choices list it dislikes.
+function strictBoard(ticket, { refuseChoices = false } = {}) {
+  const seen = new Map(), asked = [];
+  const client = fakeBoard({ get_ticket: { ticket }, claim_ticket: { version: (ticket.version ?? 1) + 1 },
+    request_human_input: args => {
+      if (refuseChoices && args.choices) throw Object.assign(new Error('choices must be two to six short answers'), { code: 'INVALID' });
+      const body = JSON.stringify([args.question, args.summary, args.choices ?? null]);
+      if (seen.has(args.idempotency_key) && seen.get(args.idempotency_key) !== body) throw Object.assign(new Error('idempotency key reused with other content'), { code: 'CONFLICT' });
+      seen.set(args.idempotency_key, body); asked.push(args); return { id: 'q' + asked.length };
+    } });
+  return { client, asked };
+}
+
+test('a new launch is never refused without an open question: resolved or cut legacy requests are not the existing one (#119 r2)', async () => {
+  const limit = { id: 'deploy', label: 'deploying' };
+  const legacyFor = (agent, text, status) => ({ id: 'old', status, question: legacyEscalationQuestion(limit, `${agent} was asked to: ${text}`) });
+  const raise = async (requests, instructions, requestId) => {
+    const { client, asked } = strictBoard({ id: 'T', project_id: 'P', number: 9, status: 'blocked', version: 7, human_requests: requests });
+    await new BoardReporter({ client, projects: ['P'], ownerId: 'o' }).hardLimit({ ticketId: 'T', agent: 'rev', limit, instructions, requestId });
+    return asked;
+  };
+  // Resolved old request with the same text, new requestId: a new question is raised.
+  assert.equal((await raise([legacyFor('rev', 'deploy it', 'resolved')], 'deploy it', 'new-id')).length, 1);
+  // An old request cut at 600 characters says nothing about these instructions: a new question is raised.
+  const long = 'deploy ' + 'x'.repeat(700);
+  assert.equal((await raise([legacyFor('rev', long, 'open')], long + ' and more', 'new-id')).length, 1);
+  assert.equal((await raise([legacyFor('rev', long, 'open')], long, 'new-id')).length, 1);
+  // An open, complete legacy request is the existing one: nothing new.
+  assert.equal((await raise([legacyFor('rev', 'deploy it', 'open')], 'deploy it', 'new-id')).length, 0);
+  // A retry of the same launch is accepted by the strict Board (same key, same content).
+  const first = strictBoard({ id: 'T', project_id: 'P', number: 9, status: 'todo', version: 1 });
+  const reporter = new BoardReporter({ client: first.client, projects: ['P'], ownerId: 'o' });
+  const args = { ticketId: 'T', agent: 'rev', limit, instructions: 'deploy it', requestId: 'r1' };
+  await reporter.hardLimit(args); await reporter.hardLimit(args);
+  assert.equal(first.asked.length, 2);
+  assert.equal(first.asked[0].idempotency_key, first.asked[1].idempotency_key);
+});
+
+test('BLOCKED choices are read before the question is cut (#119 r2)', () => {
+  const body = 'x'.repeat(2500) + '\nCHOICES: sqlite | postgres';
+  const got = parseReport(`BLOCKED: ${body}`);
+  assert.deepEqual(got.choices, ['sqlite', 'postgres']);
+  assert.equal(got.question.length, 2000);
+  assert.doesNotMatch(got.question, /CHOICES/);
+});
+
+test('a question the Board refuses for its choices is sent again without them, options in the text (#119 r2)', async () => {
+  for (const review of [false, true]) {
+    const { client, asked } = strictBoard({ id: 'T', project_id: 'P', thread_id: 'TH', status: 'todo', version: 1 }, { refuseChoices: true });
+    const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o', log: () => {} });
+    const run = { id: 'rb' + review, agent: 'a', ticketId: 'T', turns: 0 };
+    await (review ? reporter.beginReview(run) : reporter.begin(run));
+    Object.assign(run, { state: 'blocked', result: { kind: 'blocked', question: 'Which db?', choices: ['sqlite', 'postgres'] }, cleanup: { unitGone: true, worktreeRemoved: true } });
+    await reporter.finish(run);
+    assert.equal(asked.length, 1, review ? 'review' : 'work');
+    assert.equal(asked[0].choices, undefined);
+    assert.match(asked[0].question, /Which db\?\nOptions: sqlite \/ postgres/);
+  }
+  // A refusal for another reason is not retried, and a Board that takes choices gets them.
+  const ok = strictBoard({ id: 'T', project_id: 'P', status: 'todo', version: 1 });
+  const reporter = new BoardReporter({ client: ok.client, projects: ['P'], ownerId: 'o', log: () => {} });
+  const run = { id: 'rc', agent: 'a', ticketId: 'T', turns: 0 };
+  await reporter.begin(run);
+  Object.assign(run, { state: 'blocked', result: { kind: 'blocked', question: 'Which db?', choices: ['a', 'b'] }, cleanup: { unitGone: true, worktreeRemoved: true } });
+  await reporter.finish(run);
+  assert.deepEqual(ok.asked[0].choices, ['a', 'b']);
+});
+
+test('ownerApproval accepts only a whole yes; any other owner answer is handed back as written (#119 r2)', async () => {
+  const limit = { id: 'deployment', label: 'deployment' };
+  const question = escalationQuestion(limit, { agent: 'coder', number: 4, instructions: 'deploy' });
+  const human = id => ({ event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: id } });
+  const ask = async answer => new BoardReporter({ client: fakeBoard({
+    get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: [{ id: 'n', status: 'resolved', answer, question }] } }, list_activity: [human('n')] }),
+    projects: ['P'], ownerId: 'o' }).ownerApproval({ ticketId: 'T', limit });
+  for (const yes of ['yes', 'Yes', '  YES. ', 'yes, go ahead', 'Yes, Go Ahead\n']) assert.deepEqual(await ask(yes), { requestId: 'n' }, yes);
+  for (const no of ['yes but not now', 'yes, but only staging', 'yes-no', 'no, do not', 'yesterday', '']) {
+    assert.deepEqual(await ask(no), { declined: { requestId: 'n', answer: no } }, no);
+  }
+  // Requests raised before this change are still recognised.
+  const legacy = legacyEscalationQuestion(limit, 'coder was asked to: deploy');
+  const old = new BoardReporter({ client: fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: [{ id: 'n', status: 'resolved', answer: 'yes', question: legacy }] } }, list_activity: [human('n')] }), projects: ['P'], ownerId: 'o' });
+  assert.deepEqual(await old.ownerApproval({ ticketId: 'T', limit }), { requestId: 'n' });
+});
+
+test('a refused launch carries the owner\'s exact non-approving answer (#119 r2)', async t => {
+  const { r, reporter } = runner(t);
+  const raised = [];
+  reporter.hardLimit = async info => { raised.push(info); };
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-x', answer: 'yes but not now' } });
+  const input = { agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet', instructions: 'Then deploy it to production.' };
+  await assert.rejects(r.launchWithApproval({ ...input, requestId: 'req-a' }),
+    error => error.code === 'HARD_LIMIT' && error.message.includes('"yes but not now"') && error.message.includes('not an approval'));
+  assert.equal(raised.length, 1, 'the launch still gets an open question');
+  // JSON input cannot fake the answer.
+  assert.throws(() => r.launch({ ...input, requestId: 'req-b' }), error => error.code === 'HARD_LIMIT' && !error.message.includes('earlier question'));
+});
+
+test('the owner\'s whole custom answer reaches C-chan through the scheduler tool, even with a long request id (#119 r3)', async t => {
+  const { r, reporter } = runner(t);
+  reporter.hardLimit = async () => {};
+  const answer = 'Not now. ' + 'Wait for the staging check first, then ask me again after the release. '.repeat(8) + 'END-OF-ANSWER';
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-' + 'a'.repeat(150), answer } });
+  const input = { agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet', instructions: 'Then deploy it to production.', requestId: 'req-long' };
+  const failure = await r.launchWithApproval(input).then(() => null, error => error);
+  const stdin = new PassThrough(), stdout = new PassThrough(); let raw = ''; stdout.setEncoding('utf8'); stdout.on('data', c => { raw += c; });
+  const running = runSchedulerMcp({ input: stdin, output: stdout, endpoint: 'http://127.0.0.1:49123/internal/scheduler', token: 'a'.repeat(64),
+    fetchImpl: async () => new Response(JSON.stringify({ error: { code: failure.code, message: failure.message } }), { status: 409 }) });
+  const send = value => stdin.write(JSON.stringify(value) + '\n');
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agents_launch', arguments: { requestId: 'k1', agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet' } } });
+  for (let i = 0; i < 20; i++) await tick();
+  stdin.end(); await running;
+  const reply = raw.split('\n').filter(Boolean).map(line => JSON.parse(line)).find(m => m.id === 2);
+  const shown = reply.result.content[0].text;
+  assert.ok(shown.startsWith('HARD_LIMIT:'));
+  assert.ok(shown.includes(JSON.stringify(answer)), 'the full answer is in the tool result');
+  assert.ok(shown.includes('not an approval'));
+});
+
+test('a CHOICES line starting just before or just after the 8000-character limit is read whole (#119 r3)', () => {
+  for (const start of [7990, 8010]) {
+    const line = 'CHOICES: sqlite | postgres | something-longer-than-the-gap';
+    const got = parseReport(`BLOCKED: ${'x'.repeat(start - 1)}\n${line}`);
+    assert.deepEqual(got.choices, ['sqlite', 'postgres', 'something-longer-than-the-gap'], `start ${start}`);
+    assert.equal(got.question.length, 2000);
+    assert.doesNotMatch(got.question, /CHOICES/);
+  }
+});
+
 // 200 finished runs in the state file. scrambled: newest first, the order the old #save() left behind.
 function storedRuns(dir, { scrambled = false } = {}) {
   const runs = Array.from({ length: 200 }, (_, i) => ({ id: `old-${i}`, agent: 'coder-9', ticketId: `ticket-old-${i}`, repo: 'personal-agent',
@@ -479,4 +638,25 @@ test('several active runs at the limit: each stays when it ends, also one that s
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).runs.slice(-3).map(run => run.id), runs.map(run => run.id));
   const reloaded = new AgentRunner(options); t.after(() => reloaded.close());
   for (const run of runs) assert.equal(reloaded.get(run.id).state, 'succeeded');
+});
+
+test('an owner answer over 1000 characters reaches C-chan whole; an answer too long for the tool message is shortened with a note (#119 r4)', async t => {
+  const long = 'Not now. ' + 'Wait for staging, then ask again. '.repeat(45) + 'END-OF-ANSWER'; // about 1500 characters
+  assert.ok(long.length > 1000);
+  const question = escalationQuestion({ label: 'deployment' }, { agent: 'coder', number: 4, instructions: 'deploy' });
+  const human = { event: 'human_input_resolved', ticket_id: 'T', actor: { kind: 'human', owner_id: 'o' }, detail: { request_id: 'n' } };
+  const ask = answer => new BoardReporter({ client: fakeBoard({
+    get_ticket: { ticket: { id: 'T', project_id: 'P', human_requests: [{ id: 'n', status: 'resolved', answer, question }] } }, list_activity: [human] }),
+    projects: ['P'], ownerId: 'o' }).ownerApproval({ ticketId: 'T', limit: { id: 'deployment', label: 'deployment' } });
+  assert.deepEqual(await ask(long), { declined: { requestId: 'n', answer: long } });
+  const { r, reporter } = runner(t);
+  reporter.hardLimit = async () => {};
+  const input = { agent: 'coder', ticketId: 'ticket-a', repo: 'personal-agent', model: 'sonnet', instructions: 'Then deploy it to production.', requestId: 'req-long' };
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-1', answer: long } });
+  const whole = await r.launchWithApproval(input).then(() => null, error => error);
+  assert.ok(whole.message.includes(JSON.stringify(long)));
+  const huge = 'x'.repeat(9000) + 'END';
+  reporter.ownerApproval = async () => ({ declined: { requestId: 'req-2', answer: huge } });
+  const cut = await r.launchWithApproval({ ...input, requestId: 'req-huge' }).then(() => null, error => error);
+  assert.ok(cut.message.length < 8000 && /answer shortened: first \d+ of 9003 characters/.test(cut.message));
 });

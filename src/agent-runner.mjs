@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { resolveModel } from './agent-providers.mjs';
-import { hardLimit, AGENT_HARD_LIMITS } from './escalation.mjs';
+import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { mergeSettingsFor } from './agent-merge.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
@@ -21,6 +21,7 @@ export const DEFAULT_LIMITS = Object.freeze({ maxConcurrent: 2, maxTurns: 80, ma
 const CAPS = Object.freeze({ maxConcurrent: 8, maxTurns: 400, maxSeconds: 4 * 3600, maxQueued: 100 });
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
+const OWNER_ANSWER = Symbol('ownerAnswer'); // the owner's answer that was not an approval, set only by launchWithApproval
 const OWNER_APPROVAL = Symbol('ownerApproval'); // set only by launchWithApproval, never from JSON input
 const ACTIVE = new Set(['queued', 'preparing', 'running', 'stopping']);
 const MAX_FINISHED = 200;
@@ -35,6 +36,15 @@ function keepRuns(runs) {
 }
 const AGENT_BRANCH = /^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/;
 const MAX_EVENTS = 500;
+
+// The owner's answer goes to C-chan whole. The scheduler tool cuts messages at 8000 characters without a mark, so only an
+// answer too long for that is shortened here, and then the text says so.
+const ANSWER_SHOWN = 6000;
+function ownerAnswerText(answer) {
+  const whole = JSON.stringify(answer);
+  if (whole.length <= ANSWER_SHOWN) return whole;
+  return `${JSON.stringify(answer.slice(0, ANSWER_SHOWN - 200))} [answer shortened: first ${ANSWER_SHOWN - 200} of ${answer.length} characters shown]`;
+}
 
 export class AgentRunnerError extends Error {
   constructor(code, message) { super(message); this.name = 'AgentRunnerError'; this.code = code; }
@@ -68,12 +78,16 @@ const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '
 //   EVIDENCE: tests run, commits, proof
 export function parseReport(message) {
   const body = text(message, 40000);
-  const field = name => {
+  const field = (name, max = 8000) => {
     const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):|(?![\\s\\S]))`, 'm'));
-    return match ? match[1].trim().slice(0, 8000) : '';
+    return match ? match[1].trim().slice(0, max) : '';
   };
-  const blocked = field('BLOCKED');
-  if (blocked) return { kind: 'blocked', question: blocked.slice(0, 2000) };
+  const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
+  if (blocked) {
+    // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
+    const { question, choices } = splitBlockedChoices(blocked);
+    return { kind: 'blocked', question: question.slice(0, 2000), ...(choices.length ? { choices } : {}) };
+  }
   // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
   const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
   if (verdict) {
@@ -116,6 +130,7 @@ export function agentPrompt(run, ticket) {
     'EVIDENCE: <tests you ran and their results, commits, anything a reviewer needs>',
     'or, if you cannot continue without the owner:',
     'BLOCKED: <one short, clear question>',
+    'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -145,6 +160,7 @@ export function reviewPrompt(run, ticket) {
     'EVIDENCE: <the commands and tests you ran and their results>',
     'or, if you cannot review without the owner:',
     'BLOCKED: <one short, clear question>',
+    'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -250,6 +266,7 @@ export class AgentRunner extends EventEmitter {
       try { approval = await this.#reporter.ownerApproval({ ticketId, limit, used: [...this.#state.approvals] }); }
       catch (error) { this.#log(`owner approval check for ${ticketId} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`); }
       if (typeof approval?.requestId === 'string') return this.launch({ ...input, [OWNER_APPROVAL]: { requestId: approval.requestId, ticketId, limitId: limit.id } });
+      if (typeof approval?.declined?.answer === 'string') return this.launch({ ...input, [OWNER_ANSWER]: approval.declined });
     }
     return this.launch(input);
   }
@@ -285,9 +302,10 @@ export class AgentRunner extends EventEmitter {
     const approved = Boolean(limit && approval && approval.ticketId === ticketId && approval.limitId === limit.id
       && !this.#state.approvals.includes(approval.requestId));
     if (limit && !approved) {
-      Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId }))
+      Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId, mode }))
         .catch(error => this.#log(`hard-limit Needs-you for ${agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
-      throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`);
+      throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`
+        + (input[OWNER_ANSWER] ? ` The owner answered an earlier question (request ${input[OWNER_ANSWER].requestId}) with ${ownerAnswerText(input[OWNER_ANSWER].answer)}. That is not an approval; read it and decide.` : ''));
     }
     // The roster (#73): the agent must exist and be active, and its policy decides model, repos, actions and limits.
     // An unknown name with a model becomes a per-task coder for this ticket, so a plain launch still works.
