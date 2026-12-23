@@ -189,23 +189,37 @@ async function waived(t, between) {
   return { s, run, state: () => s.r.list().find(item => item.id === run.id) };
 }
 
-test('queued waived launch: approval withdrawn before it starts -> today\'s check applies, Needs-you raised, nothing starts (#128)', async t => {
-  const { s, state } = await waived(t, s => s.m.revoke({ projectId: P }));
-  await until(() => state().state === 'failed');
-  assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.children.length, 0);
-  await until(() => s.needsYou.length === 1);
-});
+const GONE = /owner's approval of the project no longer covers this ticket/, UNREAD = /Board could not be read/;
+const RAISED = /A Needs-you for the owner was raised/, NOT_RAISED = /could NOT be raised/;
+for (const [name, between] of [['approval withdrawn', s => s.m.revoke({ projectId: P })], ['ticket moved to another project', s => { s.projectNow = OTHER; }]]) {
+  test(`queued waived launch: ${name} before it starts -> today's check applies, Needs-you raised, nothing starts (#128)`, async t => {
+    const { s, state } = await waived(t, between);
+    await until(() => state().state === 'failed');
+    assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.children.length, 0);
+    assert.equal(s.needsYou.length, 1, 'raised before the run ends');
+    assert.match(state().error, GONE); assert.match(state().error, RAISED); assert.doesNotMatch(state().error, UNREAD);
+  });
+}
 
-test('queued waived launch: ticket moved to another project before it starts -> today\'s check applies (#128)', async t => {
-  const { s, state } = await waived(t, s => { s.projectNow = OTHER; });
-  await until(() => state().state === 'failed');
-  assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.children.length, 0);
-  await until(() => s.needsYou.length === 1);
-});
-
-test('queued waived launch: the Board cannot be read at the re-check -> today\'s check applies (#128)', async t => {
+test('queued waived launch: only the re-check cannot read the Board -> it says so, and the Needs-you is raised (#128)', async t => {
   const { s, state } = await waived(t, () => { throw new Error('Board down'); });
   await until(() => state().state === 'failed'); assert.equal(s.children.length, 0);
+  assert.equal(state().errorCode, 'HARD_LIMIT'); assert.equal(s.needsYou.length, 1);
+  assert.match(state().error, UNREAD); assert.match(state().error, RAISED); assert.doesNotMatch(state().error, GONE);
+});
+
+test('queued waived launch: every Board call fails with a valid approval -> no false word about the approval or a Needs-you (#128)', async t => {
+  const { s, state } = await waived(t, s => { s.reporter.hardLimit = s.reporter.ownerApproval = async () => { throw new Error('Board down'); }; throw new Error('Board down'); });
+  await until(() => state().state === 'failed'); assert.equal(s.children.length, 0);
+  assert.ok(s.m.approved(P)); assert.equal(s.needsYou.length, 0);
+  assert.match(state().error, UNREAD); assert.match(state().error, NOT_RAISED); assert.doesNotMatch(state().error, GONE); assert.doesNotMatch(state().error, RAISED);
+  assert.ok(s.logs.some(line => /Needs-you for coder-1 failed: Board down/.test(line)));
+});
+
+test('queued waived launch: approval gone and the Needs-you fails -> both are said (#128)', async t => {
+  const { state } = await waived(t, s => { s.m.revoke({ projectId: P }); s.reporter.hardLimit = async () => { throw new Error('refused'); }; });
+  await until(() => state().state === 'failed');
+  assert.match(state().error, GONE); assert.match(state().error, NOT_RAISED);
 });
 
 test('queued waived launch: approval gone, but the owner said yes on the ticket -> it starts and that yes is spent (#128)', async t => {
