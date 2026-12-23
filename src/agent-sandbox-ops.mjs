@@ -47,7 +47,7 @@ export class SandboxOps {
     } catch (error) { failed = error; out = error.stdout; }
     let answer = null;
     try { answer = JSON.parse(String(out ?? '').trim().split('\n').at(-1)); } catch { /* not JSON */ }
-    if (failed || !answer?.ok) throw Object.assign(new Error(answer?.error ?? 'The sandbox workspace command failed.'), { code: answer?.code ?? 'SANDBOX_ERROR', head: answer?.head || null });
+    if (failed || !answer?.ok) throw Object.assign(new Error(answer?.error ?? 'The sandbox workspace command failed.'), { code: answer?.code ?? 'SANDBOX_ERROR', kept: answer?.kept || null });
     return answer;
   }
 

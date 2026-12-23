@@ -700,7 +700,7 @@ export class AgentRunner extends EventEmitter {
     }
     // A review has no work of its own. Before #141 (/worktrees/) a run committed in the store itself.
     if (run.worktree?.startsWith(RUN_TMP + '/') && !left && !run.head && !['review', 'merge'].includes(run.mode)) {
-      run.unsaved = { code: failed.code ?? 'ERROR', reason: text(failed.message, 300), head: COMMIT.test(failed.head ?? '') ? failed.head : null, before: this.#head(run, run.branch) };
+      run.unsaved = { code: failed.code ?? 'ERROR', reason: text(failed.message, 300), head: COMMIT.test(failed.kept ?? '') ? failed.kept : null, before: this.#head(run, run.branch) };
     }
     // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
     if ((left || run.head) && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {

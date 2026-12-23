@@ -393,7 +393,7 @@ test('one damaged commit on another branch stops a save, and check names that br
   for (const file of readdirSync(away).filter(name => name.endsWith('.pack'))) execFileSync('git', ['--git-dir', store, 'unpack-objects', '-q'], { input: readFileSync(join(away, file)) });
   const loose = join(store, 'objects', old.slice(0, 2), old.slice(2)), whole = readFileSync(loose); rmSync(loose); writeFileSync(loose, 'damaged');
   const next = commit('u', 'agent/a/t1', 'NEXT'), failed = step('save', 'u', 'demo', w.origin, 'agent/a/t1');
-  assert.equal(failed.code, 'NOT_SAVED'); assert.equal(failed.head, next, 'the runner learns which commit is kept');
+  assert.equal(failed.code, 'NOT_SAVED'); assert.equal(failed.kept, next, 'the runner learns which commit is kept');
   assert.equal(step('check', 'c', 'demo'), `damaged: refs/heads/agent/b/t2 ${tip}\n2 branches read\n`);
   writeFileSync(loose, whole); assert.equal(step('save', 'u', 'demo', w.origin, 'agent/a/t1').head, next); assert.equal(step('check', 'c', 'demo'), '3 branches read\n');
 });

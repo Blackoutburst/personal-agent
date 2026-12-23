@@ -23,7 +23,7 @@ what=$1 ROOT=$2 ID=$3; shift 3
 G=$ROOT/runs/$ID.git
 
 T= made= store= V= head=
-stop() { printf '{"ok":false,"code":"%s","error":"%s","head":"%s"}\n' "$1" "$2" "$head"; exit 2; } # head: what is known of it by then
+stop() { printf '{"ok":false,"code":"%s","error":"%s","kept":"%s"}\n' "$1" "$2" "$head"; exit 2; } # kept: the head as far as known by then; not "head", which only a success has
 trap 'code=$?; [ -z "$T" ] || { chmod -R u+rwX "$T"; rm -rf "$T"; }; [ $code = 0 ] || [ -z "$made" ] || rm -rf "$G"' EXIT
 # The config of a repository of ours, written new; with a rename, and without what would make git read another one.
 clean() { # repository, bare?, url
