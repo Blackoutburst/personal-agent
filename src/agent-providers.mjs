@@ -13,7 +13,16 @@ import { parseLine as parseClaudeLine } from './providers/claude.mjs';
 export const READ_ONLY_DENY = 'Edit,MultiEdit,Write,NotebookEdit';
 const TRANSIENT = /\b(429|529)\b|overloaded|too many requests|rate.?limit/i;
 
+// How the CLI reports a login the provider or the login relay refused (#129). Only for agent runs: the companion shares
+// parseClaudeLine and keeps its own error codes.
+const LOGIN_REFUSED = /failed to authenticate/i;
+
 export const SANDBOX_BIN = '/var/lib/cchan-agents/bin';
+
+// The login relay (#129, docs/AGENT-REACH.md): with it on, the CLI gets this address and a placeholder instead of a login.
+// Nonessential traffic is off because those calls skip the relay and would only fail on the placeholder.
+export const LOGIN_RELAY_ENV = Object.freeze({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:879', CLAUDE_CODE_OAUTH_TOKEN: 'held-by-the-login-relay',
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' });
 
 export const claude = Object.freeze({
   name: 'claude',
@@ -29,12 +38,12 @@ export const claude = Object.freeze({
   // reports for it.
   // readOnly (#73): an agent without the commit action gets no file-editing tools. Its Bash can still run tests, so the
   // runner also checks afterwards that the branch did not change.
-  command({ model, maxTurns, systemPrompt = null, readOnly = false }) {
+  command({ model, maxTurns, systemPrompt = null, readOnly = false, loginRelay = false }) {
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--model', model, '--max-turns', String(maxTurns),
       '--permission-mode', 'bypassPermissions', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
     if (readOnly) args.push('--disallowedTools', READ_ONLY_DENY);
     if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
-    return { binary: `${SANDBOX_BIN}/claude`, args, env: {} };
+    return { binary: `${SANDBOX_BIN}/claude`, args, env: loginRelay ? { ...LOGIN_RELAY_ENV } : {} };
   },
   parseLine(line) {
     const events = [];
@@ -48,6 +57,7 @@ export const claude = Object.freeze({
     }
     for (const event of parseClaudeLine(line)) {
       if (event.type === 'delta' || event.type === 'acting') continue;
+      if (event.type === 'error' && event.code === 'PROVIDER_ERROR' && LOGIN_REFUSED.test(event.detail ?? '')) event.code = 'NOT_SIGNED_IN';
       // A transient API rate limit or overload is its own failure reason, so C-chan retries later (#72).
       if (event.type === 'error' && event.code === 'PROVIDER_ERROR' && TRANSIENT.test(event.detail ?? '')) event.code = 'RATE_LIMITED';
       events.push(event);

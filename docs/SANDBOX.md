@@ -11,7 +11,8 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
 - **Root** `/var/lib/cchan-agents` (0750, owned by the sandbox user):
   - `home/`: `HOME` of every agent process (git identity "C-chan agents").
   - `claude/`: `CLAUDE_CONFIG_DIR`, the sandbox's own Claude Code login. It is empty until the owner signs in once
-    (#72). No owner credential is ever copied in.
+    (#72). No owner credential is ever copied in. With the login relay on it holds no login
+    ([AGENT-REACH.md](AGENT-REACH.md#the-login-relay-129)).
   - `repos/<repo>.git`: bare clones of the allowed repos over public HTTPS. The allowlist is `repos.json`
     (`{"name": "url"}`) when present, else `personal-agent` and `agent-board`.
   - `worktrees/<repo>/<agent>-t<ticket>/`: one Git worktree per agent and ticket, on branch `agent/<agent>/t<ticket>`.
