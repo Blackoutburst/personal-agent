@@ -147,35 +147,39 @@ deploy and the desktop release after a merge only ever run for `personal-agent`.
 **Add a repo (example: uhcos, UnholyC OS, on branch `network`).** The owner runs these once; agents never get GitHub credentials.
 
 1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)): add `"uhcos": "https://github.com/Blackoutburst/uhcos.git"` to
-   `/var/lib/cchan-agents/repos.json` (keep the `personal-agent` and `agent-board` entries), then
-   clone it with the `sync --repo uhcos` command from SANDBOX.md.
+   `/var/lib/cchan-agents/repos.json` (create it if it does not exist yet), then
+   The file may not exist yet. When it exists it replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`
+   returns only its entries), so it must hold ALL repos, including `personal-agent` and `agent-board`; with only `uhcos` in it
+   the other two are no longer allowed. Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
 2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/network` from a clone of uhcos,
    then fetch it into the sandbox clone (`sudo -u cchan-agents git -C /var/lib/cchan-agents/repos/uhcos.git fetch origin`).
 3. Install what its build and tests need for the sandbox user, system-wide, as root (it has no sudo and no writable
    system), from what the `network` branch uses (`GNUmakefile`, `kernel/get-deps`, `sdk/unholy-cc`):
-   `sudo apt-get install -y build-essential make nasm clang lld xorriso mtools gdisk curl git qemu-system-x86`
-   `build-essential`/`make`: GNU make and the host C compiler (`HOST_CC := cc`, builds `limine`); `nasm`: the kernel's
-   assembly; `clang` and `lld`: `sdk/unholy-cc` (`CC=clang`, `LD=ld.lld`); `xorriso`: the ISO; `mtools`: `mformat`/`mcopy`
+   `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
+   `build-essential`/`make`: GNU make and the host C compiler (`HOST_CC := cc`, builds `limine`); nasm is not needed (the `network` branch has no `.asm` files). `clang` and `lld`: `sdk/unholy-cc` (`CC=clang`, `LD=ld.lld`); `xorriso`: the ISO; `mtools`: `mformat`/`mcopy`
    for the disk images; `gdisk`: `sgdisk` for the `.hdd`; `curl`: downloads of limine and the OVMF firmware; `git`:
    `kernel/get-deps` clones its helper repos. `qemu-system-x86` is not needed by `make all`; it is there for the headless
    boot test that is coming (`make run` also uses it). The build downloads from GitHub, which the sandbox network allows.
-   Not checked here: the exact package set on your Ubuntu release, and a full `make all` inside the sandbox.
+   Measured on this server (Ubuntu 22.04, `network` @ e16d653): with the default `cc` the build fails (see `CC=gcc` below); with `CC=gcc CXX=g++`, or `TOOLCHAIN=llvm`, it builds and merges. The ISO builds in about 45 s and boots in QEMU without KVM, stopping at "no FAT32 disk found" because no data disk was attached.
 4. Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
-   `"merge": { ..., "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all"] } } }`.
+   `"merge": { ..., "repos": { "uhcos": { "origin": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
+   `CC=gcc CXX=g++` is needed on Ubuntu 22.04: there `cc`/`c++` are GCC 10.5, which rejects the kernel's
+   general-regs-only attribute, while `gcc`/`g++` are 11.4. The build needs GCC 11 or newer, or clang (use
+   `["make","all","TOOLCHAIN=llvm"]` instead). Installing `build-essential` alone does not change the default `cc`.
    `make all` only builds (the network branch has no `test` target). Once uhcos has a headless boot test, change
    `testCommand` to that target. Add `"prepareCommand": [...]` only if the repo needs a step before its tests.
 5. **unholyc must be on the sandbox PATH.** It is a separate repo (https://github.com/Blackoutburst/unholyc), not part of
-   uhcos, and `sdk/unholy-cc` dies with "unholyc not found in PATH" for `.uhc` sources without it (the build of the uhcos
-   programs and `make sdk` use `.uhc` files). The sandbox hides `/home` and `/opt`, and its root is `/var/lib/cchan-agents`,
+   uhcos, and `sdk/unholy-cc` dies with "unholyc not found in PATH" for `.uhc` sources without it (the uhcos programs and `make sdk` use `.uhc` files). `make all` itself needs it too: `kernel/GNUmakefile` always runs
+   it and stops with "unholyc failed" without it. The sandbox hides `/home` and `/opt`, and its root is `/var/lib/cchan-agents`,
    so an install under your home (the installer's default, `$HOME/.local`) is invisible there. Build it as yourself and
    install it into a root-owned prefix that is on the sandbox PATH, e.g. `/usr/local` (the sandbox sees the system `/usr`):
    `git clone https://github.com/Blackoutburst/unholyc.git /tmp/unholyc && cd /tmp/unholyc && bash build-all.sh && sudo bash install.sh /usr/local`
    (needs `g++`/`c++` and `ar`, both from `build-essential`; its stdlib is found in `/usr/local`, one of the places
    `unholyc` searches). `install.sh` also appends to your own shell profile when the prefix is not on your PATH; that is harmless.
    Check as the sandbox user: `sudo cchan-sandbox-run -- sh -c 'command -v unholyc && unholyc --version'`.
-   Not checked here: that `install.sh /usr/local` leaves files readable by the sandbox user, that the sandbox
-   sees `/usr/local` (`/usr/local/bin` is on its PATH in `ops/sandbox/properties`, and `/usr` is not hidden there, but
-   no run was made), and that unholyc builds on your machine.
+   Measured: unholyc @ 34e2fab builds with `build-all.sh`; `install.sh` works with a temporary prefix; `/usr/local` is visible in the
+   sandbox and `/usr/local/bin` is on its PATH. Not verified: `install.sh /usr/local` run as root, a merge through the real
+   sudo wrapper, and a real push to GitHub.
 6. Restart the runner (`sudo systemctl restart cchan-agent-runner`), then check with a work launch on `uhcos`: its
    worktree should be based on `origin/network`.
 7. Make sure the agents' roster entries allow the repo (merger and coders have no repo limit by default).

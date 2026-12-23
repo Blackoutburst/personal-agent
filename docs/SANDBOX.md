@@ -35,10 +35,10 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
 ## Adding a repo
 
 1. Edit `/var/lib/cchan-agents/repos.json` as root: `{"personal-agent": "https://github.com/Blackoutburst/personal-agent.git", "agent-board": "...", "uhcos": "https://github.com/Blackoutburst/uhcos.git"}`
-   (keep the existing entries; the file replaces the defaults). Public HTTPS URLs only; the sandbox holds no credentials.
+   (the file may not exist yet; create it with ALL entries, since once it exists it replaces the built-in list completely, so leaving out personal-agent or agent-board removes them). Public HTTPS URLs only; the sandbox holds no credentials.
 2. Clone it: `sudo cchan-sandbox-run -- /var/lib/cchan-agents/bin/node /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs sync --repo uhcos` (creates `repos/uhcos.git`; a work launch would also do it).
 3. Install the repo's build tools for everyone, as root, since the sandbox user has no sudo and a read-only system. For
-   uhcos (network branch): `sudo apt-get install -y build-essential make nasm clang lld xorriso mtools gdisk curl git qemu-system-x86`
+   uhcos (network branch): `sudo apt-get install -y build-essential make clang lld xorriso mtools gdisk curl git qemu-system-x86`
    (the reason for each package is in [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos"). QEMU runs inside the sandbox
    (no KVM needed: it runs under TCG, slower); `make all` itself does not start it.
    uhcos also needs the separate `unholyc` tool on the sandbox PATH. The sandbox hides `/home` and `/opt`, so install it
