@@ -197,5 +197,7 @@ Not while an install runs (`systemctl is-active cchan-server-package`). The tool
   code running as `ubuntu` could use them directly. C-chan's turns have no shell, so she cannot.
 - `repos.json` lies in a folder the sandbox user owns, so a sandbox agent can already change it without this feature. Pushes
   do not depend on it (`config.merge` does).
+- Log redaction does not see through combining marks (accents that attach to the letter before them). Inside a secret's name
+  or inside the secret itself they can hide it, and it then reaches C-chan's log text.
 - A tool call waits at most four minutes. After that it says the action is still running; the same `requestId` shows the
   result later.
