@@ -152,8 +152,8 @@ def install(name):
     new = plan(name)
     if not new:
         finish(True, package=name, state='already_installed', installed=[], newUnits=[])
-    check_switches(True)  # a switch set during the simulation counts too
-    before = unit_files()
+    before = unit_files()  # slow, so before the last look
+    check_switches(True)  # a switch set during the simulation or the listing counts too
     done = run('apt-get', '-y', '--no-remove', '--no-install-recommends', '-o', 'Dpkg::Options::=--force-confold', 'install', '--', name)
     fields = {'package': name, 'installed': new, 'newUnits': sorted(unit_files() - before)}
     if done.returncode != 0:
