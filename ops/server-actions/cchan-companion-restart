@@ -164,14 +164,20 @@ def store(path, value):
         return True
 
 
-def read_config(files, release_root):
+def newest_change(paths):
+    """When the last of these changed, links themselves included; what is missing does not count."""
+    return max([os.lstat(path).st_ctime for path in paths if os.path.lexists(path)], default=0)
+
+
+def read_config(files, release_root, any_link=False):
+    """any_link: also when `current` is missing or broken; the release is null then."""
     link = os.path.join(release_root, 'current')
-    target = os.readlink(link)
     # The release tool writes a relative link; an absolute one to the same folder means the same.
-    release = os.path.relpath(os.path.join(release_root, target), release_root)
-    if not re.fullmatch(RELEASE, release) or not os.path.isfile(os.path.join(release_root, release, 'server.mjs')):
+    release = os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) if os.path.islink(link) else ''
+    known = re.fullmatch(RELEASE, release) and os.path.isfile(os.path.join(release_root, release, 'server.mjs'))
+    if not known and not any_link:
         raise Refused('RELEASE', 'The active release cannot be read.')
-    return {'release': release, 'releaseTime': os.lstat(link).st_ctime, 'files': [[path, read_file(path)] for path in files]}
+    return {'release': release if known else None, 'releaseTime': os.lstat(link).st_ctime if known else 0, 'files': [[path, read_file(path)] for path in files]}
 
 
 def write_config(release_root, release, files):
@@ -180,7 +186,7 @@ def write_config(release_root, release, files):
     for item in files:
         write_file(item['path'], item['data'], item['mode'], item['gid'])
     link = os.path.join(release_root, 'current')
-    if not os.path.lexists(link) or os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) != release:
+    if not os.path.islink(link) or os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) != release:
         fresh = '%s/.link-restart-%s' % (release_root, secrets.token_hex(6))
         os.symlink(release, fresh)
         os.rename(fresh, link)
@@ -348,9 +354,9 @@ class Guard:
         names = sorted(name for name in os.listdir(base + '.d') if name.endswith('.conf')) if os.path.isdir(base + '.d') else []
         return [[path, read_file(path)] for path in [base] + [os.path.join(base + '.d', name) for name in names]]
 
-    def current(self):
+    def current(self, any_link=False):
         """What is on disk now, with the names of the required files that are missing."""
-        config, system = self.owner(read_config, self.conf.files, self.conf.release_root), self.system_files()
+        config, system = self.owner(read_config, self.conf.files, self.conf.release_root, any_link), self.system_files()
         found = [{**record, 'system': kind} for kind, group in ((False, config['files']), (True, system)) for _, record in group if record]
         missing = [os.path.basename(path) for path, record in config['files'] + system if not record]
         return {'release': config['release'], 'releaseTime': config['releaseTime'], 'files': found, 'missing': missing}
@@ -647,13 +653,20 @@ class Guard:
             return True
         if manifest['invocation'] and manifest['invocation'] == self.system.service()['invocation']:
             return True
+        # A rollback that just failed: judged by times alone, so also when `current` or a file is missing or cannot be read.
+        if state and state['state'] == 'rollback_failed' and self.untouched_since(state['endedAt']):
+            return True
         now = self.attempt(self.current)
         if not now:
             return False
         content = {item['path']: hashlib.sha256(base64.b64decode(item['data'])).hexdigest() for item in now['files']}
-        if now['release'] == manifest['release'] and content == {item['path']: item['sha256'] for item in manifest['files']}:
-            return True
-        return bool(state) and state['state'] == 'rollback_failed' and not self.changed({**now, 'missing': []}, state['endedAt'])
+        return now['release'] == manifest['release'] and content == {item['path']: item['sha256'] for item in manifest['files']}
+
+    def untouched_since(self, ended):
+        base = os.path.join(self.conf.units, self.conf.unit)
+        drop_ins = [os.path.join(base + '.d', name) for name in os.listdir(base + '.d') if name.endswith('.conf')] if os.path.isdir(base + '.d') else []
+        own = self.attempt(self.owner, newest_change, [*self.conf.files, os.path.join(self.conf.release_root, 'current')])
+        return own is not None and max(own, newest_change([base, base + '.d', *drop_ins])) <= ended + 1
 
     def may_restore(self, old):
         """Before anything is stopped: says what would come back, and refuses a state from another time without the extra word."""
@@ -679,7 +692,7 @@ class Guard:
             self.owner(take_space, own)
             take_space(system)
             if not state.get('kept'):
-                self.keep('failed', self.current(), None)
+                self.keep('failed', self.current(any_link=True), None)
                 state['kept'] = True
         except (Refused, OSError) as error:
             return not is_full(error)
@@ -703,12 +716,12 @@ class Guard:
                 raise Refused('RELEASE_RUNNING', 'A release is in progress. If none is, remove %s/.release-lock first.' % self.conf.release_root)
             # After a failed rollback the companion was away since then, unless it came up later and has read what it missed.
             away = state.get('downSince') if state and state['state'] == 'rollback_failed' and not self.system.healthy() else None
-            state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': '', 'downSince': away or self.system.wall()}
+            state = {'id': state['id'] if state else 'by-hand', 'seconds': 0, 'code': '', 'downSince': away}
         space = self.has_space(state)
         if not space and not going:
             self.attempt(self.owner, drop_lock, self.conf.release_root)
             raise nothing
-        self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND')
+        self.save(state, boot=self.system.boot(), state='rolling_back', reason='BY_HAND', downSince=state.get('downSince') or self.system.wall())
         if not space:  # in a countdown the wish is noted, or the new setup could still be confirmed before the owner is back
             raise Refused('NO_SPACE', 'The disk is full, so nothing was restarted yet. The countdown has ended. Free some space: the restore then goes on by itself, '
                           'or run the same command again.') if self.stored else nothing

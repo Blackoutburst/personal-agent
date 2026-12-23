@@ -121,7 +121,7 @@ sudo cchan-companion-restart restore old
 ```
 
 No extra word is needed during a countdown, when the saved state belongs to the running process or is exactly what is on disk, and
-after a failed rollback as long as nothing was changed since. To undo only a release, `ops/release.mjs rollback` is the right command.
+after a failed rollback as long as nothing was changed since. The last one also holds when the link `~/personal-agent/current` is missing or broken: the restore makes it again. To undo only a release, `ops/release.mjs rollback` is the right command.
 
 If it answers `NO_SPACE`, the disk is full: **free some space, then run the same command again.** Before it changes anything it tries out
 whether everything fits. What happened depends on whether a restart was in progress; the answer says which:

@@ -258,6 +258,20 @@ test('restore by hand: a saved state from another time is named with its release
   assert.equal(g.run({ do: 'deploy', sha: B }, { do: 'deploy', sha: B }, { do: 'restore' })[2].refused, 'OLD_STATE');
 });
 
+test('restore by hand right after a failed rollback works without the extra word, also when `current` is missing or broken', t => {
+  const link = m => join(m.p.release, 'current');
+  for (const [how, put] of [['missing', () => {}], ['dangling', m => symlinkSync(`releases/${'c'.repeat(40)}`, link(m))], ['no release', m => symlinkSync(m.p.config, link(m))], ['a file', m => writeFileSync(link(m), 'x')]]) {
+    const m = machine(t); m.run(...broken(m.p, { never_healthy: true })); rmSync(link(m)); put(m); writeFileSync(m.p.owners, BAD);
+    const [r] = m.run({ do: 'restore' }); assert.deepEqual([r.refused, r.state, r.restarts, r.config], [undefined, 'rolled_back', 1, GOOD], how);
+    assert.equal(readlinkSync(link(m)), `releases/${A}`, how); assert.equal(readFileSync(join(m.p.state, 'failed', '1'), 'utf8'), BAD, 'the edit is kept aside, ' + how); assert.ok(!existsSync(m.p.lock));
+  }
+  // Repaired by hand since then: that is not thrown away without the extra word, and the answer has the exact command.
+  const m = machine(t); m.run(...broken(m.p, { never_healthy: true })); const file = join(m.p.state, 'state.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), endedAt: 1 })); rmSync(link(m));
+  const [no, yes] = m.run({ do: 'restore' }, { do: 'restore', old: true });
+  assert.equal(no.refused, 'OLD_STATE'); assert.match(no.message, /sudo cchan-companion-restart restore old$/); assert.deepEqual([yes.state, readlinkSync(link(m))], ['rolled_back', `releases/${A}`]);
+});
+
 // The fault 'disk' fails at the file calls themselves, wherever the guard makes them, after `room` more that still work.
 test('restore by hand on a full disk, no restart in progress: it works, or nothing at all is changed', t => {
   const names = m => [m.p.release, m.p.config, m.p.units, m.p.state].map(dir => readdirSync(dir)), seen = [];
@@ -282,7 +296,7 @@ test('restore by hand on a full disk during a countdown: the countdown ends, and
     const m = machine(t), r = m.run(...broken(m.p, { at: [{ do: 'kill_guard', after: 20, run: 3 }], stays_stopped: true }), { do: 'restore', fault: 'disk' }, next);
     assert.equal(r[1].state, 'waiting'); assert.deepEqual([r[2].refused, r[2].state, r[2].restarts, r[2].config], ['NO_SPACE', 'rolling_back', 0, BAD]);
     assert.match(r[2].message, /nothing was restarted yet.*Free some space: the restore then goes on by itself, or run the same command again/);
-    assert.deepEqual([r[3].state, r[3].reason, r[3].restarts, r[3].config], ['rolled_back', 'BY_HAND', 1, GOOD]); assert.ok(!existsSync(m.p.lock));
+    assert.deepEqual([r[3].state, r[3].reason, r[3].restarts, r[3].config], ['rolled_back', 'BY_HAND', 1, GOOD]); assert.ok(m.share('status.json').downSince); assert.ok(!existsSync(m.p.lock));
     assert.equal(readFileSync(join(m.p.state, 'failed', '1'), 'utf8'), BAD, 'the edit is kept aside');
   }
 });
