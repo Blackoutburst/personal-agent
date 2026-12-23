@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,18 +28,25 @@ function host(t, hook = {}) {
   for (const name of ['getent', 'passwd', 'systemctl', 'chown', 'useradd', 'groupadd', 'usermod']) command(name, 'exit 0');
   command('runuser', 'shift 3; AS=agents exec "$@"');
   command('install', 'a=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; exec /usr/bin/install "${a[@]}"');
+  command('mv', 'exec /usr/bin/mv "$@"');
   for (const name of ['node', 'claude']) writeFileSync(join(dir, name), `new ${name}`);
   const run = () => spawnSync('bash', [join(dir, 'setup.sh')], { encoding: 'utf8', timeout: 30_000, env: { PATH: `${fake}:/usr/bin:/bin`, CCHAN_NODE: join(dir, 'node'), CCHAN_CLAUDE: join(dir, 'claude') } });
   const mode = statSync(victim).mode;
   return { dir, R, sys, victim, run, log: () => readFileSync(log, 'utf8').trim().split('\n'),
     untouched: () => { assert.deepEqual(readdirSync(victim), ['keep']); assert.equal(statSync(victim).mode, mode); } };
 }
-const installed = (h, bin = join(h.R, 'bin')) => { for (const name of ['node', 'claude']) assert.equal(readFileSync(join(bin, name), 'utf8'), `new ${name}`); };
+const installed = (h, bin = join(h.sys, 'lib', 'bin')) => { for (const name of ['node', 'claude']) assert.equal(readFileSync(join(bin, name), 'utf8'), `new ${name}`); };
 
 test('setup.sh: a normal run and a second one; root itself never makes the agents\' folders (#128)', t => {
   const h = host(t);
   for (let i = 0; i < 2; i++) { const r = h.run(); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /cchan sandbox installed/); }
-  installed(h); assert.equal(statSync(join(h.R, 'bin')).mode & 0o777, 0o755);
+  // Installed as root's under another name, then renamed: a run that starts meanwhile never finds half a program or none.
+  const bin = join(h.sys, 'lib', 'bin'), steps = h.log().filter(line => /^root (install|mv) /.test(line) && line.includes(`${bin}/`));
+  const once = ['node', 'claude'].flatMap(name => [`root install -T -o root -g root -m 0755 ${join(h.dir, name)} ${bin}/.${name}.new`, `root mv -fT ${bin}/.${name}.new ${bin}/${name}`]);
+  assert.deepEqual(steps, [...once, ...once]);
+  assert.equal(h.log().filter(line => line.startsWith('root install -d -o root -g root -m 0755 ') && line.endsWith(` ${bin}`)).length, 2);
+  installed(h); assert.equal(statSync(join(h.sys, 'lib', 'bin')).mode & 0o777, 0o755); assert.deepEqual(readdirSync(join(h.sys, 'lib', 'bin')).sort(), ['claude', 'node']);
+  assert.deepEqual(readdirSync(h.R).sort(), [...ENTRIES].sort(), 'no programs in the agents\' folder (#130)');
   for (const name of ENTRIES) {
     assert.equal(statSync(join(h.R, name)).mode & 0o777, 0o750);
     const made = h.log().filter(line => / install -d /.test(line) && line.endsWith(`${h.R}/${name}`) && !/ runuser /.test(line));
@@ -47,7 +54,7 @@ test('setup.sh: a normal run and a second one; root itself never makes the agent
   }
 });
 
-for (const name of ['', ...ENTRIES, 'bin']) {
+for (const name of ['', ...ENTRIES]) {
   test(`setup.sh refuses a link at ${name || 'the root folder'} before it changes anything (#128)`, t => {
     const h = host(t), path = join(h.R, name);
     rmSync(path, { recursive: true, force: true }); symlinkSync(h.victim, path);
@@ -57,23 +64,12 @@ for (const name of ['', ...ENTRIES, 'bin']) {
   });
 }
 
-test('setup.sh: a link put at bin after the first look stops it, the folder behind it is untouched (#128)', t => {
-  const h = host(t, { passwd: ({ R, victim }) => `ln -s '${victim}' '${R}/bin'` });
+test('setup.sh: whatever the agents put at the old bin, root does not touch it; an update replaces the programs (#130)', t => {
+  const h = host(t); symlinkSync(h.victim, join(h.R, 'bin'));
+  mkdirSync(join(h.sys, 'lib', 'bin'), { recursive: true });
+  for (const name of ['node', 'claude']) writeFileSync(join(h.sys, 'lib', 'bin', name), 'old');
   const r = h.run();
-  assert.equal(r.status, 1); assert.match(r.stderr, /not a folder of its own/); h.untouched();
-  assert.equal(existsSync(join(h.sys, 'lib')), false, 'nothing after it ran');
-});
-
-test('setup.sh: bin swapped for a link while root works in it: root stays in the folder it entered (#128)', t => {
-  const h = host(t, { chown: ({ R, victim }) => `mv '${R}/bin' '${R}/moved'; ln -s '${victim}' '${R}/bin'` });
-  const r = h.run();
-  assert.equal(r.status, 0, r.stderr); h.untouched(); installed(h, join(h.R, 'moved'));
-});
-
-test('setup.sh: links planted inside bin (to a folder and to a file) are replaced, not followed (#128)', t => {
-  const h = host(t); mkdirSync(join(h.R, 'bin'));
-  symlinkSync(h.victim, join(h.R, 'bin', 'node')); symlinkSync(join(h.victim, 'keep'), join(h.R, 'bin', 'claude'));
-  h.run(); h.untouched(); assert.equal(readFileSync(join(h.victim, 'keep'), 'utf8'), 'keep');
-  for (const name of ['node', 'claude']) assert.equal(lstatSync(join(h.R, 'bin', name)).isSymbolicLink(), false, name);
-  installed(h);
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /bin is no longer used/); h.untouched(); installed(h);
+  const inside = h.log().filter(line => line.startsWith('root ') && line.includes(`${h.R}/`) && !/^root (runuser|useradd) /.test(line));
+  assert.deepEqual(inside, [], 'root itself does nothing inside the agents\' folder');
 });

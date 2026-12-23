@@ -21,7 +21,7 @@ import json, os, re, subprocess, sys, syslog
 OFF = '/etc/cchan-server-actions.off'
 NO_PACKAGES = '/etc/cchan-server-actions.no-packages'
 NODE = '/opt/blackoutburst-platform-runtime/node-v24.22.1'
-SANDBOX_NODE = '/var/lib/cchan-agents/bin/node'
+SANDBOX_NODE = '/usr/local/lib/cchan-sandbox/bin/node'
 APPLY = '/usr/local/lib/cchan-server-actions/apply.mjs'
 SELF = '/usr/local/sbin/cchan-server-action'
 RESULT = '/var/lib/cchan-server-actions/package.json'  # root-owned, readable by the runner; the last install only

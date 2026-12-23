@@ -2,7 +2,7 @@
 # Install or update C-chan's agent sandbox (#71, docs/SANDBOX.md). Idempotent; run as root from a checkout:
 #   sudo ops/sandbox/setup.sh
 # Creates the cchan-agents user and /var/lib/cchan-agents, installs the slice, the run wrapper, the hardening list,
-# the worktree tool, and root-owned copies of node and claude (agents cannot replace their own tools).
+# the worktree tool, and root-owned copies of node and claude in /usr/local/lib/cchan-sandbox/bin, outside the agents' folder.
 # Never copies any credential: the sandbox's Claude login (CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude) is made by
 # the owner signing in once (#72).
 set -euo pipefail
@@ -14,7 +14,7 @@ CLAUDE=${CCHAN_CLAUDE:-$(readlink -f /home/ubuntu/.local/bin/claude)}
 
 # $R belongs to the agents, so an agent can put a link to a system folder in place of an entry. Refuse before changing anything.
 # A link can still appear after this look, so below root never opens an entry by name without knowing what it got.
-for p in $R $R/{home,repos,worktrees,claude,logs,bin}; do
+for p in $R $R/{home,repos,worktrees,claude,logs}; do
   [ ! -L "$p" ] || { echo "refused: $p is a symbolic link; look who made it and where it points" >&2; exit 1; }
 done
 
@@ -26,20 +26,13 @@ passwd -l $U >/dev/null
 install -d -o $U -g $U -m 0750 $R
 # As the agents' user: behind a link there is nothing it could change that it could not change anyway.
 for d in home repos worktrees claude logs; do runuser -u $U -- install -d -m 0750 $R/$d; done
-# bin is root's. Enter it, look where we really are, and work on "." only: swapping the name afterwards changes nothing.
-# Once it is root's no agent can add a link in it; -T keeps an older link to a folder from being followed.
-mkdir -m 0755 $R/bin 2>/dev/null || true
-(
-  cd -P $R/bin && [ "$(/bin/pwd -P)" = "$R/bin" ] || { echo "refused: $R/bin is not a folder of its own" >&2; exit 1; }
-  chown root:root .
-  chmod 0755 .
-  install -T -o root -g root -m 0755 "$NODE" ./node
-  install -T -o root -g root -m 0755 "$CLAUDE" ./claude
-)
 
 install -d -o root -g root -m 0755 $LIB $LIB/src $LIB/ops/sandbox $LIB/bin
-# The merge check (#128) has its own node, outside the agents' folder. Its user is made by systemd per check.
-install -o root -g root -m 0755 "$NODE" $LIB/bin/node
+# The programs every run, review and merge starts (#130). Not in $R: who owns a folder can rename what is in it, whoever owns
+# that. Put in place with a rename, so a run that starts meanwhile finds the old or the new program, never none.
+program() { install -T -o root -g root -m 0755 "$1" "$LIB/bin/.$2.new"; mv -fT "$LIB/bin/.$2.new" "$LIB/bin/$2"; }
+program "$NODE" node
+program "$CLAUDE" claude
 install -o root -g root -m 0644 "$SRC/ops/sandbox/properties-merge" $LIB/properties-merge
 install -o root -g root -m 0755 "$SRC/ops/sandbox/merge-check.sh" $LIB/merge-check.sh
 install -o root -g root -m 0644 "$SRC/src/sandbox.mjs" $LIB/src/sandbox.mjs
@@ -58,4 +51,5 @@ gitcfg init.defaultBranch main
 
 # The owner account reads results (branches, logs) through the group, without sudo.
 id -nG ubuntu | tr ' ' '\n' | grep -qx $U || usermod -aG $U ubuntu
-echo "cchan sandbox installed: user $U, root $R, slice cchan-agents.slice"
+echo "cchan sandbox installed: user $U, root $R, slice cchan-agents.slice, programs $LIB/bin"
+[ ! -e $R/bin ] || echo "$R/bin is no longer used; only a release from before #130 needs it (docs/AGENT-REACH.md)"

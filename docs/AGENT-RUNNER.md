@@ -148,15 +148,17 @@ C-chan can add a project id, or a repo to `repos.json` (step 1 below), herself: 
 
 **Add a repo (example: uhcos, UnholyC OS, on branch `network`).** The owner runs these once; agents never get GitHub credentials.
 
-1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)). As root, write `/var/lib/cchan-agents/repos.json`
-   with ALL repos, because a `repos.json` that exists replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`),
+1. Allow it in the sandbox (see [SANDBOX.md](SANDBOX.md#adding-a-repo)). Write `/var/lib/cchan-agents/repos.json`
+   as the sandbox user, never as root (agents could put a link there), with ALL repos, because a `repos.json` that exists replaces the built-in list completely (`loadRepos` in `src/sandbox.mjs`),
    so an entry left out is no longer allowed:
-   ```json
+   ```sh
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- sh -c 'cat > repos.json.new && mv -fT repos.json.new repos.json' <<'EOF'
    {
      "personal-agent": "https://github.com/Blackoutburst/personal-agent.git",
      "agent-board": "https://github.com/Blackoutburst/agent-board.git",
      "uhcos": "https://github.com/Blackoutburst/uhcos.git"
    }
+   EOF
    ```
    Then clone it with the `sync --repo uhcos` command from SANDBOX.md.
 2. Create the target branch on GitHub if it does not exist: `git push origin origin/main:refs/heads/network` from a clone of uhcos,
@@ -196,7 +198,7 @@ C-chan can add a project id, or a repo to `repos.json` (step 1 below), herself: 
    worktree should be based on `origin/network`.
 7. Make sure the agents' roster entries allow the repo (merger and coders have no repo limit by default).
 
-`config.merge` (see `ops/agent-runner/config.example.json`): `identity`, `nodePath` (optional; the node binary that runs a leading `node` in `prepareCommand`/`testCommand`. Default: `/var/lib/cchan-agents/bin/node` (the root-owned node that is also first on the sandbox PATH), passed as an explicit argv word through `cchan-sandbox-run`, so a bare `node` is never used, and `null`/empty in the config means the default, not bare `node` (#92). It must be visible inside the sandbox: `ops/sandbox/properties` hides `/opt` (and the rest of `/var/lib` except the bound `/var/lib/cchan-agents`), so the runner's own `process.execPath` under `/opt/...` does not work there; a custom path must live under `/var/lib/cchan-agents` and be executable by the sandbox user. Before any step the merge runs `node --version` in the test copy and refuses with a readable `MERGE_ERROR` naming the version found if it is older than `package.json` `engines.node`, or cannot be run), `testCommand` (default `["node","--test"]`),
+`config.merge` (see `ops/agent-runner/config.example.json`): `identity`, `nodePath` (optional; the node binary that runs a leading `node` in `prepareCommand`/`testCommand`. Default: `/usr/local/lib/cchan-sandbox/bin/node` (the root-owned node that is also first on the sandbox PATH; the old default `/var/lib/cchan-agents/bin/node` means the same, #130), passed as an explicit argv word through `cchan-sandbox-run`, so a bare `node` is never used, and `null`/empty in the config means the default, not bare `node` (#92). It must be visible inside the sandbox: `ops/sandbox/properties` hides `/opt` (and the rest of `/var/lib` except the bound `/var/lib/cchan-agents`), so the runner's own `process.execPath` under `/opt/...` does not work there; a custom path must be visible there, executable by the sandbox user, and root-owned with all folders above it, so not under `/var/lib/cchan-agents`. Before any step the merge runs `node --version` in the test copy and refuses with a readable `MERGE_ERROR` naming the version found if it is older than `package.json` `engines.node`, or cannot be run), `testCommand` (default `["node","--test"]`),
 `prepareCommand` (runs before the tests; the example config uses `["node","ops/sandbox/install-deps.mjs","--fresh"]` to install
 `node_modules` from the lock file; its failure is `MERGE_ERROR`, not a test failure. Without it, a test run that cannot start because
 packages are missing is also `MERGE_ERROR`), and `origin` (required: the push target, in the example
@@ -285,10 +287,12 @@ C-chan is never woken on a timer for this:
   parseLine(line) -> [{ type: 'turn'|'tool'|'rate'|'done'|'error', ... }] }
 ```
 
-- **Claude** (enabled): `/var/lib/cchan-agents/bin/claude -p --output-format stream-json`. It uses the sandbox's own
+- **Claude** (enabled): `/usr/local/lib/cchan-sandbox/bin/claude -p --output-format stream-json`. It uses the sandbox's own
   login (`CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`), or with `"loginRelay": true` in the runner config no login at all: the
   login relay outside the sandbox adds it ([AGENT-REACH.md](AGENT-REACH.md#the-login-relay-129)). It runs in `bypassPermissions` mode, because the sandbox
-  unit is the boundary. It has no MCP servers.
+  unit is the boundary. It has no MCP servers. It loads only the repo's own settings, and a read-only run (every review) none.
+  The runner fixes the variables that could redirect a run and turns auto memory off, with `--settings`
+  ([AGENT-REACH.md](AGENT-REACH.md#other-things-that-runs-share)).
 - **Codex** (slot, #77): `available: false`, so a launch with it is refused with `PROVIDER_UNAVAILABLE`. Enabling it
   means:
   - filling in `command` (`codex exec --json` with a sandbox `CODEX_HOME` login);
@@ -340,12 +344,14 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
 4. Sandbox Claude login (owner only, once). If the login relay (#129) is on, skip this sign-in and follow
    [AGENT-REACH.md](AGENT-REACH.md#steps-for-the-owner) instead:
    ```sh
-   sudo -u cchan-agents env HOME=/var/lib/cchan-agents/home CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude \
-     /var/lib/cchan-agents/bin/claude auth login
+   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/claude auth login
    ```
+   This runs inside the sandbox, because the CLI reads files that agents can write. Not tried on the server in this form (#130): if it
+   does not take the code you paste, stop and tell C-chan; do not run it outside the sandbox.
    The aliases map to fixed model ids in `src/agent-providers.mjs`; `opus` is `claude-opus-5-6`, which needs Claude Code
    2.1.354 or later. The sandbox runs its own copy of the CLI, so updating the server's `claude` is not enough: the owner
-   refreshes the copy with `sudo ops/sandbox/setup.sh`. Check it with `/var/lib/cchan-agents/bin/claude --version`.
+   refreshes the copy with `sudo ops/sandbox/setup.sh`. Check it with
+   `sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/claude --version`.
 5. `sudo systemctl enable --now cchan-agent-runner` and restart the companion.
 6. Check: C-chan's `agents_status` shows the limits and `board.ok: true`.
 

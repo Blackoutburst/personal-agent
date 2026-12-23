@@ -27,8 +27,22 @@ others=$(ls /proc | grep -E '^[0-9]+$' | while read -r pid; do owner=$(stat -c %
 if [ "$others" = 0 ]; then echo "denied    /proc of other users"; else echo "READABLE  /proc: $others foreign processes visible"; fail=1; fi
 allow "write in /var/lib/cchan-agents" touch /var/lib/cchan-agents/home/.verify && rm -f /var/lib/cchan-agents/home/.verify
 allow "no sudo" bash -c '! sudo -n true'
-allow "node runs" /var/lib/cchan-agents/bin/node --version
-allow "claude runs" /var/lib/cchan-agents/bin/claude --version
+# The programs of later runs (#130): the file and every folder above it belong to root and nobody else may write there.
+rooted() { # absolute path, links followed
+  local p; p=$(readlink -e "$1") || return 1
+  while :; do
+    [ "$(stat -c %u "$p")" = 0 ] && [ $(( 0$(stat -c %a "$p") & 022 )) = 0 ] || return 1
+    [ "$p" != / ] || return 0
+    p=$(dirname "$p")
+  done
+}
+BIN=/usr/local/lib/cchan-sandbox/bin
+for p in $BIN/node $BIN/claude /usr/local/lib/cchan-sandbox/ops/sandbox/worktree.mjs /usr/local/lib/cchan-sandbox/src/sandbox.mjs /usr/bin/git /usr/bin/env /bin/bash; do
+  allow "only root can replace $p" rooted "$p"
+done
+for p in node claude; do allow "$p on PATH is root's" [ "$(command -v $p)" = $BIN/$p ]; done
+allow "node runs" $BIN/node --version
+allow "claude runs" $BIN/claude --version
 allow "git runs" git --version
 allow "network (github.com)" git ls-remote --heads https://github.com/Blackoutburst/personal-agent.git main
 echo "result: $([ $fail = 0 ] && echo PASS || echo FAIL)"

@@ -12,7 +12,7 @@
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-for need in /usr/local/sbin/cchan-sandbox-run /usr/local/sbin/cchan-deploy /usr/bin/python3; do
+for need in /usr/local/sbin/cchan-sandbox-run /usr/local/sbin/cchan-deploy /usr/local/lib/cchan-sandbox/bin/node /usr/bin/python3; do
   [ -x "$need" ] || { echo "missing: $need" >&2; exit 1; }
 done
 tmp=$(mktemp)

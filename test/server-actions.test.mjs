@@ -134,7 +134,7 @@ test('helper: the fixed command lines of the logs, the repo, the project and the
   assert.deepEqual(run(['logs-runner']).calls, [journal('cchan-agent-runner.service')]);
   const repo = run(['add-repo'], 'uhcos\n');
   assert.equal(repo.json.repo, 'uhcos');
-  assert.deepEqual(repo.calls, [['cchan-sandbox-run', '--max-seconds', '60', '--', '/var/lib/cchan-agents/bin/node', '/usr/local/lib/cchan-server-actions/apply.mjs', 'add-repo', 'uhcos']]);
+  assert.deepEqual(repo.calls, [['cchan-sandbox-run', '--max-seconds', '60', '--', '/usr/local/lib/cchan-sandbox/bin/node', '/usr/local/lib/cchan-server-actions/apply.mjs', 'add-repo', 'uhcos']]);
   const change = (...args) => ['systemd-run', '--unit=cchan-server-change', '--collect', '--no-block', '--quiet', '--uid=ubuntu', '--gid=ubuntu', '--working-directory=/home/ubuntu', '--property=RuntimeMaxSec=900',
     '--setenv=HOME=/home/ubuntu', '--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin', '/opt/blackoutburst-platform-runtime/node-v24.22.1', '/usr/local/lib/cchan-server-actions/apply.mjs', ...args];
   assert.deepEqual(run(['add-project'], P1 + '\n').calls, [change('add-project', P1)]);
