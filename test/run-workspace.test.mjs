@@ -360,6 +360,7 @@ test('a ref with a name that git refuses, or that is in the way, stops no save a
   const w = await world(t), step = steps(w), store = join(w.root, 'repos', 'demo.git'), branch = 'agent/a/t1', repo = join(w.root, 'runs', 'u.git');
   assert.equal(step('prepare', 'u', 'demo', w.origin, branch, 'main', '-').ok, true); let head = step('save', 'u', 'demo', w.origin, branch).head, count = 0;
   const fine = name => {
+    assert.equal(step('save', 'u', 'demo', w.origin, branch).head, head, `save, nothing new: ${name}`);
     const next = w.git(repo, 'commit-tree', '-p', head, '-m', `${++count}`, 'HEAD^{tree}'); w.git(repo, 'update-ref', `refs/heads/${branch}`, next);
     assert.equal(step('save', 'u', 'demo', w.origin, branch).head, next, `save: ${name}`); head = next;
     // Also new for the store: a commit on main, which prepare writes there.
