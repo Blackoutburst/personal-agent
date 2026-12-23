@@ -34,6 +34,7 @@ class Conf:
     guard = 'cchan-companion-restart.service'
     health = 'http://127.0.0.1:4318/api/status'
     systemctl = '/usr/bin/systemctl'
+    boot_id = '/proc/sys/kernel/random/boot_id'
     min_delay = 600     # between the end of one restart and the next
     idle_wait = 120     # for running turns to end
     health_wait = 60
@@ -140,7 +141,7 @@ def write_config(release_root, release, files):
     for item in files:
         write_file(item['path'], item['data'], item['mode'], item['gid'])
     link = os.path.join(release_root, 'current')
-    if os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) != release:
+    if not os.path.lexists(link) or os.path.relpath(os.path.join(release_root, os.readlink(link)), release_root) != release:
         fresh = '%s/.link-restart-%s' % (release_root, secrets.token_hex(6))
         os.symlink(release, fresh)
         os.rename(fresh, link)
@@ -203,7 +204,7 @@ class System:
     sleep = staticmethod(time.sleep)
 
     def boot(self):
-        with open('/proc/sys/kernel/random/boot_id') as source:
+        with open(self.conf.boot_id) as source:
             return source.read().strip()
 
     def systemctl(self, *args):
@@ -258,7 +259,7 @@ class Guard:
         except FileNotFoundError:
             return None
 
-    def save(self, state, **changes):
+    def save(self, state, /, **changes):
         state.update(changes)
         write_file(self.path('state.json'), base64.b64encode(json.dumps(state).encode()).decode(), 0o600)
         shown = {key: state.get(key) for key in ('id', 'state', 'seconds', 'reason', 'message', 'restartedAt', 'attempt')}
@@ -335,7 +336,7 @@ class Guard:
         manifest['invocation'] = invocation
         write_file(os.path.join(folder, 'manifest.json'), base64.b64encode(json.dumps(manifest).encode()).decode(), 0o600)
 
-    def put_back(self):
+    def put_back(self, state):
         found = self.manifest()
         if not found:
             raise Refused('NO_WORKING_STATE', 'There is no saved state.')
@@ -347,10 +348,12 @@ class Guard:
             if hashlib.sha256(data).hexdigest() != item['sha256']:
                 raise Refused('DAMAGED', 'The saved copy of %s is damaged.' % os.path.basename(item['path']))
             files.append({**item, 'data': base64.b64encode(data).decode()})
-        try:
-            self.keep('failed', self.current(), None)
-        except Refused as error:  # e.g. a config file that became a link: the rollback matters more
-            say('replaced files not kept: %s' % error)
+        if not state.get('kept'):  # once: a second try after a crash would keep files that are already restored
+            try:
+                self.keep('failed', self.current(), None)
+            except (Refused, OSError) as error:  # e.g. a config file that became a link: the rollback matters more
+                say('replaced files not kept: %s' % type(error).__name__)
+            self.save(state, kept=True)
         self.owner(write_config, self.conf.release_root, manifest['release'], [item for item in files if not item['system']])
         system = [item for item in files if item['system']]
         for item in system:
@@ -369,8 +372,8 @@ class Guard:
         last = self.load()
         if last and last['state'] not in FINAL:
             raise Refused('BUSY', 'A restart is already in progress.')
-        since = system.wall() - last['endedAt'] if last and last.get('endedAt') and last['state'] != 'refused' else None
-        if since is not None and 0 <= since < conf.min_delay:
+        ended = last and (last.get('lastEnd') if last['state'] == 'refused' else last.get('endedAt'))
+        if ended and 0 <= system.wall() - ended < conf.min_delay:
             raise Refused('TOO_SOON', 'The last restart ended less than %d minutes ago.' % (conf.min_delay // 60))
         service = system.service()
         if not service['active'] or not service['invocation']:
@@ -385,13 +388,12 @@ class Guard:
             elif not saved or saved[1]['invocation'] != service['invocation']:
                 raise Refused('NO_WORKING_STATE', 'Changed since the companion started, and no copy that is known to work: %s. '
                               'The owner restarts it once by hand.' % ', '.join(sorted(set(changed))))
-            self.keep('next', now, None)
             code = secrets.token_hex(16)
             for name in ('confirm.json', 'report.json'):
                 self.share(name, None)
             self.share('wake.json', {'id': job, 'code': code})
             self.save({'id': job, 'seconds': seconds, 'code': hashlib.sha256(code.encode()).hexdigest(), 'boot': system.boot(),
-                       'before': service['invocation'], 'idleUntil': system.now() + conf.idle_wait}, state='armed')
+                       'before': service['invocation'], 'idleUntil': system.now() + conf.idle_wait, 'lastEnd': ended or None}, state='armed')
         except BaseException:
             self.owner(drop_lock, conf.release_root)
             raise
@@ -419,7 +421,9 @@ class Guard:
             return None
         if state['boot'] != self.system.boot():
             self.after_reboot(state)
-        steps = {'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'rolling_back': self.roll_back, 'checking': self.check}
+        self.resumed = state['state']
+        steps = {'armed': self.wait_idle, 'restarting': self.restart, 'waiting': self.wait_code, 'confirming': self.confirmed,
+                 'rolling_back': self.roll_back, 'checking': self.check}
         while state['state'] not in FINAL:
             steps[state['state']](state)
         return state['state']
@@ -431,6 +435,8 @@ class Guard:
             if state.get('rebooted'):
                 self.save(state, boot=boot, state='rolling_back', reason='REBOOTED')
             else:
+                if state['state'] == 'armed':
+                    self.keep('next', self.current(), None)
                 self.save(state, boot=boot, rebooted=True, state='waiting', deadline=self.system.now() + state['seconds'], restartedAt=self.system.wall())
         elif state['state'] == 'checking':  # the saved state was in place before the reboot, and the boot started it
             self.save(state, boot=boot, before=None, healthUntil=self.system.now() + self.conf.health_wait)
@@ -442,14 +448,18 @@ class Guard:
             if self.system.now() >= state['idleUntil']:
                 return self.end(state, 'refused', 'TURN_RUNNING')
             self.system.sleep(self.conf.poll)
+        try:
+            self.keep('next', self.current(), None)
+        except Refused as error:
+            say('nothing restarted: %s' % error)
+            return self.end(state, 'refused', 'FILES')
         self.save(state, state='restarting', before=self.system.service()['invocation'], restartedAt=self.system.wall())
 
     def start_again(self, state):
         """The one restart. After a crash of this process it is not repeated when systemd already did it."""
-        service = self.system.service()
-        if service['invocation'] and service['invocation'] != state['before']:
-            return True
         self.system.systemctl('daemon-reload')
+        if self.resumed == state['state'] and self.system.service()['invocation'] != state['before']:
+            return True
         self.system.systemctl('reset-failed', self.conf.unit)
         return self.system.systemctl('restart', self.conf.unit)[0]
 
@@ -469,7 +479,7 @@ class Guard:
                     hashlib.sha256(code.encode('utf-8', 'replace')).hexdigest(), state['code'])
                 state['attempt'] = {'id': attempt, 'ok': right}
                 if right:
-                    return self.confirmed(state)
+                    return self.save(state, state='confirming')
                 self.save(state)
             self.system.sleep(self.conf.poll)
         report = self.owner(read_json, os.path.join(self.folder, 'report.json'))
@@ -485,7 +495,7 @@ class Guard:
 
     def roll_back(self, state):
         try:
-            self.put_back()
+            self.put_back(state)
         except (Refused, OSError) as error:
             say('restore failed: %s' % (error if isinstance(error, Refused) else type(error).__name__))
             return self.end(state, 'rollback_failed', state['reason'])
@@ -508,7 +518,6 @@ class Guard:
     def restore(self):
         if not self.manifest():
             raise Refused('NO_WORKING_STATE', 'There is no saved state yet.')
-        self.system.systemctl('stop', self.conf.guard)
         state = self.load()
         if not state or state['state'] in FINAL:
             if not self.owner(take_lock, self.conf.release_root):

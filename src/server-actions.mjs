@@ -1,4 +1,4 @@
-// C-chan's server actions (#121, docs/SERVER-ACTIONS.md): a fixed list of four things she may do on the server without a
+// C-chan's server actions (#121, docs/SERVER-ACTIONS.md): a fixed list of things she may do on the server without a
 // terminal. This is the runner's side: it checks the input, keeps the log the Ops app shows, and starts the root-owned
 // helper (ops/server-actions/cchan-server-action) with one fixed word; the value goes through stdin, and the helper checks
 // it again. Which turns may call this at all is decided by the companion (server.mjs), and approved projects by the
