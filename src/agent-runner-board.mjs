@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { escalationQuestion, escalationSummary, legacyEscalationQuestion, HARD_LIMIT_CHOICES } from './escalation.mjs';
+import { shorten, escalationQuestion, escalationSummary, legacyEscalationQuestion, HARD_LIMIT_CHOICES } from './escalation.mjs';
 import { COMPANION_UNIT as COMPANION } from './server-deploy.mjs';
 // The runner's Board side (#72, docs/AGENT-RUNNER.md). The runner has its own Board worker identity, paired once by
 // the owner, with the credential kept inside its connect.py bridge (never read here). Sub-agents in the sandbox have
@@ -42,6 +42,12 @@ export function runSummary(run) {
   return parts.join(', ');
 }
 
+// An approval is a whole answer: trimmed, ignoring case, one of these. "yes but not now" or "yes-no" is not one.
+const APPROVALS = new Set(['yes', 'yes.', 'yes, go ahead']);
+const isApproval = answer => typeof answer === 'string' && APPROVALS.has(answer.trim().toLowerCase());
+const CLOSED = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'withdrawn', 'closed', 'answered']);
+const choicesRefused = error => /choice/i.test(String(error?.message ?? '')) || /^(INVALID|INVALID_ARGUMENT|INVALID_CHOICES|VALIDATION|VALIDATION_ERROR)$/.test(String(error?.code ?? ''));
+
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();
 
@@ -57,6 +63,22 @@ export class BoardReporter {
     catch (error) { this.#log(`post for ${run.id} failed: ${error.code ?? error.message}`); }
   }
 
+  // An agent's BLOCKED question. If the Board refuses it because of its choices, it is sent once more without them, the
+  // options kept in the text, so the question is never lost. (A refusal for another reason is thrown to the caller.)
+  async #askBlocked(run, extra) {
+    const base = { ticket_id: run.ticketId, owner_id: this.#ownerId, kind: 'question', ...extra };
+    const { question, choices = [] } = run.result;
+    const summary = shorten(question, 240);
+    if (!choices.length) return this.#client.call('request_human_input', { ...base, question, summary, idempotency_key: `${run.id}-blocked` });
+    try { return await this.#client.call('request_human_input', { ...base, question, summary, choices, idempotency_key: `${run.id}-blocked` }); }
+    catch (error) {
+      if (!choicesRefused(error)) throw error;
+      this.#log(`Board refused the choices for ${run.id} (${error.code ?? error.message}); asking without them`);
+      return this.#client.call('request_human_input', { ...base, summary, idempotency_key: `${run.id}-blocked-text`,
+        question: `${question}\nOptions: ${choices.join(' / ')}` });
+    }
+  }
+
   #version(run, ticket) { if (Number.isSafeInteger(ticket?.version)) run.board.version = ticket.version; }
 
   // A launch refused for a hard limit (#74): raise a Needs-you for the owner on the ticket, once per request.
@@ -70,9 +92,14 @@ export class BoardReporter {
     if (!ticket?.id) throw Object.assign(new Error('Ticket not found on the Board.'), { code: 'NOT_FOUND' });
     if (!this.#projects.has(ticket.project_id)) throw Object.assign(new Error('This ticket is outside the projects C-chan\'s agents may work in.'), { code: 'FORBIDDEN' });
     // A request raised before choices were sent separately has the same key but other content, which the Board would
-    // refuse as a changed retry. Such a request (same legacy text) is the existing one: raise nothing new.
-    const legacy = legacyEscalationQuestion(limit, `${agent} was asked to: ${instructions}`);
-    if ((Array.isArray(ticket.human_requests) ? ticket.human_requests : []).some(request => request?.question === legacy)) return;
+    // refuse as a changed retry. An OPEN request with exactly the legacy text, written in full (the legacy text was cut at
+    // 600 characters, so a cut one proves nothing about these instructions), is the existing one: raise nothing new.
+    // A resolved one is not: this launch has no open question yet, so it gets one.
+    const legacyRaw = `${agent} was asked to: ${instructions}`;
+    const legacy = legacyEscalationQuestion(limit, legacyRaw);
+    const uncut = legacyRaw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().length <= 600;
+    if (uncut && (Array.isArray(ticket.human_requests) ? ticket.human_requests : [])
+      .some(request => request?.question === legacy && !CLOSED.has(String(request.status ?? '').toLowerCase()))) return;
     const question = escalationQuestion(limit, { agent, mode, number: ticket.number, instructions });
     const summary = escalationSummary(limit, { agent, mode, number: ticket.number });
     let version = ticket.version;
@@ -93,14 +120,18 @@ export class BoardReporter {
     const prefix = `Needs your decision (${limit.label} is a hard limit;`;
     const candidates = (Array.isArray(ticket.human_requests) ? ticket.human_requests : []).filter(request => request?.status === 'resolved'
       && typeof request.id === 'string' && !used.includes(request.id) && typeof request.question === 'string'
-      && request.question.startsWith(prefix) && /^\s*yes\b/i.test(String(request.answer ?? '')));
+      && request.question.startsWith(prefix));
     if (!candidates.length) return null;
     const listed = await this.#client.call('list_activity', { ticket_id: ticket.id, limit: 200, view: 'full' });
     const events = Array.isArray(listed) ? listed : Array.isArray(listed?.result) ? listed.result : Array.isArray(listed?.items) ? listed.items : [];
     const byOwner = new Set(events.filter(event => event?.event === 'human_input_resolved' && event.actor?.kind === 'human'
       && event.actor?.owner_id === this.#ownerId && event.ticket_id === ticket.id).map(event => event.detail?.request_id));
-    const found = candidates.find(request => byOwner.has(request.id));
-    return found ? { requestId: found.id } : null;
+    const answered = candidates.filter(request => byOwner.has(request.id));
+    const found = answered.find(request => isApproval(request.answer));
+    if (found) return { requestId: found.id };
+    // The owner answered, but not with a whole "yes": nothing is approved, and C-chan gets the answer exactly as written.
+    const last = answered[answered.length - 1];
+    return last ? { declined: { requestId: last.id, answer: String(last.answer ?? '').slice(0, 1000) } } : null;
   }
 
   async begin(run) {
@@ -221,9 +252,7 @@ export class BoardReporter {
       await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.`, 'finished');
     } else if (run.state === 'blocked') {
       try {
-        await this.#client.call('request_human_input', { ticket_id: run.ticketId, owner_id: this.#ownerId, kind: 'question',
-          question: run.result.question, summary: run.result.question.slice(0, 240), idempotency_key: `${run.id}-blocked`,
-          ...(run.result.choices?.length ? { choices: run.result.choices } : {}), expected_version: run.board.version });
+        await this.#askBlocked(run, { expected_version: run.board.version });
       } catch (error) {
         this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`);
         await this.#ticket(run, { release_claim: true, progress: `${run.agent} is blocked: ${run.result.question}`.slice(0, 2000) });
@@ -319,9 +348,7 @@ export class BoardReporter {
       await this.#post(run, body.slice(0, 19000), 'review');
     } else if (run.state === 'blocked') {
       try {
-        await this.#client.call('request_human_input', { ticket_id: run.ticketId, owner_id: this.#ownerId, kind: 'question',
-          question: run.result.question, summary: run.result.question.slice(0, 240), idempotency_key: `${run.id}-blocked`,
-          ...(run.result.choices?.length ? { choices: run.result.choices } : {}) });
+        await this.#askBlocked(run, {});
       } catch (error) { this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`); }
       await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.`, 'blocked');
     } else {

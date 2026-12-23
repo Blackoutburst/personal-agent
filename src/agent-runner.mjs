@@ -20,6 +20,7 @@ export const DEFAULT_LIMITS = Object.freeze({ maxConcurrent: 2, maxTurns: 80, ma
 const CAPS = Object.freeze({ maxConcurrent: 8, maxTurns: 400, maxSeconds: 4 * 3600, maxQueued: 100 });
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
+const OWNER_ANSWER = Symbol('ownerAnswer'); // the owner's answer that was not an approval, set only by launchWithApproval
 const OWNER_APPROVAL = Symbol('ownerApproval'); // set only by launchWithApproval, never from JSON input
 const ACTIVE = new Set(['queued', 'preparing', 'running', 'stopping']);
 const AGENT_BRANCH = /^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/;
@@ -63,8 +64,9 @@ export function parseReport(message) {
   };
   const blocked = field('BLOCKED');
   if (blocked) {
-    const { question, choices } = splitBlockedChoices(blocked.slice(0, 2000));
-    return { kind: 'blocked', question, ...(choices.length ? { choices } : {}) };
+    // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
+    const { question, choices } = splitBlockedChoices(blocked);
+    return { kind: 'blocked', question: question.slice(0, 2000), ...(choices.length ? { choices } : {}) };
   }
   // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
   const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
@@ -246,6 +248,7 @@ export class AgentRunner extends EventEmitter {
       try { approval = await this.#reporter.ownerApproval({ ticketId, limit, used: [...this.#state.approvals] }); }
       catch (error) { this.#log(`owner approval check for ${ticketId} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`); }
       if (typeof approval?.requestId === 'string') return this.launch({ ...input, [OWNER_APPROVAL]: { requestId: approval.requestId, ticketId, limitId: limit.id } });
+      if (typeof approval?.declined?.answer === 'string') return this.launch({ ...input, [OWNER_ANSWER]: approval.declined });
     }
     return this.launch(input);
   }
@@ -281,7 +284,8 @@ export class AgentRunner extends EventEmitter {
     if (limit && !approved) {
       Promise.resolve(this.#reporter.hardLimit?.({ ticketId, agent, limit, instructions, requestId, mode }))
         .catch(error => this.#log(`hard-limit Needs-you for ${agent} failed: ${error?.code ? `${error.code}: ${error.message}` : error?.message}`));
-      throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`);
+      throw new AgentRunnerError('HARD_LIMIT', `Refused: ${limit.label} is a hard limit. A Needs-you for the owner was raised on the ticket; only the owner can approve it.`
+        + (input[OWNER_ANSWER] ? ` The owner answered an earlier question (request ${input[OWNER_ANSWER].requestId}) with ${JSON.stringify(input[OWNER_ANSWER].answer)}. That is not an approval; read it and decide.` : ''));
     }
     // The roster (#73): the agent must exist and be active, and its policy decides model, repos, actions and limits.
     // An unknown name with a model becomes a per-task coder for this ticket, so a plain launch still works.
