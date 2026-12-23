@@ -289,6 +289,8 @@ test('restore by hand on a full disk, no restart in progress: it works, or nothi
     assert.deepEqual([idle.state, idle.restarts, idle.config], ['confirmed', 0, BAD], 'nothing goes on by itself'); assert.deepEqual([again.state, again.config], ['rolled_back', GOOD]);
   }
   assert.deepEqual([...new Set(seen)], ['NO_SPACE', 'rolled_back']); assert.equal(seen[0], 'NO_SPACE'); assert.equal(seen.at(-1), 'rolled_back');
+  // Taking the lock needs room for one directory; refusing with more room than that is the space check's doing, and without it these would go on to restore.
+  assert.ok(seen.indexOf('rolled_back') > 4, 'the space check refuses, not only the lock');
 });
 
 test('restore by hand on a full disk during a countdown: the countdown ends, and the restore goes on by itself or with the same command', t => {
