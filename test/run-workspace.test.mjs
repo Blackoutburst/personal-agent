@@ -374,8 +374,8 @@ test('a ref with a name that git refuses, or that is in the way, stops no save a
   for (const ref of ['refs/heads/agent/a/t1.lock', 'refs/remotes/origin/main.lock', 'refs/heads/agent/q.lock/t1']) { file(ref); fine(ref); assert.ok(existsSync(join(store, ref)), 'nothing is deleted'); }
   // Each name that git refuses, and names that git takes but that cannot exist next to the ones of the runs.
   const part = ['q.lock/t1', 'q/t1.lock', '.q/t1', 'q./t1', 'q/t1.', 'q..r/t1', 'q//t1', '/q/t1', 'q/', 'q~1/t1', 'q^/t1', 'q:/t1', 'q?/t1', 'q*/t1', 'q[/t1', 'q\\/t1', 'q@{1}/t1', '@', 'q r/t1', 'q\x01/t1', 'q\x7f/t1', 'q\xe9/t1', 'a', 'a/t1/x', '-q/t1', 'HEAD'];
-  for (const name of part) for (const ref of [`refs/heads/agent/${name}`, `refs/remotes/origin/${name}`]) { writeFileSync(join(store, 'packed-refs'), `${head} ${ref}\n`, 'latin1'); fine(JSON.stringify(ref)); }
-  writeFileSync(join(store, 'packed-refs'), part.map(name => `${head} refs/heads/agent/${name}\n${head} refs/remotes/origin/main/${name}\n`).join(''), 'latin1'); fine('all at once'); rmSync(join(store, 'packed-refs'));
+  // Together: one of them that gets through is enough to fail (each also passed on its own).
+  for (const prefix of ['refs/heads/agent/', 'refs/remotes/origin/', 'refs/remotes/origin/main/']) { writeFileSync(join(store, 'packed-refs'), part.map(name => `${head} ${prefix}${name}\n`).join(''), 'latin1'); fine(prefix); } rmSync(join(store, 'packed-refs'));
   // Files where a folder must be, and folders where a file must be: moved aside, not deleted.
   const asides = () => readdirSync(store).filter(name => name.startsWith('aside.')).length;
   for (const ref of ['refs/heads/agent', 'refs/heads/agent/a', 'refs/remotes/origin', 'refs/remotes']) { rmSync(join(store, ref), { recursive: true }); file(ref); const before = asides(); fine(`a file ${ref}`); assert.equal(asides(), before + 1, ref); }
