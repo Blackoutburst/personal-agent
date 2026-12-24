@@ -65,6 +65,16 @@ export function mergeSettingsFor(merge, repo) {
   return { settings: { repo, isolated: merge.isolated === true, origin: source.origin.trim(), branch, testCommand: source.testCommand ?? ['node', '--test'], prepareCommand: source.prepareCommand ?? null,
     identity: source.identity ?? merge.identity, nodePath: source.nodePath ?? merge.nodePath, primary: repo === PRIMARY_REPO } };
 }
+
+// Where runs fetch a repo from (#147): `cloneFrom`, next to `origin` in the same entry. `origin` is the owner's push address (on the
+// server an SSH alias that the sandbox does not have) and is never used for a run. Read on its own, so an entry that cannot merge
+// still says where the repo comes from. where: the setting's name, for messages. listed: the owner has an entry for this repo.
+export function cloneSettingFor(merge, repo) {
+  const own = merge?.repos && typeof merge.repos === 'object' && Object.hasOwn(merge.repos, repo) ? merge.repos[repo] : undefined;
+  const primary = repo === PRIMARY_REPO && !own;
+  return { cloneFrom: (primary ? merge : own)?.cloneFrom ?? null, listed: own !== undefined, where: `${primary ? 'config.merge' : `config.merge.repos.${repo}`}.cloneFrom` };
+}
+
 // input: a file fed to the command's stdin. The result keeps stdout on its own too (stdout), for commands that answer.
 export function run(binary, args, { cwd, env, timeout = 120_000, input = null } = {}) {
   return new Promise(resolve => {
