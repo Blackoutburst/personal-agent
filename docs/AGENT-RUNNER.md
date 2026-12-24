@@ -139,9 +139,33 @@ the run fails with `POLICY`, whatever the agent reported.
   thread says why, and the Manager line is `merge_failed`. Retrying after an interruption is safe: a head that is
   already part of `main` is reported as merged.
 
-**Other repos (#116).** The top-level `config.merge` (`origin`, `prepareCommand`, `testCommand`, optional `branch`, default
+**Two addresses per repo (#147).** `origin` is the push address and belongs to the owner: an SSH alias from the owner's SSH config is fine.
+`cloneFrom`, next to it in the same entry, is where runs fetch from, inside the sandbox, which has no SSH config and no keys.
+
+| Step | Runs as | Address |
+|---|---|---|
+| Work run, review: prepare (the only fetch), start | sandbox | `cloneFrom` |
+| Save at the end of a run, and saving kept work by hand | sandbox | `cloneFrom` (written in the repository's config; nothing is fetched from it) |
+| Merge: its own clone of the target branch, fetching it again, and the push | owner | `origin` |
+| Desktop release and server deploy after a merge | owner | `origin` |
+
+Runs look for the address in this order: `cloneFrom` (`config.merge.cloneFrom` for `personal-agent`, `config.merge.repos.<repo>.cloneFrom` for
+others); the built-in list (`personal-agent`, `agent-board`); `repos.json`, only for a repo with no entry in `config.merge.repos`, because agents can
+change that file. It must be `https://host/path`: no other protocol, no user name, token or query. Otherwise the launch is refused
+(`FORBIDDEN`) before a run or an agent is made or the ticket is claimed. The refusal names the setting and never shows the address. A wrong
+`cloneFrom` is refused too, not skipped for the next in the order. A merge does not need `cloneFrom`.
+
+**On this server, before the deploy of #141**, add these; every `origin` stays as it is:
+
+- in `merge`: `"cloneFrom": "https://github.com/Blackoutburst/personal-agent.git"`
+- in `merge.repos.uhcos`: `"cloneFrom": "https://github.com/Blackoutburst/uhcos.git"`
+- in `merge.repos.pixel-starship`: `"cloneFrom": "https://github.com/Blackoutburst/pixel-starship.git"`
+
+The steps, a check and the undo are in [AGENT-REACH.md](AGENT-REACH.md#steps-for-the-owner-141).
+
+**Other repos (#116).** The top-level `config.merge` (`origin`, `cloneFrom`, `prepareCommand`, `testCommand`, optional `branch`, default
 `main`) is the settings of `personal-agent` and works unchanged. Every other repo needs its own entry,
-`config.merge.repos.<repo>`: `origin` (required), `testCommand` (required; no `node --test` default for another repo),
+`config.merge.repos.<repo>`: `origin` (required), `cloneFrom` (required for runs on it, see above), `testCommand` (required; no `node --test` default for another repo),
 `branch` (the target branch, default `main`) and `prepareCommand` (optional). `identity`, `nodePath` and `isolated` are shared from
 `config.merge`; an `isolated` in a repo's own entry is refused. A repo with no entry of its own is refused (`FORBIDDEN`, with the reason) and never falls back to the
 `personal-agent` origin. The merge, the push and the `base` of its work and review launches use that repo's target branch
@@ -180,7 +204,7 @@ C-chan can add a project id, or a repo to `repos.json` (step 1 below), herself: 
    and the reason, and shown in `agents_status` (`board.unreadableProjects`); the others keep working. It is read again on
    every poll, so granting access needs no restart.
    Add the entry to the runner config (`~/.config/cchan-agent-runner/config.json`; see `config.example.json`):
-   `"merge": { ..., "repos": { "uhcos": { "origin": "git@github-blackoutburst:Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
+   `"merge": { ..., "repos": { "uhcos": { "origin": "git@github-blackoutburst:Blackoutburst/uhcos.git", "cloneFrom": "https://github.com/Blackoutburst/uhcos.git", "branch": "network", "testCommand": ["make", "all", "CC=gcc", "CXX=g++"] } } }`.
    `CC=gcc CXX=g++` is needed on Ubuntu 22.04: there `cc`/`c++` are GCC 10.5, which rejects the kernel's
    general-regs-only attribute, while `gcc`/`g++` are 11.4. The build needs GCC 11 or newer, or clang (use
    `["make","all","TOOLCHAIN=llvm"]` instead). Installing `build-essential` alone does not change the default `cc`.

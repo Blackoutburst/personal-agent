@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { resolveModel, RUN_TMP } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
-import { mergeSettingsFor } from './agent-merge.mjs';
+import { cloneSettingFor, mergeSettingsFor } from './agent-merge.mjs';
 import { COMMIT } from './agent-sandbox-ops.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
@@ -315,6 +315,7 @@ export class AgentRunner extends EventEmitter {
       const existing = this.#state.runs.find(run => run.requestId === requestId);
       if (existing) return this.public(existing);
     }
+    if (mode !== 'merge') this.#checkAddress(repo); // before anything is created: no agent, no run, no Needs-you
     // Merge (#85): only an accepted, independently approved branch at exactly the reviewed head. Checked before anything is queued.
     let mergeHead = null, mergeBranch = null, mergeBase = base;
     if (mode === 'merge') {
@@ -479,7 +480,7 @@ export class AgentRunner extends EventEmitter {
     this.#savingKept = true;
     try {
       if (await this.#ops.unitActive(run.unit)) refuse('BUSY', `The unit ${run.unit} is still active.`);
-      const left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber), unit: run.unit, origin: this.#origin(run),
+      const left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber), unit: run.unit, source: cloneSettingFor(this.#merge, run.repo),
         worktree: run.worktree, expected: expected ?? 'unknown', onSaved: head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head, unsaved: null }); } });
       this.#set(run, { cleanup: { unitGone: true, worktreeRemoved: Boolean(left.removed) } });
     } catch (error) {
@@ -555,8 +556,11 @@ export class AgentRunner extends EventEmitter {
       : "the owner's approval of the project no longer covers this ticket";
   }
 
-  // The repo's address from the owner's own config (#141); null: the sandbox's list decides.
-  #origin(run) { return mergeSettingsFor(this.#merge, run.repo).settings?.origin ?? null; }
+  // Work and review runs need an https address for their repo (#147). Throws the refusal, which names the setting to add.
+  #checkAddress(repo) {
+    try { this.#ops.address?.(repo, cloneSettingFor(this.#merge, repo)); }
+    catch (error) { throw new AgentRunnerError('FORBIDDEN', error.message); }
+  }
 
   #head(run, branch) { return this.#state.heads[branchKey(run.repo, branch)] ?? null; }
 
@@ -564,6 +568,7 @@ export class AgentRunner extends EventEmitter {
     if (run.mode === 'merge') return this.#startMerge(run);
     let ticket, startHead;
     try {
+      this.#checkAddress(run.repo); // again after the queue: the config can have changed with a restart, and the ticket is not claimed yet
       // #128: a launch that skipped the word check (#120) is checked again now, after the wait in the queue: the project must
       // still be approved and the ticket must still be in it. Otherwise today's check applies: an owner's "yes" on the ticket
       // admits it (and is spent), anything else is refused and a Needs-you is raised.
@@ -592,7 +597,7 @@ export class AgentRunner extends EventEmitter {
       this.#set(run, { ticketNumber: ticket.number, ticketTitle: text(ticket.title, 200) });
       this.#set(run, { preparing: true }); // a restart in the middle of this must still clean up (#141)
       const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base,
-        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null,
+        unit: run.unit, source: cloneSettingFor(this.#merge, run.repo), reviewBranch: run.mode === 'review' ? run.reviewBranch : null,
         recorded: this.#head(run, `agent/${run.agent}/t${ticket.number}`), reviewHead: run.mode === 'review' ? this.#head(run, run.reviewBranch) : null }).finally(() => { delete run.preparing; });
       startHead = workspace.head;
       this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed), foundBranch: workspace.found ?? null,
@@ -607,7 +612,7 @@ export class AgentRunner extends EventEmitter {
 
     const { provider } = resolveModel(run.provider, run.modelAlias);
     const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false, loginRelay: this.#loginRelay });
-    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead, repo: run.repo, origin: this.#origin(run) });
+    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead, repo: run.repo, source: cloneSettingFor(this.#merge, run.repo) });
     this.#children.set(run.id, child);
     this.#set(run, { state: run.stopReason ? 'stopping' : 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
     if (run.stopReason) this.#ops.stopUnit(run.unit).catch(() => {});
@@ -694,7 +699,7 @@ export class AgentRunner extends EventEmitter {
       try {
         // Recorded before the run's repository is deleted: after a restart in between, run.head says that nothing was lost.
         left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
-          unit: run.unit, origin: this.#origin(run), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
+          unit: run.unit, source: cloneSettingFor(this.#merge, run.repo), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
         worktreeRemoved = Boolean(left?.removed);
       } catch (error) { failed = error; this.#log(`worktree cleanup for ${run.id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`); }
     }

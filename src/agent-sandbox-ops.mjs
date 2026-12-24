@@ -2,7 +2,7 @@
 // service runs as the owner account (it needs sudo for cchan-sandbox-run, which the companion service cannot use).
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve as resolvePath } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mergeAccepted, DEFAULT_IDENTITY } from './agent-merge.mjs';
 import { releaseDesktop } from './desktop-release.mjs';
@@ -17,6 +17,9 @@ export const SANDBOX_ROOT = '/var/lib/cchan-agents';
 // Read once: the text belongs to this release, and no agent can see or change it.
 const WORKSPACE = readFileSync(new URL('../ops/agent-runner/run-workspace.sh', import.meta.url), 'utf8');
 export const COMMIT = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+// An address for a run (#147). No @, ?, # or %: nothing that can carry a user name or a token next to the host.
+const HTTPS = /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:\d{1,5})?(\/[A-Za-z0-9._~+-]+)+$/;
+const LOCAL = /^(file:\/\/)?(\/[A-Za-z0-9._~+-]+)+$/;
 const UNIT = /^cchan-agent-[a-z0-9-]{1,60}$/;
 
 function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
@@ -28,11 +31,13 @@ function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
 }
 
 export class SandboxOps {
-  #exec; #spawn; #sudo; #root; #program; #tmpTries; #tmpWait;
+  #exec; #spawn; #sudo; #root; #program; #tmpTries; #tmpWait; #localAddresses;
   // tmpTries, tmpWait (ms): how long to wait for systemd to delete a unit's /tmp; the tests use small ones.
-  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram, tmpTries = 50, tmpWait = 200 } = {}) {
+  // localAddresses: tests only, folders and file: addresses as well. No setting or variable reaches it, and it is refused with the real root.
+  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram, tmpTries = 50, tmpWait = 200, localAddresses = false } = {}) {
+    if (localAddresses && resolvePath(root) === SANDBOX_ROOT) throw new Error('localAddresses is for tests in a folder of their own.');
     this.#exec = execImpl; this.#spawn = spawnImpl; this.#sudo = sudo; this.#root = root; this.#program = program;
-    this.#tmpTries = tmpTries; this.#tmpWait = tmpWait;
+    this.#tmpTries = tmpTries; this.#tmpWait = tmpWait; this.#localAddresses = localAddresses === true;
   }
 
   // One step of ops/agent-runner/run-workspace.sh inside the sandbox (#141). Its git sees no HOME and no user config.
@@ -51,26 +56,33 @@ export class SandboxOps {
     return answer;
   }
 
-  // Where a repo comes from: the owner's merge setting, then the built-in list. repos.json is last, because agents can replace it.
-  #url(repo, origin) {
-    let url = typeof origin === 'string' && origin.trim() ? origin.trim() : Object.hasOwn(DEFAULT_REPOS, repo) ? DEFAULT_REPOS[repo] : null;
-    const file = join(this.#root, 'repos.json');
-    try { if (!url && lstatSync(file).isFile()) url = loadRepos(this.#root)[repo]; } catch { /* no usable list */ }
-    if (typeof url !== 'string') throw Object.assign(new Error(`UNKNOWN_REPO: ${repo}`), { code: 'UNKNOWN_REPO' });
-    if (!/^[A-Za-z/][A-Za-z0-9._~:/@+-]*$/.test(url)) throw Object.assign(new Error(`The address of ${repo} is not usable.`), { code: 'INVALID' });
+  // The address a run fetches a repo from (#147), or a refusal. source: cloneSettingFor() in agent-merge.mjs. The owner's setting, then
+  // the built-in list, then repos.json. That one is last, because agents can replace it, and it is not used at all for a repo with an
+  // entry in the owner's config: such a repo gets its setting. The refusal never shows the address, which could hold a token.
+  address(repo, source) {
+    const refuse = message => { throw Object.assign(new Error(message), { code: 'NO_ADDRESS' }); };
+    const { cloneFrom = null, listed = false, where = `config.merge.repos.${repo}.cloneFrom` } = source ?? {};
+    let url = cloneFrom, from = where;
+    if (url === null && Object.hasOwn(DEFAULT_REPOS, repo)) url = DEFAULT_REPOS[repo];
+    if (url === null && !listed) {
+      const file = join(this.#root, 'repos.json'); from = `The entry for ${repo} in repos.json`;
+      try { if (lstatSync(file).isFile()) { const list = loadRepos(this.#root); if (Object.hasOwn(list, repo)) url = list[repo]; } } catch { /* no usable list */ }
+    }
+    if (url === null) refuse(`Runs have no https address for ${repo}: set ${where} in the runner config, e.g. "https://github.com/OWNER/REPO.git" (docs/AGENT-RUNNER.md).`);
+    if (typeof url !== 'string' || !(HTTPS.test(url) || (this.#localAddresses && LOCAL.test(url)))) refuse(`${from} is not a plain https address (https://host/path, without a user name, token or query), so no run uses it.`);
     return url;
   }
 
   // The run's own repository (#141). The checkout itself is made in the run's unit, at `path` in its private /tmp. reviewBranch
   // (#73): the run's branch starts at that branch. recorded and reviewHead: the heads the runner recorded for the two branches; a
   // branch at another head is refused, and one without a record is set aside as `found`. Returns the commit the run starts from.
-  async createWorktree({ unit, repo, agent, ticket, base = 'main', origin = null, reviewBranch = null, recorded = null, reviewHead = null }) {
+  async createWorktree({ unit, repo, agent, ticket, base = 'main', source = null, reviewBranch = null, recorded = null, reviewHead = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     if (reviewBranch !== null && !/^agent\/[a-z0-9][a-z0-9-]{0,39}\/t\d{1,9}$/.test(reviewBranch)) throw new Error('bad branch');
     if (![recorded, reviewHead].every(head => head === null || COMMIT.test(head))) throw new Error('bad head');
     const { branch } = this.#target({ repo, agent, ticket });
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(base) || base.includes('..')) throw new Error('bad base branch');
-    const { resumed, head, found } = await this.#workspace('prepare', unit, repo, this.#url(repo, origin), branch, base, recorded ?? '-', ...(reviewBranch ? [reviewBranch, reviewHead ?? '-'] : []));
+    const { resumed, head, found } = await this.#workspace('prepare', unit, repo, this.address(repo, source), branch, base, recorded ?? '-', ...(reviewBranch ? [reviewBranch, reviewHead ?? '-'] : []));
     return { path: `${RUN_TMP}/${agent}-t${ticket}`, branch, resumed, head, found: found || null };
   }
 
@@ -84,7 +96,7 @@ export class SandboxOps {
   // passes that head as `saved`, and a repository that is gone then is not taken for lost work.
   // expected: save only this head (a kept repository, which other runs could write to since).
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
-  async removeWorktree({ unit, repo, agent, ticket, origin = null, worktree = null, saved = null, expected = null, onSaved = () => {} }) {
+  async removeWorktree({ unit, repo, agent, ticket, source = null, worktree = null, saved = null, expected = null, onSaved = () => {} }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
     if (worktree?.startsWith(this.#root + '/worktrees/')) {
@@ -93,7 +105,7 @@ export class SandboxOps {
     }
     let head = saved;
     if (worktree && !head) {
-      ({ head } = await this.#workspace('save', unit, repo, this.#url(repo, origin), branch, ...(expected ? [expected] : [])));
+      ({ head } = await this.#workspace('save', unit, repo, this.address(repo, source), branch, ...(expected ? [expected] : [])));
       onSaved(head);
     }
     await this.#workspace('remove', unit);
@@ -114,12 +126,12 @@ export class SandboxOps {
 
   // One headless agent as its own transient unit in cchan-agents.slice. stdin/stdout pass through the wrapper. The start step
   // makes HOME, the config folder and the checkout in the unit's private /tmp, then becomes the agent.
-  spawn({ unit, cwd, maxSeconds, spec, branch, head, repo, origin = null }) {
+  spawn({ unit, cwd, maxSeconds, spec, branch, head, repo, source = null }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     if (!/^[a-z0-9-]+$/.test(basename(cwd)) || cwd !== `${RUN_TMP}/${basename(cwd)}`) throw new Error('bad workspace');
     const env = Object.entries(spec.env ?? {}).map(([key, value]) => `${key}=${value}`);
     return this.#spawn(this.#sudo, ['-n', WRAPPER, '--unit', unit, '--cwd', this.#root, '--max-seconds', String(maxSeconds), '--', '/usr/bin/env', ...env,
-      '/bin/bash', '-c', WORKSPACE, 'run-workspace', 'start', this.#root, unit, RUN_TMP, basename(cwd), branch, head, this.#url(repo, origin), spec.binary, ...spec.args],
+      '/bin/bash', '-c', WORKSPACE, 'run-workspace', 'start', this.#root, unit, RUN_TMP, basename(cwd), branch, head, this.address(repo, source), spec.binary, ...spec.args],
       { stdio: ['pipe', 'pipe', 'pipe'] });
   }
 

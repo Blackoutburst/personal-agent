@@ -71,9 +71,9 @@ async function world(t, { deadline = false, keep = false, ops: options = {} } = 
   const ticket = run => { if (!numbers.has(run.ticketId)) numbers.set(run.ticketId, numbers.size + 1); return { number: numbers.get(run.ticketId), title: 'T', description: 'd', acceptanceCriteria: 'a' }; };
   const reporter = { begin: async run => ticket(run), beginReview: async run => ticket(run), started: async () => {}, heartbeat: async () => null, finish: async () => {} };
   w.runner = file => {
-    const ops = new SandboxOps({ sudo, root: w.root, ...options });
+    const ops = new SandboxOps({ sudo, root: w.root, localAddresses: true, ...options });
     ops.unitActive = async unit => existsSync(join(w.units, unit + '.pid')); // systemctl is-active, without sudo
-    const r = new AgentRunner({ file, ops, reporter, log: line => w.logs.push(line), limits: { maxConcurrent: 4 }, merge: { origin: w.origin } }); r.ops = ops; t.after(() => r.close()); return r;
+    const r = new AgentRunner({ file, ops, reporter, log: line => w.logs.push(line), limits: { maxConcurrent: 4 }, merge: { origin: 'git@owner-alias:x/y.git', cloneFrom: w.origin } }); r.ops = ops; t.after(() => r.close()); return r;
   };
   w.dies = () => { w.r.ops.removeWorktree = () => new Promise(() => {}); }; // the runner that restarts does nothing more
   w.state = join(dir, 'runs.json'); w.r = w.runner(w.state);
@@ -316,7 +316,7 @@ test('the store is only objects and refs: links in it are refused, work from an 
   // As the release before #141 leaves it: a full clone with worktrees, one of them of a run that was cut off by the switch.
   const old = new Sandbox({ root: w.root, repos: { demo: w.origin } }), made = [1, 2].map(ticket => old.create({ repo: 'demo', agent: 'old', ticket: String(ticket) }));
   const heads = made.map(({ path }, i) => { writeFileSync(join(path, 'f'), `${i}`); w.git(path, 'add', 'f'); w.git(path, 'commit', '-qm', `OLD-${i}`); return w.git(path, 'rev-parse', 'HEAD'); });
-  const ops = w.runner(join(w.dir, 'x.json')).ops, target = { unit: 'cchan-agent-x', repo: 'demo', agent: 'old', ticket: '1', worktree: made[0].path, origin: w.origin };
+  const ops = w.runner(join(w.dir, 'x.json')).ops, target = { unit: 'cchan-agent-x', repo: 'demo', agent: 'old', ticket: '1', worktree: made[0].path };
   assert.deepEqual(await ops.removeWorktree(target), { removed: true, head: heads[0] }); assert.deepEqual(await ops.removeWorktree(target), { removed: true, head: heads[0] }, 'again, after a restart');
   assert.ok(!existsSync(made[0].path) && existsSync(made[1].path));
   w.git(store, 'gc', '-q'); assert.ok(!existsSync(join(store, 'refs', 'heads', branch)), 'the branches are in packed-refs now');
