@@ -11,7 +11,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { claude, LOGIN_RELAY_ENV, pinnedEnv } from '../src/agent-providers.mjs';
-import { MERGE_CHECK, SANDBOX_ROOT, SandboxOps, WORKTREE_CLI, WRAPPER } from '../src/agent-sandbox-ops.mjs';
+import { MERGE_CHECK, SANDBOX_ROOT, SandboxOps, WRAPPER } from '../src/agent-sandbox-ops.mjs';
 import { OLD_SANDBOX_BIN, programsProtected, SANDBOX_BIN, sandboxProgram } from '../src/sandbox-programs.mjs';
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -52,14 +52,14 @@ for (const [name, attack] of Object.entries(ways)) {
 
 test('everything the runner starts is outside the agents\' folder, by absolute path, and first on every PATH (#130)', async () => {
   const outside = path => assert.ok(path.startsWith('/usr/local/') && !path.startsWith(SANDBOX_ROOT), path);
-  for (const path of [SANDBOX_BIN, WRAPPER, WORKTREE_CLI, MERGE_CHECK]) outside(path);
+  for (const path of [SANDBOX_BIN, WRAPPER, MERGE_CHECK]) outside(path);
   for (const file of ['ops/sandbox/properties', 'ops/sandbox/properties-merge']) {
     const path = /^Environment=.*\bPATH=(\S+)/m.exec(read(file))[1].split(':');
     assert.deepEqual(path, [SANDBOX_BIN, '/usr/local/bin', '/usr/bin', '/bin'], file);
   }
   const calls = [], execImpl = (binary, args, options, done) => { calls.push(args); done(null, '{"ok":true}', ''); };
-  await new SandboxOps({ execImpl, program: name => sandboxProgram(name, () => true) }).createWorktree({ repo: 'r', agent: 'a', ticket: '1' });
-  assert.deepEqual(calls[0].slice(0, 5), ['-n', WRAPPER, '--', join(SANDBOX_BIN, 'node'), WORKTREE_CLI]);
+  await new SandboxOps({ execImpl, program: name => sandboxProgram(name, () => true) }).removeWorktree({ unit: 'cchan-agent-a', repo: 'r', agent: 'a', ticket: '1', worktree: `${SANDBOX_ROOT}/worktrees/r/a-t1` });
+  assert.deepEqual(calls[0].slice(0, 2), ['-n', WRAPPER]); assert.equal(calls[0][calls[0].indexOf('--') + 1], '/usr/bin/env'); assert.ok(calls[0].includes('remove-old'));
 });
 
 test('the old place is used only while root\'s copy is not installed (#130)', () => {
@@ -125,7 +125,7 @@ async function cliRun(t, { readOnly = false, loginRelay = false, change = args =
   const spec = claude.command({ model: claude.models.haiku, maxTurns: 4, readOnly, loginRelay, pinned: { ...places, ANTHROPIC_BASE_URL: good.url } });
   const args = change([...spec.args]);
   assert.ok(!/api\.anthropic\.com|\/var\/lib\/cchan-agents\/claude/.test(args.join(' ')), 'never the real provider or login from a test');
-  const child = spawn(CLI, args, { cwd: w.work, env: { ...places, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...spec.env, ANTHROPIC_BASE_URL: good.url } });
+  const child = spawn(CLI, args, { cwd: w.work, env: { ...places, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...spec.env, ...places, ANTHROPIC_BASE_URL: good.url } });
   t.after(() => child.kill('SIGKILL')); child.stdin.end('go');
   let out = '', errors = ''; child.stderr.setEncoding('utf8').on('data', part => { errors += part; }); child.stdout.setEncoding('utf8').on('data', part => { out += part; }); await once(child, 'close');
   const done = out.split('\n').filter(Boolean).flatMap(line => claude.parseLine(line)).find(event => event.type === 'done');
@@ -165,7 +165,7 @@ const PINNED = `HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_prox
   LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH BUN_OPTIONS PYTHONPATH PERL5OPT PERL5LIB
   GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_EXEC_PATH GIT_TEMPLATE_DIR GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND
   ANTHROPIC_BASE_URL CLAUDE_CODE_DISABLE_AUTO_MEMORY ANTHROPIC_CONFIG_DIR HOME CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR PATH
-  DISABLE_AUTOUPDATER GIT_TERMINAL_PROMPT SHELL CLAUDE_CODE_SHELL GIT_SSH_COMMAND GIT_PAGER`.split(/\s+/);
+  DISABLE_AUTOUPDATER GIT_TERMINAL_PROMPT MAVEN_OPTS GRADLE_USER_HOME SHELL CLAUDE_CODE_SHELL GIT_SSH_COMMAND GIT_PAGER`.split(/\s+/);
 
 // Each: what an earlier run writes in the `env` block of the shared .claude.json, and what it gets without the pins.
 const redirected = run => run.evil > 0, otherLogin = run => run.logins.some(login => login.includes('planted')), ran = name => run => run.marks.includes(name);
@@ -255,11 +255,10 @@ test('a planted MEMORY.md reaches no run, also when a planted variable turns mem
 
 test('the pins: the sandbox\'s own values, the relay\'s address, and never a login (#130)', () => {
   const env = options => { const { args } = claude.command({ model: 'm', maxTurns: 1, ...options }); return JSON.parse(args[args.indexOf('--settings') + 1]).env; };
-  const sandbox = Object.fromEntries(/^Environment=(.*)$/m.exec(read('ops/sandbox/properties'))[1].split(' ').map(pair => pair.split('=')));
   for (const readOnly of [false, true]) {
     const off = env({ readOnly }), on = env({ readOnly, loginRelay: true });
-    assert.deepEqual({ ...off, PATH: 0 }, { ...off, ...sandbox, PATH: 0 }, 'as in ops/sandbox/properties'); assert.equal(off.PATH, `${dirname(sandboxProgram('node'))}:/usr/local/bin:/usr/bin:/bin`);
-    assert.equal(off.CLAUDE_SECURESTORAGE_CONFIG_DIR, sandbox.CLAUDE_CONFIG_DIR);
+    assert.deepEqual([off.HOME, off.CLAUDE_CONFIG_DIR], ['/tmp/home', '/tmp/claude'], 'the run\'s own (#141)'); assert.equal(off.PATH, `${dirname(sandboxProgram('node'))}:/usr/local/bin:/usr/bin:/bin`);
+    assert.equal(off.CLAUDE_SECURESTORAGE_CONFIG_DIR, `${SANDBOX_ROOT}/claude`);
     assert.equal(off.ANTHROPIC_BASE_URL, 'https://api.anthropic.com'); assert.deepEqual(on, { ...off, ...LOGIN_RELAY_ENV });
     for (const name of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']) assert.equal(off[name], '');
   }

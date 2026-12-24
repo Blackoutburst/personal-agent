@@ -48,7 +48,7 @@ function setup(t, { projects = { 'ticket-116': P, 'ticket-118': P, 'ticket-86': 
     async createWorktree({ repo, agent, ticket }) { return { path: `/w/${agent}-t${ticket}`, branch: `agent/${agent}/t${ticket}`, resumed: false }; },
     async removeWorktree() { return { removed: true }; },
     spawn({ unit, cwd, maxSeconds, spec }) { const c = fakeChild(); Object.assign(c, { unit, cwd, maxSeconds, spec }); children.push(c); return c; },
-    async unitActive() { return false }, async stopUnit() {}, async branchInfo() { return { head: 'abcdef1234567', commits: 1 }; }, async checkout() { return { head: 'abcdef1234567' }; } };
+    async unitActive() { return false }, async stopUnit() {}, async branchInfo() { return { head: 'abcdef1234567', commits: 1 }; } };
   const r = new AgentRunner({ file: join(dir, 'runs.json'), ops, reporter, manager: m, log: line => logs.push(line) });
   t.after(() => r.close());
   return { r, m, children, logs, calls, needsYou, reporter, dir };

@@ -26,10 +26,15 @@ const minutes = run => run.startedAt && run.endedAt ? Math.max(1, Math.round((ru
 const FINISH_REASON = { succeeded: 'completed', blocked: 'completed', stopped: 'stop_requested', cancelled: 'cancelled',
   timeout: 'timeout', interrupted: 'runner_error' };
 
-// The bare clone belongs to cchan-agents, so a reviewer's fetch needs safe.directory on the upload-pack side too.
-export function reviewFetch(repo, branch) {
-  const dir = `/var/lib/cchan-agents/repos/${repo}.git`;
-  return `Review: git fetch --upload-pack="git -c safe.directory=${dir} upload-pack" ${dir} ${branch}:review/${branch.split('/').slice(1).join('-')}`;
+// For the ticket when the branch did not get this run's work (#141). Empty otherwise.
+export function unsavedNote(run) {
+  if (!run.unsaved) return '';
+  const { code, reason, head } = run.unsaved, dir = `/var/lib/cchan-agents/runs/${run.unit}.git`;
+  const start = `WORK NOT SAVED: what this run committed is missing from the branch ${run.branch} (${code}: ${reason}). `;
+  if (code === 'GONE') return start + 'It is lost: there is nothing left to save. A new run starts from the last saved commit.';
+  const wait = 'Do not start a new run on this ticket before';
+  if (code === 'LINK') return start + `The place where it was, ${dir} on the server, is now a link, so it may be lost. ${wait} the owner has looked there.`;
+  return start + `It is kept on the server in ${dir}${head ? `, at commit ${head}` : ''}. ${wait} it is saved. The owner's step is in docs/AGENT-REACH.md, "Work that was not saved" (run ${run.id}).`;
 }
 
 export function runSummary(run) {
@@ -208,7 +213,8 @@ export class BoardReporter {
       ? `${who} started reviewing ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''} (${run.provider}/${run.modelAlias}, `
         + `at most ${run.maxTurns} turns, ${Math.round(run.maxSeconds / 60)} min). Run ${run.id}.`
       : `${who} started on this ticket (${run.provider}/${run.modelAlias}, at most ${run.maxTurns} turns, `
-        + `${Math.round(run.maxSeconds / 60)} min). Branch ${run.branch}${run.resumed ? ' (resumed)' : ''}. Run ${run.id}.`, 'started');
+        + `${Math.round(run.maxSeconds / 60)} min). Branch ${run.branch}${run.resumed ? ' (resumed)' : ''}. Run ${run.id}.`
+        + (run.foundBranch ? ` A branch with this name was already there, but no run is recorded for it. It was not used; it is kept as ${run.foundBranch}.` : ''), 'started');
   }
 
   async heartbeat(run) {
@@ -249,16 +255,16 @@ export class BoardReporter {
           status, cleanup_confirmed: confirmed, reason });
       } catch (error) { this.#log(`finish_execution for ${run.id} failed: ${error.code ?? error.message}`); }
     }
-    const summary = runSummary(run);
+    const summary = runSummary(run), lost = unsavedNote(run), note = lost && `\n\n${lost}`;
     if (run.board.review) return this.#finishReview(run, summary);
     if (run.state === 'succeeded') {
       const result = run.result ?? {};
       const outcome = result.kind === 'done' ? result.outcome
         : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000);
-      const evidence = [result.evidence, `Runner: ${summary}.`, run.branch ? reviewFetch(run.repo, run.branch) : '']
+      const evidence = [lost, result.evidence, `Runner: ${summary}.`]
         .filter(Boolean).join('\n\n');
       await this.#ticket(run, { status: 'review', outcome, evidence, release_claim: true });
-      await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.`, 'finished');
+      await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.${note}`, 'finished');
     } else if (run.state === 'blocked') {
       try {
         await this.#askBlocked(run, { expected_version: run.board.version });
@@ -266,12 +272,17 @@ export class BoardReporter {
         this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`);
         await this.#ticket(run, { release_claim: true, progress: `${run.agent} is blocked: ${run.result.question}`.slice(0, 2000) });
       }
-      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.`, 'blocked');
+      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.${note}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
-      await this.#ticket(run, { status: 'todo', release_claim: true, progress: `Last run ${run.state}: ${why}`.slice(0, 2000) });
-      await this.#post(run, `${run.agent}'s run ended: ${run.state} (${why}). The ticket is released. ${summary}.`, 'ended');
+      await this.#ticket(run, { status: 'todo', release_claim: true, progress: `${lost && `${lost}\n\n`}Last run ${run.state}: ${why}`.slice(0, 2000) });
+      await this.#post(run, `${run.agent}'s run ended: ${run.state} (${why}). The ticket is released. ${summary}.${note}`, 'ended');
     }
+  }
+
+  // The owner saved work that was missing (#141).
+  async saved(run) {
+    await this.#post(run, `The work of run ${run.id} is saved now: ${run.branch} is at ${run.head}. New runs on this ticket can start.`, 'saved');
   }
 
   // The merge outcome (#85). Merged: done, with the merge commit as evidence. Conflict or failing tests: nothing was merged,

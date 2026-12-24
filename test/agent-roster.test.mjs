@@ -100,9 +100,8 @@ function rig(t) {
   const children = [], active = new Set(), calls = [], board = [];
   const heads = { value: 'feed000000001' };
   const ops = {
-    async createWorktree({ repo, agent, ticket }) { calls.push(['create', agent]); return { path: `/var/lib/cchan-agents/worktrees/${repo}/${agent}-t${ticket}`, branch: `agent/${agent}/t${ticket}`, resumed: false }; },
+    async createWorktree({ agent, ticket, reviewBranch }) { calls.push(['create', agent, reviewBranch]); return { path: `/tmp/${agent}-t${ticket}`, branch: `agent/${agent}/t${ticket}`, resumed: false, head: 'feed000000001' }; },
     async removeWorktree() { return { removed: true }; },
-    async checkout({ worktree, ref }) { calls.push(['checkout', worktree, ref]); return { head: 'feed000000001' }; },
     spawn({ unit, spec }) { const child = fakeChild(); Object.assign(child, { unit, spec }); children.push(child); active.add(unit); child.on('close', () => active.delete(unit)); return child; },
     async unitActive(unit) { return active.has(unit); },
     async stopUnit(unit) { active.delete(unit); },
@@ -146,7 +145,7 @@ test('runner + roster: a team codes, then an independent reviewer reviews the br
   assert.equal(review.reviewBranch, 'agent/coder-1/t7');
   await until(() => children.length === 2);
   const reviewer = children[1];
-  assert.deepEqual(calls.find(call => call[0] === 'checkout'), ['checkout', '/var/lib/cchan-agents/worktrees/personal-agent/rev-1-t7', 'agent/coder-1/t7']);
+  assert.deepEqual(calls.filter(call => call[0] === 'create'), [['create', 'coder-1', null], ['create', 'rev-1', 'agent/coder-1/t7']]);
   assert.equal(reviewer.spec.args[reviewer.spec.args.indexOf('--disallowedTools') + 1], READ_ONLY_DENY);
   await until(() => reviewer.prompt.includes('VERDICT:'));
   assert.match(reviewer.prompt, /review another agent's work/); assert.match(reviewer.prompt, /agent\/coder-1\/t7, is checked out at\nfeed000000001/);

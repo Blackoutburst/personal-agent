@@ -270,8 +270,26 @@ test('Board reporter: claim, Runtime execution with cleanup proof, review with e
   const update = client.calls.find(call => call[0] === 'update_ticket')[1];
   assert.equal(update.expected_version, 4); assert.equal(update.changes.status, 'review'); assert.equal(update.changes.outcome, 'Did it.');
   assert.match(update.changes.evidence, /tests pass/); assert.match(update.changes.evidence, /cleanup confirmed/);
-  assert.match(update.changes.evidence, /git fetch --upload-pack=\"git -c safe\.directory=\/var\/lib\/cchan-agents\/repos\/personal-agent\.git upload-pack\" \/var\/lib\/cchan-agents\/repos\/personal-agent\.git agent\/coder\/t7:review\/coder-t7/);
+  assert.match(update.changes.evidence, /branch agent\/coder\/t7 @ abc1234567/);
+  assert.doesNotMatch(JSON.stringify(client.calls), /git fetch|upload-pack|NOT SAVED/, 'no command that runs git in the store (#141)');
   assert.ok(client.calls.filter(call => call[0] === 'post_message').length >= 2);
+});
+
+test('Board reporter: work that was not saved is said plainly on the thread and the ticket, however the run ended (#141)', async () => {
+  const says = async (state, code, extra = {}) => {
+    const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, status: 'todo', version: 1 } }, claim_ticket: { version: 2 } });
+    const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' }), run = { id: 'r9', unit: 'cchan-agent-r9', agent: 'a', ticketId: 'T', branch: 'agent/a/t7', repo: 'demo', turns: 1 };
+    await reporter.begin(run);
+    Object.assign(run, { state, cleanup: { unitGone: true, worktreeRemoved: false }, unsaved: { code, reason: 'why', head: 'c'.repeat(40), before: null } }, extra); await reporter.finish(run);
+    return [client.calls.filter(([name]) => name === 'post_message').at(-1)[1].body, JSON.stringify(client.calls.find(([name]) => name === 'update_ticket')?.[1].changes ?? '')];
+  };
+  const kept = /missing from the branch agent\/a\/t7 \(NOT_SAVED: why\).*kept on the server in \/var\/lib\/cchan-agents\/runs\/cchan-agent-r9\.git, at commit c{40}\. Do not start a new run on this ticket before it is saved/;
+  for (const [state, extra] of [['succeeded', { result: { kind: 'done', outcome: 'x', evidence: 'y' } }], ['failed', { error: 'e' }]]) for (const said of await says(state, 'NOT_SAVED', extra)) assert.match(said, kept, state);
+  assert.match((await says('blocked', 'NOT_SAVED', { result: { kind: 'blocked', question: 'q' } }))[0], kept);
+  const [gone] = await says('failed', 'GONE'); assert.match(gone, /It is lost/); assert.doesNotMatch(gone, /kept on the server|Do not start/);
+  const [link] = await says('failed', 'LINK'); assert.match(link, /is now a link, so it may be lost\. Do not start a new run/);
+  const wake = eventsPrompt([{ type: 'run.ended', runId: 'r9', agent: 'a', ticketNumber: 7, state: 'interrupted', cleanupConfirmed: false, unsaved: 'NOT_SAVED' }]);
+  assert.match(wake, /MISSING FROM THE BRANCH \(NOT_SAVED\); start no new run/); assert.doesNotMatch(wake, /relaunch it now/);
 });
 
 test('Board reporter: other projects are refused; no Runtime grant still works; failures release the ticket (#72)', async () => {

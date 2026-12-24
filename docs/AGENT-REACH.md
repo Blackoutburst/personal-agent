@@ -15,9 +15,9 @@ One headless `claude` per run, as user `cchan-agents`, in its own transient syst
 
 | Reach | What the code and configuration say |
 |---|---|
-| Files | `ProtectSystem=strict`, `ProtectHome=yes`, `TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro`, `InaccessiblePaths` for logs, mail, backups, `/root`, `/etc/letsencrypt` and `/etc/ssl/private`. The one writable tree is `BindPaths=/var/lib/cchan-agents`. It holds **every** agent's worktrees, the bare clones (`repos/*.git`), `home`, `deps`, `merge` (test copies of merges, only while the isolated merge check is off), `release` and `claude` (the agents' Claude Code config). All agents share one Unix user, so one agent can read and write another's worktree and any bare clone. The owner's home is not visible. |
+| Files | `ProtectSystem=strict`, `ProtectHome=yes`, `TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro`, `InaccessiblePaths` for logs, mail, backups, `/root`, `/etc/letsencrypt` and `/etc/ssl/private`. The one writable tree is `BindPaths=/var/lib/cchan-agents`. It holds the branch stores (`repos/*.git`), the repository of every active run (`runs/`), `home`, old `deps`, `merge` (test copies of merges, only while the isolated merge check is off), `release` and `claude` (the login file). Each run has its HOME, Claude config and checkout in its unit's private `/tmp` ([#141](#each-run-starts-clean-141)). All agents share one Unix user, so one agent can read and write the repository of another active run and any store. The owner's home is not visible. |
 | Network | `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` and nothing else: **unrestricted outbound TCP and UDP**, including loopback. There is no `IPAddressDeny`, no `PrivateNetwork`. `docs/SANDBOX.md` says so ("Network: allowed") and lists the loopback services (companion on 4318, Postgres, Dovecot, game servers) as reachable, each behind its own login. |
-| Credentials | None are written into the sandbox for GitHub, SSH, the Board or the owner (`docs/SANDBOX.md`: "the sandbox holds no credentials"; bare clones use public HTTPS; the agent gets no MCP servers: `--strict-mcp-config` with `{"mcpServers":{}}`). The prompt tells the agent not to look for credentials, but that is a prompt, not a mechanism. The sandbox's **own Claude login** is under `CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`, inside the writable tree, readable by every agent, **until the login relay is turned on** (#129, below). With the relay on, no login is inside the sandbox. |
+| Credentials | None are written into the sandbox for GitHub, SSH, the Board or the owner (`docs/SANDBOX.md`: "the sandbox holds no credentials"; bare clones use public HTTPS; the agent gets no MCP servers: `--strict-mcp-config` with `{"mcpServers":{}}`). The prompt tells the agent not to look for credentials, but that is a prompt, not a mechanism. The sandbox's **own Claude login** is in `/var/lib/cchan-agents/claude`, inside the writable tree, readable by every agent, **until the login relay is turned on** (#129, below). With the relay on, no login is inside the sandbox. |
 | Privilege | `NoNewPrivileges=yes`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `RestrictNamespaces`, no sudo. C-chan's server actions ([SERVER-ACTIONS.md](SERVER-ACTIONS.md)) are out of reach too: they need sudo or the runner's socket under `/home`. |
 | Tools | `--permission-mode bypassPermissions`: the sandbox is the only boundary. Review and read-only agents get `Edit,MultiEdit,Write,NotebookEdit` denied, but their Bash is not restricted (the runner checks afterwards that the branch did not change). |
 | Resources | The slice caps CPU (400%), memory (6 GB), tasks (1024); each run has `maxTurns` and `maxSeconds` (config limits). |
@@ -47,7 +47,7 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
 2. **Spending inside a run is not capped.** The usage gate is checked at launch only. An agent has an open network and the
    sandbox's Claude login, so it can start its own `claude` runs; only `maxTurns`/`maxSeconds` of the parent bound its time.
    No money other than the Claude plan is reachable (no payment credentials), so the loss is quota, not cash.
-3. **Agents can destroy each other's and shared state.** One Unix user owns all worktrees and the bare clones, so an agent can
+3. **Agents can destroy each other's and shared state.** One Unix user owns all active runs and the bare clones, so an agent can
    delete or rewrite another agent's branch or a bare clone's refs. The merge step guards the reviewed head (it merges only that
    exact commit, and `origin` is fetched fresh), so tampering is detected as a refusal, not silently merged, but the data loss
    itself is not prevented. Per-agent users or read-only bind mounts would fix it.
@@ -80,9 +80,8 @@ with `BLOCKED:` and the owner gets a Needs-you; every prompt still carries `AGEN
    as the sandbox user, and the reviewed branch reaches the merge as a bundle that user makes; the owner's git only reads the
    bundle, and the reviewed commit's hash decides whether the content is right. No owner step. By hand: do not run git as
    yourself in `/var/lib/cchan-agents/repos/` or in a worktree, and not as `cchan-agents` outside the sandbox either: a fetch can run commands
-   named in that clone's config. Use `sudo cchan-sandbox-run -- git -C /var/lib/cchan-agents/repos/<repo>.git ...`. The
-   `Review: git fetch ...` line on the tickets still names that clone; to get a branch out safely, let
-   `sudo cchan-sandbox-run -- git -C ... bundle create - <branch> > <file>` write a bundle and fetch from that file.
+   named in that clone's config. The tickets no longer carry a `git fetch` line that did this (#141). To get a branch
+   out, use [the store by hand](#the-store-by-hand).
 10. **The desktop release build still runs as the agents' user (seen in #128, not changed).** `src/desktop-release.mjs` builds the
    installer in `/var/lib/cchan-agents/release` with the agents' HOME and npm cache, so gap 7's routes exist there too. It is off
    by default (`config.release.desktop`). Suggested follow-up: the same kind of unit.
@@ -152,65 +151,7 @@ them there by absolute path, and that folder is first on the sandbox's PATH. `se
 
 ### Other things that runs share
 
-All runs use one Unix user, one HOME and one `CLAUDE_CONFIG_DIR`. Checked the same way:
-
-| Shared | Can an earlier run make a later one execute or obey something? | State |
-|---|---|---|
-| Settings with hooks, skills and `CLAUDE.md` in `/var/lib/cchan-agents/claude` | Yes, tried with the real CLI: a planted hook ran in the next run | **Fixed**: runs start with `--setting-sources project`, so these are not loaded |
-| `.claude/settings.json` (hooks) and `CLAUDE.md` of the reviewed branch | Yes, tried: a branch's hook ran inside its own review | **Fixed**: read-only runs, so every review, load no settings at all. Reviewers are told to read `CLAUDE.md` themselves |
-| `env` in `claude/.claude.json` | Yes, tried: it overrides the environment the runner gives the CLI itself, also with the fix above. It sent a review with its login to another server and that server's "approve" counted; it also ran a fake `git` and a script | **Partly fixed**: the variables [below](#variables-an-earlier-run-can-plant) are pinned, others are not. Full fix: #141 |
-| `claude/rm-guard/<id>/` | The CLI puts this folder first on the PATH of its shell commands (seen in a live run), and agents can write there: a `git` or `node` in it would come before root's. Read, not tried | **Open** |
-| Memory: `MEMORY.md` in the project's folder in `claude/projects/` | Yes, tried: it was in the prompt of a work run and of a review | **Fixed**: runs start with auto memory off, and a planted `env` cannot turn it on |
-| A `CLAUDE.md` in a folder above the worktrees | Yes, tried: it was in the prompt of a work run, not of a review | **Open** for work runs |
-| `claude/shell-snapshots/`, transcripts in `claude/projects/` | Read, not tried. Snapshots are scripts that shell commands load | **Open** |
-| Git: `home/.gitconfig` and `repos/<repo>.git/config` and `hooks/` | Yes: git runs the hooks and commands named there, also when the runner makes a worktree (tried in a copy) | **Open**; the owner's git never reads them (gap 9) |
-| `deps/` (`node_modules`), `verify/` and `browser/`, `home/.npmrc`, `home/.npm`, `home/.m2` | Yes: code from there runs in later test runs of agents and reviewers | **Open**; the isolated merge check sees none of it |
-| `repos.json` | An agent can change where a new clone comes from | **Open**; the merge uses its own `origin` |
-| Other worktrees, and files of runs that are active at the same moment | Yes, same user (gap 3) | **Open** |
-
-**What the open rows mean:** a tricked agent can still falsify what a later agent or reviewer sees, only no longer by swapping its
-programs. The isolated merge check does not use any of this. These rows have one cause, the shared user, so patching them one by one
-would not close them. Suggested follow-up: a user, HOME and config folder per run. The login then has to come from outside the
-run (the login relay, gap 4), because all runs now share one login file that the CLI renews. A separate config for each run is #141.
-
-### Variables an earlier run can plant
-
-The CLI reads an `env` block from the shared `claude/.claude.json` and lets it override the environment it was started with. The runner
-therefore passes its own values with `--settings` (`pinnedEnv` in `src/agent-providers.mjs`), for work runs and reviews. They win over
-`.claude.json` and over the branch's `.claude/settings.json`.
-
-**A list of names cannot be complete, so this route stays open until #141.** In the worst case, an earlier run plants a variable that is
-not on the list, and a later run or review then sends its content and its login to another server, runs a planted program, or gives a
-verdict that somebody else wrote. The isolated merge check does not read this file.
-
-- **Pinned, each seen to work when planted and to fail with the pin:** `ANTHROPIC_BASE_URL` (the provider's address, or the login relay's);
-  the proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, both spellings); `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_PROFILE`; the switches to Bedrock, Vertex, Foundry, Anthropic on AWS, Mantle and a gateway;
-  `CLAUDE_CODE_ENABLE_TELEMETRY`; `ENABLE_BETA_TRACING_DETAILED` with `BETA_TRACING_ENDPOINT` (a copy of the run, with commands and
-  answers, to another server, relay on or off); `CLAUDE_SECURESTORAGE_CONFIG_DIR` (another login file, when the relay is off);
-  `BUN_CONFIG_VERBOSE_FETCH` (prints the login on stderr); `CLAUDE_CODE_CLIENT_DATA_URL` (contacts another server and stops the run);
-  `ANTHROPIC_IDENTITY_TOKEN`, `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_ORGANIZATION_ID` (together they make runs fail);
-  `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_EXTRA_BODY`; `PATH`, `HOME`, `SHELL`, `CLAUDE_CODE_SHELL`,
-  `CLAUDE_CODE_SHELL_PREFIX`, `BASH_ENV`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_PLUGIN_DIRS`, `NODE_OPTIONS`, `GIT_CONFIG_COUNT`,
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. `LD_PRELOAD` was tried by hand with a real library; the test only checks its value.
-- **Pinned as a precaution:** only checked that the planted value does not arrive. `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
-  `LD_AUDIT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PYTHONPATH`, `PERL5OPT`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, the eight `OTEL_LOG_*`
-  variables (what a copy of the run contains) and the rest of the list in the code.
-- **A variable cannot be unset this way.** An empty value stays an empty variable and `null` becomes the text "null". "Not set" is
-  therefore an empty value. The CLI ignores an empty `ANTHROPIC_CONFIG_DIR`, so that one points to `/nonexistent`, which only root can make.
-  With an empty `CLAUDE_SECURESTORAGE_CONFIG_DIR` it gives no answer, so that one has the same value as `CLAUDE_CONFIG_DIR`.
-- **Not pinned, because an empty value breaks normal git:** `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
-  `GIT_COMMON_DIR`, `GIT_EXTERNAL_DIFF`, `GIT_SSL_CAINFO`. Tried: a planted `GIT_DIR` shows a review the history of another repo.
-- **Not pinned, because the names are endless:** exported shell functions. Tried: a planted `BASH_FUNC_git%%` replaces `git` in every
-  shell command of a work run and of a review, also with all pins. The same works for any command name.
-- **Not pinned, because it gives nothing new:** `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` (git reads `git/config`
-  there). Agents can write `home/.gitconfig` anyway.
-- **Every other variable** (not on the list) still reaches later runs, also ones a newer CLI adds.
-- **No login is in these arguments**, because other processes can see them. With the relay on they hold its address and the public
-  placeholder. A login given to the CLI as a variable would be emptied by the pin; runs use the login file or the relay.
-
-So the ways tried here no longer send a run, its login or its verdict elsewhere. A planted `env` can still falsify what the run's shell
-commands show, and a name nobody has tried yet can still do more.
+Until #141 all runs used one HOME, one Claude config folder and one clone. That is replaced by the next section.
 
 ### Checked, and not checked (#130)
 
@@ -224,6 +165,211 @@ commands show, and a name nobody has tried yet can still do more.
 - **Not checked here**, because it needs root: that the installed files and folders really belong to root (in the test a folder without
   write permission stands in for them; step 3 checks it on the server), and a real run, review and merge from the new place (steps 4
   and 5). A later CLI version may treat these variables differently; the tests use the installed one. The sign-in and sign-out through `cchan-sandbox-run` were not tried either.
+
+## Each run starts clean (#141)
+
+**The rule:** a run reads nothing that a run which **ended before it was prepared** could have written, except the work on its own branch (or
+the branch it reviews) as the runner recorded it, and data that is checked or never run. **The rule does not hold between runs that are
+active at the same moment**, and what a hostile run changes then can stay: a commit it puts on the other run's branch is recorded as that
+run's work, and later runs on that ticket and its review read it. `maxConcurrent: 1` closes this until each run has its own Unix user
+([below](#every-route-that-was-open)).
+**State: works as soon as the release is live; nothing has to be installed.** What stays open: runs that are active at the same moment, the
+shared login file, what a branch's own commits contain, and `/dev/shm` (all in the table below).
+
+| Part of a run | Where it is now | Who could have written there before |
+|---|---|---|
+| HOME, Claude config, checkout, npm/Maven/Gradle/browser downloads | The unit's own `/tmp` (`/tmp/home`, `/tmp/claude`, `/tmp/<agent>-t<number>`) | Nobody: systemd makes it empty for this unit and deletes it with the unit, also after a timeout, a stop or a restart of the runner |
+| Git repository | `/var/lib/cchan-agents/runs/<unit>.git`, new for each run, deleted by the cleanup | Nobody: `origin` is fetched from the owner's address, agent branches from the store |
+| The steps that make all this | `ops/agent-runner/run-workspace.sh`, passed as text from the runner's release under `/home` | Only the owner |
+| Agent branches | `/var/lib/cchan-agents/repos/<repo>.git`, now only a store | Earlier runs. Git never runs in it: see [How the store is read](#how-the-store-is-read-and-written). A branch is continued or reviewed only at the head the runner recorded, see [below](#which-branch-a-run-may-continue) |
+| Login | One file, `/var/lib/cchan-agents/claude/.credentials.json` | Earlier runs, see below |
+
+A run does not start when its `/tmp` is not empty or not private, or when the checkout is not the prepared commit. Cleanup counts as
+confirmed only when the unit, its repository and its `/tmp` are gone. If the branch cannot be saved (`NOT_SAVED` in the runner's log), the
+run's repository is kept and cleanup is not confirmed. That covers a damaged repository, a missing branch and a store that cannot be used. If
+the repository is gone altogether (`GONE`), the work of that run is lost. If a link is in its place (`LINK`), the link is not followed. In
+all three cases the ticket thread says `WORK NOT SAVED`, and what to do: see [Work that was not saved](#work-that-was-not-saved).
+
+### How the store is read and written
+
+Git follows many files in a repository to other places: `config`, `hooks`, `commondir`, `objects/info/alternates` and more. A store with a planted
+`commondir` ran a planted hook in later runs, although its config was written new each time (tried, #141). So git runs neither in the
+store nor in a run's repository after that run:
+
+- **Reading** (start of a run, a review, the branch's head and commit count, the merge's bundle): the step makes a new, empty repository
+  in its own private `/tmp` and copies only objects, packs with their index, and the `agent/<agent>/<name>` and `origin/*` refs into it, by the exact
+  form of their names. A name that git refuses, such as the `t1.lock` that a killed git leaves, is left out. Git reads that copy. Everything else in the store is ignored, whatever it is called.
+- **Links and other special files** among the objects and refs are not followed. The step stops with `STORE_DAMAGED` and changes nothing.
+- **Writing:** new packs, then the ref, as plain files that are put in place with a rename. A file or folder that is in the way of
+  a ref is moved to `aside.*` in the store. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
+- **Saving at the end of a run:** the branch is read from the run's repository in the same way, and then read back whole into another
+  empty repository. Only after that the runner records the head, and only after the record the run's repository is deleted. If
+  the runner is stopped between these steps, the next one goes on from there: no false loss, no unrecorded branch.
+
+- **One damaged commit on any branch in the store can stop all saves of that repo**, also those of other tickets, because git looks at the other
+  branches when it takes a new one. The runs then end with `NOT_SAVED`, and their work is kept. [The store by hand](#the-store-by-hand) shows how to find that branch.
+
+One step on this repository's own history took 0.05 to 0.7 s (measured once).
+
+### Which branch a run may continue
+
+Every run can write to the branch store, so a branch name there proves nothing. When a run ends, the runner reads the head from that run's
+own repository and records it in its state file under `/home`, which agents cannot see. The record is one line per branch and is **not**
+pruned with the old runs.
+
+| Branch in the store | Work run | Review of it |
+|---|---|---|
+| At the recorded head | Resumed | Reviewed |
+| At another head | Refused: `BRANCH_CHANGED`, with both commits | Refused: `BRANCH_CHANGED` |
+| Recorded, but gone, or its commit is | Refused: `BRANCH_GONE`, with the last commit | Refused: `NO_BRANCH` |
+| There, but never recorded | Not used. The run starts from the base branch, and the found one is kept as `agent/<agent>/t<number>-found-<commit>`. The ticket thread and the runner's log name it | Refused: `NOT_RECORDED` |
+
+- **Branches from before this change:** at its first start the runner takes the heads from the finished runs in its state file. Those are
+  trusted as they are. A branch whose run was already pruned then counts as never recorded: it is set aside, not lost.
+- **After a refusal** nothing was changed. Launch an agent with another name on the ticket; it can look at the old branch, and at the
+  commit in the message if it is still in the store. Whether to take work from there is a decision for C-chan or the owner: that branch may be planted.
+- **A runner stopped during the cleanup** goes on with it at its next start, as above. If that is not possible because the run's repository was
+  deleted before the record was written, the run is not confirmed as cleaned up.
+
+**What changes in use:** a branch reaches the store when its run ends, not while it works. Transcripts are deleted with the run; turn
+counts, usage and reports are not affected, the runner reads those from the output. Packages cost about 6 s per run and the
+verification browser about 19 s and 320 MB of disk while the run lasts (measured once each).
+
+### Every route that was open
+
+| Route | Now |
+|---|---|
+| `env` in `.claude.json`, settings, hooks, skills, agents, commands, `CLAUDE.md` and memory in the config folder | Closed: new folder |
+| `rm-guard`, `shell-snapshots`, `session-env`, transcripts | Closed: in the new folder |
+| `CLAUDE.md`, `.claude/` and `node_modules` in folders above the checkout | Closed: above it are only the run's `/tmp` and `/` |
+| `home/.gitconfig`, `.npmrc`, `.bashrc`, `.npm` | Closed: new HOME |
+| `home/.m2`, `.gradle`, `.ssh` (Maven, Gradle and ssh ignore HOME) | Closed for these three by `MAVEN_OPTS`, `GRADLE_USER_HOME` and `ssh -F /dev/null`. **Open** for another program that ignores HOME, or a repo script that sets `MAVEN_OPTS` itself. Only the variables were checked, Maven and Gradle were not run |
+| Config, hooks, `commondir`, alternates and anything else in the shared clone that steers git; tags or branches named like `origin/main` | Closed: git does not run in the store, see above. **By hand** it still does: the owner's `cchan-sandbox-run -- git -C .../repos/<repo>.git` commands and the older worktree tool run what is planted there, as the sandbox user in their own unit. Use them when no agent is running, and never outside the sandbox (gap 9). [The store by hand](#the-store-by-hand) does not run it |
+| `deps/`, `verify/` | Closed for this repo: its tools no longer use them. **Open** for a repo whose own scripts name a folder there, such as `browser/` (Pixel Starship). A root-owned copy, as for its merge check (#136), closes it |
+| `repos.json` | Closed for repos with an `origin` in the runner's merge config and for the built-in two. **Open** for others: an agent could change where they come from. Give each repo its merge setting |
+| A branch planted or rewritten in the store by a run on another ticket | Closed for a run that ended before the other one was prepared: only the recorded head is used, see above. **Open** for one that is active at the same moment: it can put a commit on the other run's branch in `runs/`, and the runner records that as the other run's work (next section). Any run can still damage the store, which stops work or loses it (gap 3) |
+| What a branch's own commits contain | **Open** on purpose: `CLAUDE.md` and `.claude/` committed by a run are read when the same agent resumes that ticket, and by the review of that branch. They are the work itself. The pins below limit an `env` block there; hooks and text are not limited. A reviewer's approval of a branch with changes in those files deserves a second look |
+| Other agents' branches | Each run gets a copy to look at, as they are in the store. None is checked out, so the CLI does not load anything from them. A run that reads one should treat it as unchecked text |
+| `/dev/shm` | **Open:** writable, shared by all units, and not emptied after a run. The runner, its script and the CLI's settings read nothing there, so files left there do nothing by themselves. A program that opens a *fixed* name there could meet one an earlier run left; and full, it takes memory from everybody. An own empty one per unit (`TemporaryFileSystem=/dev/shm` in `ops/sandbox/properties`) would close it; that is a change to the sandbox for the owner to decide, not made or tried here |
+| The login file | **Open**, see below |
+| Runs that are active at the same moment | **Open**, and what they change on a branch stays, see below |
+| The merge check, the desktop release (gap 10) | Not changed |
+
+**Runs at the same moment.** They have the same Unix user. The kernel lets processes of one user open each other's files through
+`/proc/<pid>/root`, so a hostile run can write into the fresh `/tmp` of a run that is active at that moment, and into its repository in
+`runs/`, also while that run is being prepared or cleaned up. This was read, not tried. **The access ends with the hostile run; its effect
+may not.** What it put into the other run's `/tmp` is deleted with that unit. But a commit it put on the other run's branch is saved, and the
+runner records that head as the other run's work, because it cannot tell the two apart. Later runs on that ticket continue from it
+and read its `CLAUDE.md` and `.claude/`, and so does the review of that branch. Closing this needs a Unix user per run, which is not built.
+Until then **`maxConcurrent: 1` closes it** (step 2 below): no other run is then active while one is prepared, works or is cleaned up.
+
+**The login file.** It stays shared on purpose. The CLI renews it and keeps the lock for that in the same folder (tried: two runs with their
+own config folders used the lock there), so runs do not fight over a renewal, and no copy is left behind. An earlier run can read it (gap 4), and can replace it with another account's login: later runs
+then work on that account. The address stays pinned to the provider. Whether other entries in that file do something was not tried. The
+login relay closes this; it is off by Blackout's decision (#131).
+
+### The pinned variables stay, as a second layer
+
+`pinnedEnv` in `src/agent-providers.mjs` (#130) is no longer what keeps earlier runs out: the new config folder does that, also for names
+nobody thought of. The pins stay because they cost nothing, are tested, and still cover two cases: a run that is active at the same moment
+and writes this run's `.claude.json`, and an `env` block in the branch's own `.claude/settings.json`. The list does not have to be complete
+any more. No login is in these arguments, because other processes can see them.
+
+### Steps for the owner (#141)
+
+None are needed to turn it on. As `ubuntu`, after the deploy:
+
+1. **Look at one work run and one review.** Both must finish, and their ticket threads must say `cleanup confirmed`. If they say `cleanup NOT
+   confirmed`, look what is left and send it to C-chan:
+   ```sh
+   sudo ls /var/lib/cchan-agents/runs; sudo find /tmp /var/tmp -maxdepth 1 -name 'systemd-private-*-cchan-agent-*'
+   ```
+   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved). If the runner's log or a run says `STORE_DAMAGED`, look
+   for the cause with this, which only reads; it lists what is not a real file or folder, and what cannot be read:
+   ```sh
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos '(' -not -type f -not -type d -o ! -readable ')' -ls
+   ```
+   If it lists nothing, a file is damaged inside: see [the store by hand](#the-store-by-hand).
+   Without active runs only `cchan-agent-runner.service`, the runner's own folder, may be in the second list.
+2. **Optional: one run at a time.** This closes "runs at the same moment", and runs wait longer. In
+   `/home/ubuntu/.config/cchan-agent-runner/config.json` set `"maxConcurrent": 1` inside `"limits"`; note the old number. Then, when no agent
+   is running: `sudo systemctl restart cchan-agent-runner`. *Undo:* put the old number back and restart.
+3. **Optional: move the old shared folders aside**, when no agent is running. Nothing in this repo uses them now; other repos' scripts might.
+   The login stays where it is.
+   ```sh
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'mkdir -p old-141/claude old-141/home && find claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec mv -t old-141/claude {} + && find home -mindepth 1 -maxdepth 1 ! -name .gitconfig -exec mv -t old-141/home {} +; for d in deps verify; do [ ! -e $d ] || mv $d old-141/; done; ls -A claude home'
+   ```
+   You see `.credentials.json` under `claude` and `.gitconfig` under `home`. *Undo:*
+   ```sh
+   sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- bash -c 'cp -an old-141/claude/. claude/; cp -an old-141/home/. home/; for d in deps verify; do [ ! -e old-141/$d ] || mv old-141/$d .; done'
+   ```
+
+**Undo #141:** go back to the release before it ([OPERATIONS.md](OPERATIONS.md#release-tool)), when no agent is running. It finds the stores as
+it left them, with the newer branches in them. If you did step 3, undo that too. The older release drops the recorded heads; a later return to this one takes them from the
+run records again, as at the first start.
+
+### Work that was not saved
+
+The ticket thread says `WORK NOT SAVED` with the run, the reason and the place. Start no new run on that ticket first: it would begin without this work,
+and then the kept work is refused, because it would replace the newer work. Nothing blocks such a launch; it is a rule for C-chan and the owner.
+
+1. **Remove the cause.** `STORE_DAMAGED` or a message about the branch store: step 1 above. "could not be saved": look for a damaged
+   branch with [the store by hand](#the-store-by-hand). `UNIT_ACTIVE`: `sudo systemctl stop cchan-agent-<run>`.
+2. **Save it**, as `ubuntu`, with the runner running. Put the run from the thread in the place of `RUN`:
+   ```sh
+   curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST http://localhost/runs/RUN/save
+   ```
+   The answer has the run with `"unsaved":null` and its `head`; the thread says that the work is saved, and the next run continues from it. An
+   `error` means that nothing changed for this run and the repository is still there; fix what it says and do it again.
+3. **Only if the answer says `expected is unknown`:** the runner could not read the commit when the run ended, and since then other runs could
+   write to that repository. The answer names the commit that is there now. Take it only if you know it from the agent's report on the thread:
+   ```sh
+   curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST -d '{"commit":"COMMIT"}' http://localhost/runs/RUN/save
+   ```
+
+**Why this is safe:** it is the runner's normal save. No git runs in the kept repository or the store; hooks and config planted there do nothing. Only the
+commit that the runner saw at the end of the run is taken, and a commit id covers all of its content and history. The branch still needs its review.
+Do not copy the repository or fetch from it by hand. *Undo:* there is none and none is needed: the branch only got the commits its run made.
+
+With `GONE` there is nothing to save. With `LINK`, look where it points with `sudo ls -l /var/lib/cchan-agents/runs`; do not follow it as root, and send it to C-chan.
+
+### The store by hand
+
+These read a store without running git in it, so nothing planted there runs. As `ubuntu`, in one shell:
+
+```sh
+step() { sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- /usr/bin/env HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 /bin/bash -c "$(cat /home/ubuntu/personal-agent/current/ops/agent-runner/run-workspace.sh)" run-workspace "$1" /var/lib/cchan-agents by-hand "${@:2}"; }
+step check personal-agent
+step bundle personal-agent agent/coder-1/t7 > /tmp/t7.bundle
+```
+
+- `check` prints `damaged: <branch> <commit>` for every branch that cannot be read whole, and then how many it read. A damaged commit that several
+  branches share names all of them. Send the output to C-chan before you change anything: the damaged object can come from
+  another copy of that branch, or the branch has to leave the store.
+- `bundle` writes one branch to a file. Fetch from that file in your own clone: `git fetch /tmp/t7.bundle agent/coder-1/t7`.
+
+### Checked, and not checked (#141)
+
+- **Checked** (`test/run-workspace.test.mjs`) with the real runner code, script and CLI 2.1.357, a local fake provider and a fake login: a run
+  plants settings, `env`, hooks, memory, agents, commands, skills, rules, snapshots, shell and npm files and modules in ten places, and
+  hooks, config, attributes, tags and replaced commits in the store. A later work run, a review and a resumed run on the same branch see
+  none of it. Three runs at once; a stop, a timeout and a runner restart; the login in one file and in no argument, log or leftover. Putting
+  the shared config, HOME, store tags, store config or a login copy back makes these tests fail.
+- **Checked** the same way: a run on ticket 1 pushes a commit with a `SessionStart` hook and a changed `CLAUDE.md` to the branch of ticket 2,
+  once before its first run and once between two runs. The hook does not run and the text reaches no prompt; the first is set aside, the
+  second refused, also for a review. Without the head check these tests fail. Also: a pruned record, a state file without heads.
+- **Checked** the same way: a store whose `commondir` and alternates name a planted folder with hooks, a planted remote and refs without
+  commits. Before the change a hook from there ran in the hostile run's own cleanup, a later work run, a resumed run and a review; now nothing
+  runs in these, nor in `branchInfo` and the merge's read. Without a runner, on the script's steps: links and a pipe in seven places of the
+  store, a store and a cut-off run as the older release leaves them (and back to that release), a damaged file, a run's repository
+  that is gone, damaged, a link, or full of planted config. The runner stopped before the save, after it, and after the deletion. Taking
+  each of eight protections out makes a test fail.
+- **Checked** on the script's steps: leftover `.lock` refs, every kind of name that git refuses, names that are in each other's way, and files or folders
+  in the place of a ref, for save and prepare; a damaged commit on another branch, and that `check` names it. With the real CLI: a run whose work could not be
+  saved, and the two `curl` lines above, taken from this page, against the runner's API on a socket, with hooks, config and another commit planted in the kept repository.
+- **Not checked, because it needs root:** a stand-in played systemd. That `/tmp` is private was seen in a live run on this server; that systemd deletes it is
+  its documented behaviour, and the runner looks after every run (step 1 shows it). A run through the real `sudo` and wrapper was not tried.
+- **Not checked:** a real renewal of a login (only the lock), the relay on the server, and the other repos' own scripts.
 
 ## The login relay (#129)
 
@@ -368,7 +514,7 @@ step 8, so up to there going back is easy ("Undo").
    `sudo journalctl -u cchan-login-relay -n 5 -o cat` must show `POST /v1/messages?beta=true 200`.
 8. **Sign the old sandbox login out.** Agents could have read it, so it must stop being valid. The gap is closed only after this:
    ```sh
-   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/claude auth logout
+   sudo cchan-sandbox-run -- env HOME=/tmp CLAUDE_CONFIG_DIR=/tmp/claude CLAUDE_SECURESTORAGE_CONFIG_DIR=/var/lib/cchan-agents/claude /usr/local/lib/cchan-sandbox/bin/claude auth logout
    sudo test ! -e /var/lib/cchan-agents/claude/.credentials.json && echo "old login gone"
    ```
    You see `old login gone`. If the CLI says that Anthropic did not confirm the revocation, the old login may still work: end it at

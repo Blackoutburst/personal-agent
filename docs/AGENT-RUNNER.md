@@ -28,8 +28,12 @@ agents cannot see it, because `ProtectHome` hides `/home`.
    queue.
 2. **Claim.** The runner reads the ticket and refuses projects outside its config. Then it claims the ticket with its
    own Board identity.
-3. **Worktree.** It creates `worktrees/<repo>/<agent>-t<number>` on branch `agent/<agent>/t<number>`. An existing
-   branch is resumed.
+3. **Workspace.** It makes a new Git repository for this run (`runs/<unit>.git`) on branch `agent/<agent>/t<number>`. An existing
+   branch is resumed at the head the runner recorded for it, and refused or set aside otherwise
+   ([which branch a run may continue](AGENT-REACH.md#which-branch-a-run-may-continue)). The recorded head also covers a commit that another
+   run, active at the same moment, put on this branch; `maxConcurrent: 1` closes that
+   ([why](AGENT-REACH.md#every-route-that-was-open)). HOME, the Claude config and the checkout (`/tmp/<agent>-t<number>`) are made in the unit's private `/tmp`
+   ([AGENT-REACH.md](AGENT-REACH.md#each-run-starts-clean-141)).
 4. **Runtime execution.** `reserve_execution` and `start_execution` record the run on the Board, which then shows
    capacity and heartbeats. If the Board refuses this (the profile has no Runtime grant), the run continues with lease
    renewals and thread posts, and `run.board.executionError` says why.
@@ -40,19 +44,20 @@ agents cannot see it, because `ProtectHome` hides `/home`.
 6. **Heartbeats.** Every minute the runner sends `heartbeat_execution`; if the Board says `should_stop`, the run is
    stopped. Every fifth minute it sends `renew_ticket` with a progress line (turn count). If the claim is lost, the
    run stops.
-7. **Cleanup.** When the process ends: check the unit is gone (stop it if not), read the branch head and commit
-   count, remove the worktree. Cleanup is *confirmed* only when the unit is gone and the worktree removed.
+7. **Cleanup.** When the process ends: check the unit is gone (stop it if not), save the branch in the store (`repos/<repo>.git`) and read it back, record its head,
+   delete the run's repository, count the commits. A branch that cannot be saved is `NOT_SAVED`, `GONE` or `LINK` in the log, `WORK NOT SAVED` on the ticket thread, and cleanup is not confirmed; no new run should start on that ticket before the owner [saved it](AGENT-REACH.md#work-that-was-not-saved). Cleanup is *confirmed* only when the unit, that repository and the
+   unit's `/tmp` are gone.
    `finish_execution` reports `cleanup_confirmed` to the Board accordingly.
 8. **Board result.**
    - Success: the ticket goes to **review** with the agent's outcome and evidence, plus the runner's summary (model,
-     turns, minutes, branch @ head, commits, cleanup) and the `git fetch` line for reviewing the branch (with `--upload-pack` setting
-     `safe.directory`, because the bare clone belongs to `cchan-agents`; the reviewer needs the `cchan-agents` group).
+     turns, minutes, branch @ head, commits, cleanup). There is no `git fetch` line: git in the store would run what an agent planted there. A
+     review run gets the branch by itself; to get it out by hand, see [the store by hand](AGENT-REACH.md#the-store-by-hand).
    - Blocked: a **Needs-you** question goes to the owner.
    - Failure, timeout or stop: the ticket goes back to **todo** with the reason, and the claim is released.
    - Every step is also posted on the ticket's thread.
 
 Run states: `queued`, `preparing`, `running`, `stopping`, then `succeeded`, `blocked`, `failed` (`errorCode`
-`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `RUNNER_ERROR`), `timeout`, `stopped`,
+`MAX_TURNS`, `USAGE_LIMIT`, `RATE_LIMITED`, `NOT_SIGNED_IN`, `PROVIDER_ERROR`, `WORKSPACE` (its folders were not new or not private), `BRANCH_CHANGED`, `BRANCH_GONE`, `NOT_RECORDED` (its branch is not as the runner recorded it), `STORE_DAMAGED` (a link, an unreadable or a damaged file in the branch store, [what to do](AGENT-REACH.md#steps-for-the-owner-141)), `RUNNER_ERROR`), `timeout`, `stopped`,
 `cancelled` or `interrupted`.
 
 `USAGE_LIMIT` (the subscription quota is used up) and `RATE_LIMITED` (a transient API rate limit or overload, such as
@@ -95,8 +100,7 @@ the run fails with `POLICY`, whatever the agent reported.
 **Review runs.** `agents_launch` with `mode: review` and a reviewer agent:
 
 - The runner reads the ticket but does not claim it, so the ticket stays in review.
-- It creates the reviewer's worktree and resets its branch to `reviewBranch` (default: the last successful work branch
-  on the ticket). The reset runs as the sandbox user.
+- The reviewer's workspace starts at `reviewBranch` (default: the last successful work branch on the ticket).
 - The reviewer reads the diff, runs the tests and checks each acceptance criterion. It ends with `VERDICT: approve |
   changes_requested`, `FINDINGS:` and `EVIDENCE:`. Without a verdict, the run fails with `NO_VERDICT`.
 - The report is posted on the ticket's thread, and the ticket is not changed. The `run.ended` event carries `mode` and
@@ -288,11 +292,11 @@ C-chan is never woken on a timer for this:
 ```
 
 - **Claude** (enabled): `/usr/local/lib/cchan-sandbox/bin/claude -p --output-format stream-json`. It uses the sandbox's own
-  login (`CLAUDE_CONFIG_DIR=/var/lib/cchan-agents/claude`), or with `"loginRelay": true` in the runner config no login at all: the
+  login (the file in `/var/lib/cchan-agents/claude`; everything else in the config is new for each run), or with `"loginRelay": true` in the runner config no login at all: the
   login relay outside the sandbox adds it ([AGENT-REACH.md](AGENT-REACH.md#the-login-relay-129)). It runs in `bypassPermissions` mode, because the sandbox
   unit is the boundary. It has no MCP servers. It loads only the repo's own settings, and a read-only run (every review) none.
   The runner fixes the variables that could redirect a run and turns auto memory off, with `--settings`
-  ([AGENT-REACH.md](AGENT-REACH.md#other-things-that-runs-share)).
+  ([AGENT-REACH.md](AGENT-REACH.md#the-pinned-variables-stay-as-a-second-layer)).
 - **Codex** (slot, #77): `available: false`, so a launch with it is refused with `PROVIDER_UNAVAILABLE`. Enabling it
   means:
   - filling in `command` (`codex exec --json` with a sandbox `CODEX_HOME` login);
@@ -344,9 +348,10 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
 4. Sandbox Claude login (owner only, once). If the login relay (#129) is on, skip this sign-in and follow
    [AGENT-REACH.md](AGENT-REACH.md#steps-for-the-owner) instead:
    ```sh
-   sudo cchan-sandbox-run -- /usr/local/lib/cchan-sandbox/bin/claude auth login
+   sudo cchan-sandbox-run -- env HOME=/tmp CLAUDE_CONFIG_DIR=/tmp/claude CLAUDE_SECURESTORAGE_CONFIG_DIR=/var/lib/cchan-agents/claude /usr/local/lib/cchan-sandbox/bin/claude auth login
    ```
-   This runs inside the sandbox, because the CLI reads files that agents can write. Not tried on the server in this form (#130): if it
+   This runs inside the sandbox, with a new config folder, because agents can write in the old one (#141). The login lands in `/var/lib/cchan-agents/claude`. Signing
+   out this way was tried with a fake login, signing in was not (#130): if it
    does not take the code you paste, stop and tell C-chan; do not run it outside the sandbox.
    The aliases map to fixed model ids in `src/agent-providers.mjs`; `opus` is `claude-opus-5-6`, which needs Claude Code
    2.1.354 or later. The sandbox runs its own copy of the CLI, so updating the server's `claude` is not enough: the owner
@@ -362,7 +367,5 @@ Routing is in `src/agent-runner-api.mjs` (`createRunnerApi`), shared by the serv
 - The agent tools are listed to every companion's tool server, but only the owners in
   `COMPANION_AGENT_RUNNER_OWNERS` get them approved and reach the runner. Others are refused.
 - A runner restart interrupts running agents rather than reattaching to them.
-- The sandbox has `node` but no working `npm` yet, and worktrees have no `node_modules`, so an agent cannot run
-  `npm test` or tests that need npm dependencies (seen in the first end-to-end run, #79). Since #78,
-  `node ops/sandbox/install-deps.mjs` links the pinned packages into a worktree, and `node --test` runs the whole suite
-  there; `npm` itself still does not start in the sandbox.
+- A checkout has no `node_modules`. `node ops/sandbox/install-deps.mjs` installs the pinned packages into it (about 6 s, for each run
+  again, #141); then `node --test` runs the whole suite.

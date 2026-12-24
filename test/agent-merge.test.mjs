@@ -205,7 +205,7 @@ test('SandboxOps.merge pushes to config.merge.origin and wraps the sandbox steps
   // A stand-in for sudo (the real wrapper needs root and systemd): logs its arguments, then runs the command after `--`
   // in the --cwd directory, like cchan-sandbox-run would.
   const log = join(r.root, 'sudo.log'), fake = join(r.root, 'fake-sudo');
-  writeFileSync(fake, `#!/bin/bash\nprintf '%s\\n' "$*" >> ${log}\nargs=("$@"); cwd=.\nfor ((i=0;i<$#;i++)); do [ "\${args[i]}" = --cwd ] && cwd=\${args[i+1]}; [ "\${args[i]}" = -- ] && { cd "$cwd" && exec "\${args[@]:i+1}"; }; done\nexit 99\n`, { mode: 0o755 });
+  writeFileSync(fake, `#!/bin/bash\nall="$*"; printf '%s\\n' "\${all//$'\\n'/ }" >> ${log}\nargs=("$@"); cwd=.\nfor ((i=0;i<$#;i++)); do [ "\${args[i]}" = --cwd ] && cwd=\${args[i+1]}; [ "\${args[i]}" = -- ] && { cd "$cwd" && exec "\${args[@]:i+1}"; }; done\nexit 99\n`, { mode: 0o755 });
   const sbroot = join(r.root, 'sbroot'), owner = join(r.root, 'owner-tmp');
   const ops = new SandboxOps({ sudo: fake, root: sbroot, program: name => join(sbroot, 'bin', name) });
   mkdirSync(join(sbroot, 'repos'), { recursive: true });
@@ -226,7 +226,7 @@ test('SandboxOps.merge pushes to config.merge.origin and wraps the sandbox steps
   assert.equal(r.mainOf(), result.mergeCommit); assert.notEqual(result.mergeCommit, before);
   assert.equal(git(evil, 'for-each-ref'), '', 'nothing went to the clone\'s remote');
   const calls = readFileSync(log, 'utf8').trim().split('\n');
-  assert.match(calls.shift(), / -- git --git-dir \S+\/repos\/demo\.git bundle create /, 'the agents\' clone is read by the sandbox user (#128)');
+  assert.match(calls.shift(), / run-workspace bundle \S+ merge demo agent\/coder-1\/t85$/, 'the agents\' store is read by the sandbox user (#128), not by git in it (#141)');
   assert.equal(calls.length, 5, 'make the copy, check node, prepare, test, remove the copy');
   assert.ok(calls[0].startsWith(`-n ${WRAPPER} --cwd ${sbroot} --max-seconds `) && / -- sh -c /.test(calls[0]), calls[0]);
   assert.ok(calls[0].endsWith(` sh ${join(sbroot, 'merge')} ${result.mergeCommit}`), calls[0]);

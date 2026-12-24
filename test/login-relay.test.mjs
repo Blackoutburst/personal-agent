@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createRelay, peerUid, PORT, PROVIDER, withoutLogin } from '../ops/login-relay/relay.mjs';
 import { parseLine as companionParseLine } from '../src/providers/claude.mjs';
-import { claude, LOGIN_RELAY_ENV } from '../src/agent-providers.mjs';
+import { claude, LOGIN_RELAY_ENV, runEnv } from '../src/agent-providers.mjs';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
 
 const PROBE = fileURLToPath(new URL('../ops/login-relay/probe.mjs', import.meta.url));
@@ -99,8 +99,8 @@ test('a missing login, an API key and an unreachable provider give clear errors 
 
 test('the runner uses the relay only when it is turned on (#129)', () => {
   const options = { model: 'm', maxTurns: 1 };
-  assert.deepEqual(claude.command(options).env, {});
-  assert.deepEqual(claude.command({ ...options, loginRelay: true }).env, { ...LOGIN_RELAY_ENV });
+  assert.deepEqual(claude.command(options).env, runEnv());
+  assert.deepEqual(claude.command({ ...options, loginRelay: true }).env, { ...runEnv(), ...LOGIN_RELAY_ENV });
   assert.equal(LOGIN_RELAY_ENV.ANTHROPIC_BASE_URL, `http://127.0.0.1:${PORT}`);
   assert.equal(JSON.parse(readFileSync(new URL('../ops/agent-runner/config.example.json', import.meta.url))).loginRelay, false);
 });
@@ -196,7 +196,7 @@ async function runCli(t, { env, model = 'haiku', prepare = () => {} }) {
   const pinned = { ...places, ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL, ...(env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: undefined } : {}) };
   const spec = claude.command({ model: claude.models[model], maxTurns: 4, loginRelay: true, pinned });
   assert.ok(!/api\.anthropic\.com|\/var\/lib\/cchan-agents\/claude/.test(spec.args.join(' ')), 'never the real provider or login from a test');
-  const child = spawn(CLI, spec.args, { cwd, env: { ...places, DISABLE_AUTOUPDATER: '1', ...spec.env, ...env } });
+  const child = spawn(CLI, spec.args, { cwd, env: { ...spec.env, ...places, DISABLE_AUTOUPDATER: '1', ...env } });
   t.after(() => child.kill('SIGKILL'));
   child.stdin.end('go'); child.stderr.resume();
   let out = ''; child.stdout.setEncoding('utf8').on('data', part => { out += part; });

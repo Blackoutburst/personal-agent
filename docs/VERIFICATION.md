@@ -18,16 +18,16 @@ Not covered: Android. The sandbox has no emulator or device, and `android/` need
 in the Android WebView-style client for the screens above, but Android-only behaviour (push, notification, native
 bridge) is **not** verified by this tool and a report must say so.
 
-## Setup (once per sandbox)
+## Setup (once per agent run)
 
 ```sh
-node ops/sandbox/install-deps.mjs     # test suite: pinned npm packages once per lock file, linked as ./node_modules
-node ops/verify/verify.mjs setup      # browser: playwright-core + headless Chromium into /var/lib/cchan-agents/verify
+node ops/sandbox/install-deps.mjs     # test suite: pinned npm packages into ./node_modules
+node ops/verify/verify.mjs setup      # browser: playwright-core + headless Chromium into ~/.cache/cchan-verify
 ```
 
-Both write only under `/var/lib/cchan-agents` and need no root. `install-deps.mjs` makes the whole suite
+Neither needs root. Every run installs its own (#141), so no run can change the packages or the browser of a later one. `install-deps.mjs` makes the whole suite
 (`node --test`) pass in a worktree; before it, `test/minecraft-abilities.test.mjs` failed on the missing `mineflayer`
-module. `VERIFY_HOME` overrides the browser install folder; `COMPANION_AGENT_DEPS_DIR` the shared npm folder.
+module. `VERIFY_HOME` overrides the browser install folder.
 
 ## Commands
 

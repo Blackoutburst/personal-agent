@@ -9,9 +9,10 @@ import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { resolveModel } from './agent-providers.mjs';
+import { resolveModel, RUN_TMP } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { mergeSettingsFor } from './agent-merge.mjs';
+import { COMMIT } from './agent-sandbox-ops.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
 import { COMPANION_UNIT, RUNNER_UNIT, ackFile, clearDeployState, readJson, waitUntil, writeJson } from './server-deploy.mjs';
@@ -166,8 +167,17 @@ export function reviewPrompt(run, ticket) {
   ].join('\n');
 }
 
+// The head each agent branch had when its last run ended, as the runner itself read it (#141). Agents can write to the branch
+// store, so a branch is only continued or reviewed at this head. Never pruned: a pruned run must not make its branch unknown.
+const branchKey = (repo, branch) => `${repo} ${branch}`;
+// A state file from before this record: what the finished runs in it say.
+function headsFromRuns(runs) {
+  const done = runs.filter(run => run.mode !== 'merge' && run.branch && COMMIT.test(run.head ?? '')).sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+  return Object.fromEntries(done.map(run => [branchKey(run.repo, run.branch), run.head]));
+}
+
 export class AgentRunner extends EventEmitter {
-  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
+  #file; #loginRelay; #ops; #reporter; #roster; #manager; #merge; #release; #deploy; #deployHold = false; #actionHold = false; #savingKept = false; #finishing = 0; #releasing = Promise.resolve(); #limits; #log; #now; #state; #children = new Map(); #timers = new Map(); #pumping = false;
 
   // file: JSON state file. ops: sandbox operations (see SandboxOps). reporter: Board hooks (see BoardReporter).
   // roster: C-chan's agent roster (#73); with it, every launch must name an active roster agent and follows its policy.
@@ -193,11 +203,12 @@ export class AgentRunner extends EventEmitter {
   #load() {
     if (this.#file && existsSync(this.#file)) {
       const value = JSON.parse(readFileSync(this.#file, 'utf8'));
-      return { runs: keepRuns(Array.isArray(value.runs) ? value.runs : []), events: Array.isArray(value.events) ? value.events : [],
+      const runs = Array.isArray(value.runs) ? value.runs : [];
+      return { runs: keepRuns(runs), heads: value.heads ?? headsFromRuns(runs), events: Array.isArray(value.events) ? value.events : [],
         seq: Number.isSafeInteger(value.seq) ? value.seq : 0,
         approvals: Array.isArray(value.approvals) ? value.approvals.filter(id => typeof id === 'string').slice(-500) : [] };
     }
-    return { runs: [], events: [], seq: 0, approvals: [] };
+    return { runs: [], heads: {}, events: [], seq: 0, approvals: [] };
   }
 
   #save() {
@@ -453,15 +464,41 @@ export class AgentRunner extends EventEmitter {
     this.#pump();
   }
 
+  // The owner's step for work that was not saved (docs/AGENT-REACH.md, "Work that was not saved"): the kept repository of a finished
+  // run goes to the store through the normal save. Agents could write to it since, so only the commit the runner saw when the run
+  // ended is taken, or the one the owner names. Never over newer work on the branch.
+  async saveKept(id, commit = null) {
+    const run = this.#state.runs.find(item => item.id === id), refuse = (code, message) => { throw new AgentRunnerError(code, message); };
+    if (!run) refuse('NOT_FOUND', 'No such run.');
+    if (!run.unsaved) refuse('INVALID', 'This run has no unsaved work.');
+    if (commit !== null && !COMMIT.test(commit)) refuse('INVALID', 'commit must be a full commit id.');
+    const expected = run.unsaved.head ?? commit;
+    if (commit && commit !== expected) refuse('INVALID', `This run ended at ${expected}; nothing else is saved.`);
+    if (this.#savingKept || this.#state.runs.some(item => ACTIVE.has(item.state) && item.ticketId === run.ticketId)) refuse('BUSY', 'A run on this ticket is active or queued, or another save is going on.');
+    if (this.#head(run, run.branch) !== run.unsaved.before) refuse('CONFLICT', `${run.branch} has newer saved work; the kept work would replace it.`);
+    this.#savingKept = true;
+    try {
+      if (await this.#ops.unitActive(run.unit)) refuse('BUSY', `The unit ${run.unit} is still active.`);
+      const left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber), unit: run.unit, origin: this.#origin(run),
+        worktree: run.worktree, expected: expected ?? 'unknown', onSaved: head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head, unsaved: null }); } });
+      this.#set(run, { cleanup: { unitGone: true, worktreeRemoved: Boolean(left.removed) } });
+    } catch (error) {
+      this.#log(`saving the kept work of ${id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`);
+      if (run.unsaved) refuse('CONFLICT', `Not saved: ${error.code ? `${error.code}: ` : ''}${error.message}`);
+    } finally { this.#savingKept = false; this.#pump(); }
+    await this.#reporter.saved?.(run);
+    return this.public(run);
+  }
+
   #runningCount() { return this.#state.runs.filter(run => ['preparing', 'running', 'stopping'].includes(run.state)).length; }
 
   // For a restart asked for as a server action (#121): is anything running that it would cut off (a run, its wrap-up with
   // a release or a deploy, the deploy guard)? Queued runs do not count: they stay queued across the restart.
-  busy() { return this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
+  busy() { return this.#savingKept || this.#runningCount() > 0 || this.#finishing > 0 || this.#deployHold; }
   hold(on) { this.#actionHold = on === true; if (!on) this.#pump(); }
 
   #pump() {
-    if (this.#pumping || this.#deployHold || this.#actionHold) return; // a runner restart is coming: queued runs wait for it
+    if (this.#pumping || this.#deployHold || this.#actionHold || this.#savingKept) return; // a runner restart is coming: queued runs wait for it
     this.#pumping = true;
     try {
       while (this.#runningCount() < this.#limits.maxConcurrent) {
@@ -518,9 +555,14 @@ export class AgentRunner extends EventEmitter {
       : "the owner's approval of the project no longer covers this ticket";
   }
 
+  // The repo's address from the owner's own config (#141); null: the sandbox's list decides.
+  #origin(run) { return mergeSettingsFor(this.#merge, run.repo).settings?.origin ?? null; }
+
+  #head(run, branch) { return this.#state.heads[branchKey(run.repo, branch)] ?? null; }
+
   async #start(run) {
     if (run.mode === 'merge') return this.#startMerge(run);
-    let ticket;
+    let ticket, startHead;
     try {
       // #128: a launch that skipped the word check (#120) is checked again now, after the wait in the queue: the project must
       // still be approved and the ticket must still be in it. Otherwise today's check applies: an owner's "yes" on the ticket
@@ -548,12 +590,14 @@ export class AgentRunner extends EventEmitter {
       // A review run (#73) only reads the ticket: the ticket stays in review, the reviewer never claims it.
       ticket = run.mode === 'review' ? await this.#reporter.beginReview(run) : await this.#reporter.begin(run);
       this.#set(run, { ticketNumber: ticket.number, ticketTitle: text(ticket.title, 200) });
-      const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base });
-      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed) });
-      if (run.mode === 'review') {
-        const checked = await this.#ops.checkout({ worktree: run.worktree, ref: run.reviewBranch });
-        this.#set(run, { reviewHead: checked.head });
-      }
+      this.#set(run, { preparing: true }); // a restart in the middle of this must still clean up (#141)
+      const workspace = await this.#ops.createWorktree({ repo: run.repo, agent: run.agent, ticket: String(ticket.number), base: run.base,
+        unit: run.unit, origin: this.#origin(run), reviewBranch: run.mode === 'review' ? run.reviewBranch : null,
+        recorded: this.#head(run, `agent/${run.agent}/t${ticket.number}`), reviewHead: run.mode === 'review' ? this.#head(run, run.reviewBranch) : null }).finally(() => { delete run.preparing; });
+      startHead = workspace.head;
+      this.#set(run, { worktree: workspace.path, branch: workspace.branch, resumed: Boolean(workspace.resumed), foundBranch: workspace.found ?? null,
+        ...(run.mode === 'review' ? { reviewHead: workspace.head } : {}) });
+      if (run.foundBranch) this.#log(`run ${run.id}: ${run.branch} existed without a recorded head; not used, kept as ${run.foundBranch}`);
       if (run.stopReason) throw new AgentRunnerError('CANCELLED', 'Stopped before it started.');
       await this.#reporter.started(run);
     } catch (error) {
@@ -563,14 +607,14 @@ export class AgentRunner extends EventEmitter {
 
     const { provider } = resolveModel(run.provider, run.modelAlias);
     const spec = provider.command({ model: run.model, maxTurns: run.maxTurns, readOnly: run.canCommit === false, loginRelay: this.#loginRelay });
-    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec });
+    const child = this.#ops.spawn({ unit: run.unit, cwd: run.worktree, maxSeconds: run.maxSeconds, spec, branch: run.branch, head: startHead, repo: run.repo, origin: this.#origin(run) });
     this.#children.set(run.id, child);
     this.#set(run, { state: run.stopReason ? 'stopping' : 'running', startedAt: this.#now(), heartbeatAt: this.#now() }, 'run.started');
     if (run.stopReason) this.#ops.stopUnit(run.unit).catch(() => {});
     child.stdin?.on('error', () => {});
     child.stdin?.end(agentPrompt(run, ticket));
 
-    let buffer = '', final = null, failure = null, rate = null;
+    let buffer = '', final = null, failure = null, rate = null, first = null;
     const handle = event => {
       if (event.type === 'turn') run.turns += 1;
       else if (event.type === 'rate') { rate = event; try { this.#manager?.noteRate(event); } catch (error) { this.#log(`usage reading failed: ${error.message}`); } }
@@ -583,7 +627,7 @@ export class AgentRunner extends EventEmitter {
       let end;
       while ((end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        if (line.trim()) provider.parseLine(line).forEach(handle);
+        if (line.trim()) { first ??= line; provider.parseLine(line).forEach(handle); }
       }
     });
     child.stderr?.resume?.();
@@ -597,6 +641,9 @@ export class AgentRunner extends EventEmitter {
     });
     clearInterval(beat); this.#timers.delete(run.id); this.#children.delete(run.id);
     if (buffer.trim()) provider.parseLine(buffer).forEach(handle);
+
+    // The start step refused (run-workspace.sh, #141): it says why in its only line.
+    if (final === null && !failure && first?.startsWith('{"ok":false,')) { try { failure = { code: 'WORKSPACE', detail: `The run was not started: ${JSON.parse(first).error}` }; } catch { /* not ours */ } }
 
     const elapsed = (this.#now() - run.startedAt) / 1000;
     let outcome;
@@ -634,28 +681,43 @@ export class AgentRunner extends EventEmitter {
   }
 
   async #wrapUp(run, outcome) {
-    let unitGone = false, worktreeRemoved = run.worktree === null;
+    let unitGone = false, worktreeRemoved = run.worktree === null && !run.preparing;
     if (run.mode === 'merge') unitGone = true; // no unit and no worktree: the merge works in a throw-away clone
     else try { unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     if (!unitGone) {
       try { await this.#ops.stopUnit(run.unit); unitGone = !(await this.#ops.unitActive(run.unit)); } catch { unitGone = false; }
     }
-    if (run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
-      try { Object.assign(run, await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base })); } catch { /* leave unknown */ }
+    let left = null, failed = { code: 'UNIT_ACTIVE', message: 'the unit of this run did not stop' };
+    const record = head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head }); };
+    // First the cleanup: it brings the run's branch back to the store, where branchInfo reads it (#141).
+    if ((run.worktree || run.preparing) && unitGone) {
+      try {
+        // Recorded before the run's repository is deleted: after a restart in between, run.head says that nothing was lost.
+        left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
+          unit: run.unit, origin: this.#origin(run), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
+        worktreeRemoved = Boolean(left?.removed);
+      } catch (error) { failed = error; this.#log(`worktree cleanup for ${run.id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`); }
+    }
+    // A review has no work of its own. Before #141 (/worktrees/) a run committed in the store itself.
+    if (run.worktree?.startsWith(RUN_TMP + '/') && !left && !run.head && !['review', 'merge'].includes(run.mode)) {
+      run.unsaved = { code: failed.code ?? 'ERROR', reason: text(failed.message, 300), head: COMMIT.test(failed.kept ?? '') ? failed.kept : null, before: this.#head(run, run.branch) };
+    }
+    // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
+    if ((left || run.head) && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
+      if (COMMIT.test(left?.head ?? '')) record(left.head);
+      try {
+        const info = await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base });
+        if (!run.head || info.head === run.head) Object.assign(run, info);
+      } catch { /* leave unknown */ }
     }
     // Enforced, not trusted (#73): an agent without the commit action must leave its branch as it found it.
     if (run.canCommit === false && run.mode !== 'merge' && run.head && ['succeeded', 'blocked'].includes(outcome.state)) {
       const changed = run.mode === 'review' ? run.reviewHead && run.head !== run.reviewHead : run.commits > 0;
       if (changed) outcome = { ...outcome, state: 'failed', error: `${run.agent} may not commit, but its branch changed.`, errorCode: 'POLICY' };
     }
-    if (run.worktree && unitGone) {
-      try {
-        const removed = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber) });
-        worktreeRemoved = Boolean(removed?.removed);
-      } catch (error) { this.#log(`worktree cleanup for ${run.id} failed: ${error.message}`); }
-    }
+    delete run.preparing;
     this.#set(run, { ...outcome, endedAt: this.#now(), cleanup: { unitGone, worktreeRemoved } }, 'run.ended',
-      { cleanupConfirmed: unitGone && worktreeRemoved, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,
+      { cleanupConfirmed: unitGone && worktreeRemoved, unsaved: run.unsaved?.code ?? null, errorCode: outcome.errorCode ?? null, retryAt: outcome.retryAt ?? null,
         mode: run.mode ?? 'work', verdict: outcome.result?.kind === 'review' ? outcome.result.verdict : null });
     let boardResult = null;
     try { boardResult = await this.#reporter.finish(run); }

@@ -156,11 +156,11 @@ test("the agents' clone is never opened by the owner's git: a command in its con
 
 test('SandboxOps.merge: isolated goes to cchan-sandbox-run --merge; an old wrapper means a refusal, not the agents\' profile (#128)', async t => {
   const w = world(t, { 'a.test.mjs': PASS }), log = join(w.root, 'log'), sudo = join(w.root, 'sudo');
-  writeFileSync(sudo, `#!/bin/bash\necho "$*" >> ${log}\n[ "$3" = --merge ] && { echo "unknown option --merge" >&2; exit 64; }\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n`, { mode: 0o755 });
+  writeFileSync(sudo, `#!/bin/bash\nall="$*"; echo "\${all//$'\\n'/ }" >> ${log}\n[ "$3" = --merge ] && { echo "unknown option --merge" >&2; exit 64; }\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n`, { mode: 0o755 });
   const result = await new SandboxOps({ sudo, root: w.agents }).merge({ repo: 'demo', branch: BRANCH, base: 'main', expectedHead: w.head, ticketNumber: 1, origin: w.origin, testCommand: ['node', '--test'], prepareCommand: null, isolated: true, tmp: join(w.root, 'owner') });
   assert.equal(result.status, 'error'); assert.match(result.output, /^Refused/);
   const calls = readFileSync(log, 'utf8').trim().split('\n');
-  assert.equal(calls.length, 2); assert.match(calls[0], / bundle create /);
+  assert.equal(calls.length, 2); assert.match(calls[0], / run-workspace bundle /);
   assert.match(calls[1], new RegExp(`^-n ${WRAPPER} --merge --max-seconds 3900 -- ${MERGE_CHECK} [0-9a-f]{32} [0-9a-f]{40} 1800 0 node --test$`));
 });
 

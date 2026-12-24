@@ -3,7 +3,7 @@
 // evidence (screenshots, page state, console errors, a hashed manifest). "Compiles" and "tests pass" are not proof
 // that a change works; this is. See docs/VERIFICATION.md.
 //
-//   verify.mjs setup                       install playwright-core and a headless Chromium (once per host/sandbox)
+//   verify.mjs setup                       install playwright-core and a headless Chromium (once per agent run)
 //   verify.mjs map [--json|--markdown]     the feature map
 //   verify.mjs shot <feature>... [--out DIR] [--viewport WxH]
 //   verify.mjs run <steps.json> [--out DIR] [--viewport WxH] [--no-setup]
@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -19,8 +19,9 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..', '..');
 export const MAP_FILE = join(HERE, 'feature-map.json');
-// Tool install: node_modules for ops/verify/package.json and the browser binaries, outside any worktree.
-export const VERIFY_HOME = process.env.VERIFY_HOME || '/var/lib/cchan-agents/verify';
+// Tool install: node_modules for ops/verify/package.json and the browser binaries. In HOME, which every agent run has for itself
+// (#141): a shared folder would let one run change the browser of a later one.
+export const VERIFY_HOME = process.env.VERIFY_HOME || join(homedir(), '.cache', 'cchan-verify');
 const ACTIONS = new Set(['goto', 'click', 'fill', 'press', 'wait', 'expect', 'state', 'screenshot']);
 
 export const loadMap = (file = MAP_FILE) => JSON.parse(readFileSync(file, 'utf8'));

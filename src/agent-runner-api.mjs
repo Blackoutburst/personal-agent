@@ -94,6 +94,11 @@ export function createRunnerApi({ runner, roster, manager = null, opsBoard = nul
       if (unattended(body).gate !== null) requireApproved({ ticketId: runner.get(parts[1])?.ticketId ?? '' });
       return ok(200, { run: runner.stop(parts[1]) });
     }
+    // The owner's step for work that was not saved (#141): { commit? }.
+    if (method === 'POST' && parts[0] === 'runs' && parts[2] === 'save' && parts.length === 3) {
+      if (unattended(body).gate !== null) throw new AgentRunnerError('FORBIDDEN', 'Only the owner saves kept work.');
+      return ok(200, { run: await runner.saveKept(parts[1], body.commit ?? null) });
+    }
     if (method === 'GET' && url.pathname === '/events') {
       // approved (#98): the event's ticket is in a project with an active standing approval (from the Board watch's
       // snapshot). Only those wake C-chan; an unknown ticket or project is never approved.
