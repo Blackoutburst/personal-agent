@@ -283,7 +283,7 @@ Without it `uhcos` and `pixel-starship` launches are refused; `personal-agent` w
 As `ubuntu`, in `/home/ubuntu/.config/cchan-agent-runner/config.json`:
 
 1. Keep a copy: `cp -p ~/.config/cchan-agent-runner/config.json ~/.config/cchan-agent-runner/config.json.before-147`
-2. Add one line in each of three places. Leave every `origin` and everything else as it is:
+2. Add one line in each of three places, **as the first line inside its block, right after the `{`**: each line ends in a comma, which is only right when another entry follows it, and one placed last in its block makes the file invalid JSON. Leave every `origin` and everything else as it is:
 
    | Inside | Add |
    |---|---|
@@ -292,6 +292,21 @@ As `ubuntu`, in `/home/ubuntu/.config/cchan-agent-runner/config.json`:
    | `"merge"` → `"repos"` → `"pixel-starship"` | `"cloneFrom": "https://github.com/Blackoutburst/pixel-starship.git",` |
 
    If `"repos"` has a `"personal-agent"` entry of its own, its line goes there instead.
+   For example, with these entries only, the file reads (yours has more in it; the new lines stay first in their blocks):
+   ```json
+   {
+     "merge": {
+       "cloneFrom": "https://github.com/Blackoutburst/personal-agent.git",
+       "origin": "git@github-blackoutburst:Blackoutburst/personal-agent.git",
+       "repos": {
+         "uhcos": {
+           "cloneFrom": "https://github.com/Blackoutburst/uhcos.git",
+           "origin": "git@github-blackoutburst:Blackoutburst/uhcos.git"
+         }
+       }
+     }
+   }
+   ```
 3. Check it. This shows only the new setting, and must print the three https addresses:
    ```sh
    python3 -c 'import json,os; m=json.load(open(os.path.expanduser("~/.config/cchan-agent-runner/config.json")))["merge"]; r=m.get("repos",{}); print(r.get("personal-agent",m).get("cloneFrom"), r["uhcos"].get("cloneFrom"), r["pixel-starship"].get("cloneFrom"), sep="\n")'
@@ -309,7 +324,7 @@ Nothing else is needed to turn #141 on. As `ubuntu`, after the deploy:
    ```sh
    sudo ls /var/lib/cchan-agents/runs; sudo find /tmp /var/tmp -maxdepth 1 -name 'systemd-private-*-cchan-agent-*'
    ```
-   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved). If the runner's log or a run says `STORE_DAMAGED`, look
+   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved), unless it is the one of a review (see there). If the runner's log or a run says `STORE_DAMAGED`, look
    for the cause with this, which only reads; it lists what is not a real file or folder, and what cannot be read:
    ```sh
    sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos '(' -not -type f -not -type d -o ! -readable ')' -ls
@@ -351,6 +366,11 @@ and then the kept work is refused, because it would replace the newer work. Noth
    ```sh
    curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST -d '{"commit":"COMMIT"}' http://localhost/runs/RUN/save
    ```
+
+- **The answer says the work is saved, but the repository could not be deleted** (#146): the work is on the branch, the thread says so, and the run is kept in the runner's list
+  with the delete still to do. Run the same `save` again: it only deletes, it does not save a second time. A run with unsaved work, or with this delete still to do, is never dropped from the runner's list.
+- **No address is needed** to save (#146). A `cloneFrom` that was removed or broken since the run no longer stops it, so `NO_ADDRESS` cannot appear on a save; it still stops a new run on that repo.
+- **A review** that ends while the store is damaged has no work of its own: its `runs/*.git` is deleted, and the thread says only that the save failed. If you see a `runs/*.git` left of a review from before #146, it can go: `sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- rm -rf runs/<unit>.git` (a work run's never).
 
 **Why this is safe:** it is the runner's normal save. No git runs in the kept repository or the store; hooks and config planted there do nothing. Only the
 commit that the runner saw at the end of the run is taken, and a commit id covers all of its content and history. The branch still needs its review.

@@ -29,10 +29,11 @@ const ACTIVE = new Set(['queued', 'preparing', 'running', 'stopping']);
 const MAX_FINISHED = 200;
 
 // The runs to store (#123): every active run and the MAX_FINISHED finished ones that ended last, in creation order
-// (callers read the newest run from the end of the list). A run that just ended is never the one dropped.
+// (callers read the newest run from the end of the list). A run that just ended is never the one dropped. A run with unsaved work (#146),
+// or one whose saved work still has its repository on the server, is never dropped either: /save needs it, and does not count among the 200.
 function keepRuns(runs) {
   const ordered = [...runs].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)), ended = run => run.endedAt ?? run.createdAt ?? 0;
-  const finished = ordered.filter(run => !ACTIVE.has(run.state)).sort((a, b) => ended(a) - ended(b));
+  const finished = ordered.filter(run => !ACTIVE.has(run.state) && !run.unsaved && !run.removePending).sort((a, b) => ended(a) - ended(b));
   const dropped = new Set(finished.slice(0, Math.max(0, finished.length - MAX_FINISHED)));
   return ordered.filter(run => !dropped.has(run));
 }
@@ -471,23 +472,30 @@ export class AgentRunner extends EventEmitter {
   async saveKept(id, commit = null) {
     const run = this.#state.runs.find(item => item.id === id), refuse = (code, message) => { throw new AgentRunnerError(code, message); };
     if (!run) refuse('NOT_FOUND', 'No such run.');
-    if (!run.unsaved) refuse('INVALID', 'This run has no unsaved work.');
+    // removePending (#146): the work is saved, only the delete of the kept repository failed. A second call does just the delete.
+    const pending = !run.unsaved && run.removePending === true;
+    if (!run.unsaved && !pending) refuse('INVALID', 'This run has no unsaved work.');
     if (commit !== null && !COMMIT.test(commit)) refuse('INVALID', 'commit must be a full commit id.');
-    const expected = run.unsaved.head ?? commit;
-    if (commit && commit !== expected) refuse('INVALID', `This run ended at ${expected}; nothing else is saved.`);
+    const expected = pending ? null : run.unsaved.head ?? commit;
+    if (commit && !pending && commit !== expected) refuse('INVALID', `This run ended at ${expected}; nothing else is saved.`);
     if (this.#savingKept || this.#state.runs.some(item => ACTIVE.has(item.state) && item.ticketId === run.ticketId)) refuse('BUSY', 'A run on this ticket is active or queued, or another save is going on.');
-    if (this.#head(run, run.branch) !== run.unsaved.before) refuse('CONFLICT', `${run.branch} has newer saved work; the kept work would replace it.`);
+    if (!pending && this.#head(run, run.branch) !== run.unsaved.before) refuse('CONFLICT', `${run.branch} has newer saved work; the kept work would replace it.`);
     this.#savingKept = true;
+    let announce = false;
     try {
       if (await this.#ops.unitActive(run.unit)) refuse('BUSY', `The unit ${run.unit} is still active.`);
       const left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber), unit: run.unit, source: cloneSettingFor(this.#merge, run.repo),
-        worktree: run.worktree, expected: expected ?? 'unknown', onSaved: head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head, unsaved: null }); } });
-      this.#set(run, { cleanup: { unitGone: true, worktreeRemoved: Boolean(left.removed) } });
+        worktree: run.worktree, saved: pending ? run.head : null, expected: expected ?? 'unknown',
+        onSaved: head => { this.#state.heads[branchKey(run.repo, run.branch)] = head; this.#set(run, { head, unsaved: null, removePending: true }); announce = true; } });
+      this.#set(run, { cleanup: { unitGone: true, worktreeRemoved: Boolean(left.removed) }, removePending: !left.removed });
     } catch (error) {
       this.#log(`saving the kept work of ${id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`);
       if (run.unsaved) refuse('CONFLICT', `Not saved: ${error.code ? `${error.code}: ` : ''}${error.message}`);
+      // Saved, but the repository is still there (#146): said as an error, and a second /save deletes it, without saving again.
+      if (announce) await this.#reporter.saved?.(run);
+      refuse('CONFLICT', `The work is saved (${run.branch} is at ${run.head}), but the kept repository could not be deleted: ${error.code ? `${error.code}: ` : ''}${error.message}. Save again to delete it.`);
     } finally { this.#savingKept = false; this.#pump(); }
-    await this.#reporter.saved?.(run);
+    if (!pending) await this.#reporter.saved?.(run);
     return this.public(run);
   }
 
@@ -699,7 +707,7 @@ export class AgentRunner extends EventEmitter {
       try {
         // Recorded before the run's repository is deleted: after a restart in between, run.head says that nothing was lost.
         left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
-          unit: run.unit, source: cloneSettingFor(this.#merge, run.repo), worktree: run.worktree, saved: run.head ?? null, onSaved: record });
+          unit: run.unit, source: cloneSettingFor(this.#merge, run.repo), worktree: run.worktree, saved: run.head ?? null, review: run.mode === 'review', onSaved: record });
         worktreeRemoved = Boolean(left?.removed);
       } catch (error) { failed = error; this.#log(`worktree cleanup for ${run.id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`); }
     }

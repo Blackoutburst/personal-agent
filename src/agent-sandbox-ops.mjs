@@ -20,6 +20,8 @@ export const COMMIT = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 // An address for a run (#147). No @, ?, # or %: nothing that can carry a user name or a token next to the host.
 const HTTPS = /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:\d{1,5})?(\/[A-Za-z0-9._~+-]+)+$/;
 const LOCAL = /^(file:\/\/)?(\/[A-Za-z0-9._~+-]+)+$/;
+// Where nothing is fetched from (#146): the save step needs some address for its read-back check, and never uses it to connect.
+const NO_FETCH_ADDRESS = 'https://save.invalid/none';
 const UNIT = /^cchan-agent-[a-z0-9-]{1,60}$/;
 
 function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
@@ -96,7 +98,9 @@ export class SandboxOps {
   // passes that head as `saved`, and a repository that is gone then is not taken for lost work.
   // expected: save only this head (a kept repository, which other runs could write to since).
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
-  async removeWorktree({ unit, repo, agent, ticket, source = null, worktree = null, saved = null, expected = null, onSaved = () => {} }) {
+  // review (#146): a review has no work of its own, so when its save fails its repository is deleted all the same, and the failure is
+  // not thrown; a work run's repository is never deleted without its save.
+  async removeWorktree({ unit, repo, agent, ticket, source = null, worktree = null, saved = null, expected = null, review = false, onSaved = () => {} }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
     if (worktree?.startsWith(this.#root + '/worktrees/')) {
@@ -105,8 +109,14 @@ export class SandboxOps {
     }
     let head = saved;
     if (worktree && !head) {
-      ({ head } = await this.#workspace('save', unit, repo, this.address(repo, source), branch, ...(expected ? [expected] : [])));
-      onSaved(head);
+      // The save fetches nothing: the address only goes into the config of a repository made to read the branch back (#146). So a
+      // setting that is gone or broken does not stop it; the run's own address is used when there is one.
+      let url = NO_FETCH_ADDRESS;
+      try { url = this.address(repo, source); } catch (error) { if (error?.code !== 'NO_ADDRESS') throw error; }
+      try {
+        ({ head } = await this.#workspace('save', unit, repo, url, branch, ...(expected ? [expected] : [])));
+        onSaved(head);
+      } catch (error) { if (!review) throw error; head = null; }
     }
     await this.#workspace('remove', unit);
     return { removed: await this.#tmpGone(unit), head };
