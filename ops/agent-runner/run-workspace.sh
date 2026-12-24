@@ -66,15 +66,15 @@ packs() ( # those V has and the store has not; the index last, as git does it
   done
 )
 aside() { mv "$store/$1" "$(mktemp -d "$store/aside.XXXXXX")/" 2>/dev/null; }
-setref() ( # ref, commit: only after packs. A folder in the ref's place, or a file in the place of a folder above it, is moved aside.
-  # Under a lock (#146): the check and the move in aside are two steps, and two runs that end together could move each other's new folder
-  # aside. The lock is a file next to the store, never in it, and goes with the process.
+setref() { # ref, commit: only after packs. A folder in the ref's place, or a file in the place of a folder above it, is moved aside.
+  # The check and the move in aside are two steps: two saves on one store at the same moment could move each other's new folder aside.
+  # So the runner never runs two steps that write one store together (a queue per repo, src/agent-sandbox-ops.mjs, #146). No lock file here:
+  # every run can write next to the store, and a file there is not something to trust.
   local at=$1
-  exec 9> "$store.lock" && flock -w 120 9 || exit 1
   [ ! -d "$store/$at" ] || aside "$at"
   while at=$(dirname "$at") && [ "$at" != refs ]; do [ ! -f "$store/$at" ] || aside "$at"; done
   printf '%s\n' "$2" > "$T/ref" && give "$T/ref" "$1"
-)
+}
 
 case $what in
 prepare)

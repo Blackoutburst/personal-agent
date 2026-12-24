@@ -33,13 +33,14 @@ function run(execImpl, binary, args, { timeout = 120_000 } = {}) {
 }
 
 export class SandboxOps {
-  #exec; #spawn; #sudo; #root; #program; #tmpTries; #tmpWait; #localAddresses;
+  #tails = new Map(); #queueWait; #exec; #spawn; #sudo; #root; #program; #tmpTries; #tmpWait; #localAddresses;
+  // queueWait (ms): how long a step waits for the steps before it on the same repo's store (#146).
   // tmpTries, tmpWait (ms): how long to wait for systemd to delete a unit's /tmp; the tests use small ones.
   // localAddresses: tests only, folders and file: addresses as well. No setting or variable reaches it, and it is refused with the real root.
-  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram, tmpTries = 50, tmpWait = 200, localAddresses = false } = {}) {
+  constructor({ execImpl = execFile, spawnImpl = nodeSpawn, sudo = '/usr/bin/sudo', root = SANDBOX_ROOT, program = sandboxProgram, tmpTries = 50, tmpWait = 200, queueWait = 900_000, localAddresses = false } = {}) {
     if (localAddresses && resolvePath(root) === SANDBOX_ROOT) throw new Error('localAddresses is for tests in a folder of their own.');
     this.#exec = execImpl; this.#spawn = spawnImpl; this.#sudo = sudo; this.#root = root; this.#program = program;
-    this.#tmpTries = tmpTries; this.#tmpWait = tmpWait; this.#localAddresses = localAddresses === true;
+    this.#queueWait = queueWait; this.#tmpTries = tmpTries; this.#tmpWait = tmpWait; this.#localAddresses = localAddresses === true;
   }
 
   // One step of ops/agent-runner/run-workspace.sh inside the sandbox (#141). Its git sees no HOME and no user config.
@@ -47,7 +48,28 @@ export class SandboxOps {
     return ['/usr/bin/env', 'HOME=/nonexistent', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_NO_REPLACE_OBJECTS=1', '/bin/bash', '-c', WORKSPACE, 'run-workspace', step, this.#root, ...args];
   }
 
-  async #workspace(...args) {
+  // The steps that write one repo's branch store (prepare, save, remove-old) run one after the other, per repo (#146). The check and the
+  // move in the script's aside() are two steps, so two writers at once could hide a branch. This process is the only one that runs them:
+  // the runner (agent-runner.mjs) goes through this class for prepare, save, /save and the merges, and a merge only reads (bundle).
+  // Nothing else writes the store but the sandbox's agents, and a lock file there would be theirs to forge. A step that hangs ends by its
+  // own timeout (the wrapper's 300 s, exec's 310 s), so the queue never waits for ever; a step that waits longer than queueWait is
+  // refused with QUEUE_TIMEOUT and does not run, and the ones behind it still wait for the step that holds the store.
+  async #exclusive(repo, work) {
+    const before = this.#tails.get(repo) ?? Promise.resolve();
+    let release; const mine = new Promise(resolve => { release = resolve; }), tail = before.then(() => mine);
+    this.#tails.set(repo, tail);
+    tail.then(() => { if (this.#tails.get(repo) === tail) this.#tails.delete(repo); });
+    let timer;
+    try {
+      const turn = await Promise.race([before.then(() => true), new Promise(resolve => { timer = setTimeout(resolve, this.#queueWait, false); })]);
+      if (!turn) throw Object.assign(new Error(`Another step on the branch store of ${repo} has not ended after ${Math.round(this.#queueWait / 1000)} seconds, so this one was not started. Nothing was changed; try again.`), { code: 'QUEUE_TIMEOUT' });
+      return await work();
+    } finally { clearTimeout(timer); release(); }
+  }
+
+  #workspace(...args) { return ['prepare', 'save', 'remove-old'].includes(args[0]) ? this.#exclusive(args[2], () => this.#stepRun(...args)) : this.#stepRun(...args); }
+
+  async #stepRun(...args) {
     let out, failed = null;
     try {
       out = await run(this.#exec, this.#sudo, ['-n', WRAPPER, '--cwd', this.#root, '--max-seconds', '300', '--', ...this.#step(...args)], { timeout: 310_000 });
@@ -99,7 +121,7 @@ export class SandboxOps {
   // expected: save only this head (a kept repository, which other runs could write to since).
   // A run without a worktree never started: there is nothing to keep. One from before #141 has it in the agents' folder.
   // review (#146): a review has no work of its own, so when its save fails its repository is deleted all the same, and the failure is
-  // not thrown; a work run's repository is never deleted without its save.
+  // not thrown but returned as saveFailed; a work run's repository is never deleted without its save.
   async removeWorktree({ unit, repo, agent, ticket, source = null, worktree = null, saved = null, expected = null, review = false, onSaved = () => {} }) {
     if (!UNIT.test(unit)) throw new Error('bad unit name');
     const { branch } = this.#target({ repo, agent, ticket });
@@ -107,7 +129,7 @@ export class SandboxOps {
       await this.#workspace('remove-old', unit, repo, `${agent}-t${ticket}`);
       return { removed: true, head: await this.branchInfo({ repo, branch, base: 'main' }).then(info => info.head, () => null) };
     }
-    let head = saved;
+    let head = saved, saveFailed = null;
     if (worktree && !head) {
       // The save fetches nothing: the address only goes into the config of a repository made to read the branch back (#146). So a
       // setting that is gone or broken does not stop it; the run's own address is used when there is one.
@@ -116,10 +138,10 @@ export class SandboxOps {
       try {
         ({ head } = await this.#workspace('save', unit, repo, url, branch, ...(expected ? [expected] : [])));
         onSaved(head);
-      } catch (error) { if (!review) throw error; head = null; }
+      } catch (error) { if (!review) throw error; head = null; saveFailed = error; }
     }
     await this.#workspace('remove', unit);
-    return { removed: await this.#tmpGone(unit), head };
+    return { removed: await this.#tmpGone(unit), head, saveFailed };
   }
 
   // systemd deletes a unit's /tmp in the background when the unit ends, however it ended. Looks for the folder's name only. The

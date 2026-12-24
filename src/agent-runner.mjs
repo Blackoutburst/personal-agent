@@ -709,6 +709,7 @@ export class AgentRunner extends EventEmitter {
         left = await this.#ops.removeWorktree({ repo: run.repo, agent: run.agent, ticket: String(run.ticketNumber),
           unit: run.unit, source: cloneSettingFor(this.#merge, run.repo), worktree: run.worktree, saved: run.head ?? null, review: run.mode === 'review', onSaved: record });
         worktreeRemoved = Boolean(left?.removed);
+        if (left?.saveFailed) this.#log(`the save of review ${run.id} failed, its repository was deleted: ${left.saveFailed.code ? `${left.saveFailed.code}: ` : ''}${left.saveFailed.message}`);
       } catch (error) { failed = error; this.#log(`worktree cleanup for ${run.id} failed: ${error.code ? `${error.code}: ` : ''}${error.message}`); }
     }
     // A review has no work of its own. Before #141 (/worktrees/) a run committed in the store itself.
@@ -716,7 +717,8 @@ export class AgentRunner extends EventEmitter {
       run.unsaved = { code: failed.code ?? 'ERROR', reason: text(failed.message, 300), head: COMMIT.test(failed.kept ?? '') ? failed.kept : null, before: this.#head(run, run.branch) };
     }
     // The head comes from the run's own repository; the store only counts the commits. Not saved: the store does not have this work.
-    if ((left || run.head) && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
+    // A review whose save failed took nothing to the store: the store's branch is not its work, and no head is taken from it (#146).
+    if ((left || run.head) && !left?.saveFailed && run.branch && run.ticketNumber !== null && run.mode !== 'merge') {
       if (COMMIT.test(left?.head ?? '')) record(left.head);
       try {
         const info = await this.#ops.branchInfo({ repo: run.repo, branch: run.branch, base: run.base });

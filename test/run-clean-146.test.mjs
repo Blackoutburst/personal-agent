@@ -9,34 +9,72 @@ import { join } from 'node:path';
 const SCRIPT = new URL('../ops/agent-runner/run-workspace.sh', import.meta.url).pathname, text = readFileSync(SCRIPT, 'utf8');
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=a', '-c', 'user.email=a@a', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' } }).trim();
 
-// A: the check and the move in aside() are two steps. mktemp is what aside() runs between them, so a stand-in for it on the PATH adds
-// the delay: every call that makes an aside.* folder waits first. Two saves that end together must still never hide a branch.
-test('two saves that end together never hide a branch, also with a delay between the check and the move (#146 A)', async t => {
+// A: the check and the move in aside() are two steps. The runner (SandboxOps) puts the steps that write one store in a queue per repo, so
+// with the real script, run for real, two saves that end together never hide a branch. mktemp is what aside() runs between the check and
+// the move: a stand-in for it on the PATH makes the FIRST caller that makes an aside.* folder wait, and the other one not, so the slower
+// save always moves after the faster one made its folder (without the queue this fails every time).
+const { SandboxOps: RealOps } = await import('../src/agent-sandbox-ops.mjs');
+function realSteps(dir, { bin = null } = {}) { // an execImpl that runs the real script where sudo and the wrapper would
+  return (binary, args, options, done) => {
+    const at = args.indexOf('/usr/bin/env');
+    if (at < 0) return done(null, '', '');
+    execFile('/usr/bin/env', args.slice(at + 1), { env: { PATH: bin ? `${bin}:/usr/bin:/bin` : '/usr/bin:/bin', HOME: '/nonexistent' } }, (error, stdout, stderr) => done(error, stdout, stderr));
+  };
+}
+test('two saves that end together never hide a branch, with one of them slowed between the check and the move (#146 A)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'run-146-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const bin = join(dir, 'bin'), origin = join(dir, 'origin'); mkdirSync(bin); mkdirSync(origin);
-  writeFileSync(join(bin, 'mktemp'), `#!/bin/sh\ncase "$*" in *aside.*) sleep 0.4;; esac\nexec /usr/bin/mktemp "$@"\n`, { mode: 0o755 });
+  const bin = join(dir, 'bin'), origin = join(dir, 'origin'), root = join(dir, 'root'); mkdirSync(bin); mkdirSync(origin); mkdirSync(root);
+  writeFileSync(join(bin, 'mktemp'), `#!/bin/sh\ncase "$*" in *aside.*) mkdir ${dir}/first 2>/dev/null && sleep 2;; esac\nexec /usr/bin/mktemp "$@"\n`, { mode: 0o755 });
   git(origin, 'init', '-q', '-b', 'main'); writeFileSync(join(origin, 'f'), 'f'); git(origin, 'add', '.'); git(origin, 'commit', '-qm', 'one');
-  const step = (root, path, ...args) => new Promise(done => execFile('/bin/bash', ['-c', text, 'x', ...args.slice(0, 1), root, ...args.slice(1)], { env: { PATH: path, HOME: '/nonexistent' } },
-    (error, stdout, stderr) => done({ error, out: stdout.trim().split('\n').at(-1), stderr })));
-  for (let round = 0; round < 4; round++) {
-    const root = join(dir, `root${round}`), store = join(root, 'repos', 'demo.git'), plain = '/usr/bin:/bin', slow = `${bin}:${plain}`;
-    mkdirSync(root);
-    const names = ['a', 'b'], heads = {};
-    for (const name of names) {
-      const id = `u-${name}`, branch = `agent/${name}/t1`, made = JSON.parse((await step(root, plain, 'prepare', id, 'demo', origin, branch, 'main', '-')).out);
-      assert.equal(made.ok, true);
-      heads[name] = git(join(root, 'runs', id + '.git'), 'commit-tree', '-p', made.head, '-m', name, 'HEAD^{tree}'); git(join(root, 'runs', id + '.git'), 'update-ref', `refs/heads/${branch}`, heads[name]);
-    }
-    // A file where the folder of both branches must be.
-    rmSync(join(store, 'refs/heads/agent'), { recursive: true, force: true }); writeFileSync(join(store, 'refs/heads/agent'), heads.a + '\n');
-    const saved = await Promise.all(names.map(name => step(root, slow, 'save', `u-${name}`, 'demo', origin, `agent/${name}/t1`)));
-    for (const [i, name] of names.entries()) {
-      assert.equal(JSON.parse(saved[i].out).ok, true, saved[i].out + saved[i].stderr);
-      assert.equal(readFileSync(join(store, 'refs/heads/agent', name, 't1'), 'utf8').trim(), heads[name], `round ${round}: the branch of ${name} is not where the next run looks`);
-    }
-    const aside = readdirSync(store).filter(file => file.startsWith('aside.'));
-    for (const folder of aside) assert.ok(!execFileSync('find', [join(store, folder), '-name', 't1'], { encoding: 'utf8' }).trim(), `round ${round}: a branch was moved into ${folder}`);
+  const ops = new RealOps({ execImpl: realSteps(dir, { bin }), root, localAddresses: true, tmpWait: 1 }), store = join(root, 'repos', 'demo.git'), heads = {};
+  const runs = ['a', 'b'].map(agent => ({ agent, unit: `cchan-agent-${agent}`, repo: 'demo', ticket: '1', source: { cloneFrom: origin, listed: true } }));
+  for (const run of runs) {
+    const made = await ops.createWorktree({ ...run, base: 'main' }), repo = join(root, 'runs', run.unit + '.git');
+    run.worktree = made.path; heads[run.agent] = git(repo, 'commit-tree', '-p', made.head, '-m', run.agent, 'HEAD^{tree}'); git(repo, 'update-ref', `refs/heads/${made.branch}`, heads[run.agent]);
   }
+  // A file where the folder of both branches must be.
+  rmSync(join(store, 'refs/heads/agent'), { recursive: true, force: true }); writeFileSync(join(store, 'refs/heads/agent'), heads.a + '\n');
+  const saved = await Promise.all(runs.map(run => ops.removeWorktree(run)));
+  for (const [i, run] of runs.entries()) {
+    assert.equal(saved[i].head, heads[run.agent]);
+    assert.equal(readFileSync(join(store, 'refs/heads/agent', run.agent, 't1'), 'utf8').trim(), heads[run.agent], `the branch of ${run.agent} is not where the next run looks`);
+  }
+  for (const folder of readdirSync(store).filter(file => file.startsWith('aside.'))) assert.ok(!execFileSync('find', [join(store, folder), '-name', 't1'], { encoding: 'utf8' }).trim(), `a branch was moved into ${folder}`);
+  assert.ok(!/flock/.test(text), 'no lock in the script');
+});
+
+// The queue itself, with a stand-in for the steps.
+function queued(options = {}) {
+  const log = [], gates = new Map(); let live = 0, most = 0;
+  const execImpl = (binary, args, _o, done) => {
+    if (args.indexOf('run-workspace') < 0) return done(null, '', '');
+    const [step, , id] = args.slice(args.indexOf('run-workspace') + 1);
+    live++; most = Math.max(most, live); log.push(`${step} ${id}`);
+    const end = () => { live--; log.push(`end ${id}`); const ok = !gates.get(id)?.fail; done(null, JSON.stringify(ok ? { ok: true, head: HEAD, resumed: false } : { ok: false, code: 'NOT_SAVED', error: 'no' }) + '\n', ''); };
+    const gate = gates.get(id); if (gate?.hold) gate.release = end; else setImmediate(end);
+  };
+  return { log, gates, most: () => most, ops: new RealOps({ execImpl, root: '/nonexistent-146', tmpWait: 1, tmpTries: 1, ...options }) };
+}
+const prep = (ops, unit, repo = 'demo') => ops.createWorktree({ unit: `cchan-agent-${unit}`, repo, agent: 'a', ticket: '1', source: { cloneFrom: 'https://github.com/o/r.git' } });
+const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+
+test('queue: steps on one repo run one at a time, in order; another repo is not held; one that fails does not stop the next (#146 A)', async () => {
+  const q = queued(); q.gates.set('cchan-agent-x', { hold: true }); q.gates.set('cchan-agent-y', { fail: true });
+  const first = prep(q.ops, 'x'), second = prep(q.ops, 'y'), third = prep(q.ops, 'z'), other = prep(q.ops, 'w', 'other');
+  await tick(); assert.deepEqual(q.log, ['prepare cchan-agent-x', 'prepare cchan-agent-w', 'end cchan-agent-w'], 'only the first of demo has started');
+  await other; q.gates.get('cchan-agent-x').release(); await first;
+  await assert.rejects(second, { code: 'NOT_SAVED' }); await third;
+  assert.equal(q.log.filter(line => line.startsWith('prepare')).join(), 'prepare cchan-agent-x,prepare cchan-agent-w,prepare cchan-agent-y,prepare cchan-agent-z');
+  assert.equal(q.most(), 2, 'at most one on demo and one on other');
+});
+
+test('queue: a step that waits too long is refused with QUEUE_TIMEOUT and does not run; the queue goes on after the one that holds it (#146 A)', async () => {
+  const q = queued({ queueWait: 50 }); q.gates.set('cchan-agent-x', { hold: true });
+  const first = prep(q.ops, 'x'), late = prep(q.ops, 'y');
+  await assert.rejects(late, error => error.code === 'QUEUE_TIMEOUT' && /not started/.test(error.message));
+  assert.ok(!q.log.includes('prepare cchan-agent-y'), 'the late step never ran');
+  const next = prep(q.ops, 'z'); await tick(); assert.ok(!q.log.includes('prepare cchan-agent-z'), 'still waits for the one that holds the store');
+  q.gates.get('cchan-agent-x').release(); await first; await next; assert.ok(q.log.includes('prepare cchan-agent-z'));
 });
 
 // --- B, C, E, F: the real AgentRunner and SandboxOps; sudo and the agent are stand-ins (as in run-address.test.mjs) ---
@@ -105,6 +143,15 @@ test('C: a review that ends with the store damaged does not leave its repository
   w.review = false; w.steps.length = 0;
   const other = await w.end(w.launch({ agent: 'coder-2', ticketId: 'ticket-2' }).id);
   assert.ok(!w.steps.includes('remove'), 'the work of a work run is kept'); assert.equal(other.cleanup.worktreeRemoved, false); assert.equal(other.unsaved.code, 'NOT_SAVED');
+});
+
+test('C2: a review whose save fails keeps its verdict, and takes no head from the store (#146 review)', async t => {
+  const w = world(t), work = await w.end(w.launch().id); assert.equal(work.state, 'succeeded');
+  w.fails.add('save'); w.review = true; w.steps.length = 0; w.logs.length = 0;
+  const review = await w.end(w.launch({ agent: 'rev-1', mode: 'review' }).id);
+  assert.equal(review.state, 'succeeded', `${review.error ?? ''}`); assert.equal(review.result.verdict, 'approve'); assert.notEqual(review.errorCode, 'POLICY');
+  assert.ok(!w.steps.includes('info'), 'the store was not asked for a head'); assert.ok(!review.head, 'no head from the store');
+  assert.ok(w.logs.some(line => /save of review .* failed.*NOT_SAVED: save fails/.test(line)), `the hidden error is logged: ${w.logs}`);
 });
 
 test('F: a save needs no address: it works when cloneFrom is gone after the run, and the delete follows (#146 F)', async t => {

@@ -201,7 +201,7 @@ store nor in a run's repository after that run:
   form of their names. A name that git refuses, such as the `t1.lock` that a killed git leaves, is left out. Git reads that copy. Everything else in the store is ignored, whatever it is called.
 - **Links and other special files** among the objects and refs are not followed. The step stops with `STORE_DAMAGED` and changes nothing.
 - **Writing:** new packs, then the ref, as plain files that are put in place with a rename. A file or folder that is in the way of
-  a ref is moved to `aside.*` in the store, under a lock (`repos/<repo>.git.lock`, next to the store; #146), so two runs that end together cannot move each other's new folder there. [Recovering from `aside.*`](#recovering-from-aside) says what to do with what is in one. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
+  a ref is moved to `aside.*` in the store, and the runner runs the steps that write one store (prepare, save, remove-old) one after the other, per repo, inside its own process (#146; `QUEUE_TIMEOUT` below). So two runs that end together cannot move each other's new folder there. There is no lock file: every run can write next to the store. Only the runner runs these steps; a merge only reads the store, and the agents' own writes there are what the store check and `aside.*` are for. [Recovering from `aside.*`](#recovering-from-aside) says what to do with what is in one. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
 - **Saving at the end of a run:** the branch is read from the run's repository in the same way, and then read back whole into another
   empty repository. Only after that the runner records the head, and only after the record the run's repository is deleted. If
   the runner is stopped between these steps, the next one goes on from there: no false loss, no unrecorded branch.
@@ -370,7 +370,8 @@ and then the kept work is refused, because it would replace the newer work. Noth
 - **The answer says the work is saved, but the repository could not be deleted** (#146): the work is on the branch, the thread says so, and the run is kept in the runner's list
   with the delete still to do. Run the same `save` again: it only deletes, it does not save a second time. A run with unsaved work, or with this delete still to do, is never dropped from the runner's list.
 - **No address is needed** to save (#146). A `cloneFrom` that was removed or broken since the run no longer stops it, so `NO_ADDRESS` cannot appear on a save; it still stops a new run on that repo.
-- **A review** that ends while the store is damaged has no work of its own: its `runs/*.git` is deleted, and the thread says only that the save failed. If you see a `runs/*.git` left of a review from before #146, it can go: `sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- rm -rf runs/<unit>.git` (a work run's never).
+- **`QUEUE_TIMEOUT`** (#146): a prepare or save waited more than 15 minutes for an earlier step on the same repo's store and was not started; nothing was changed. A step that hangs ends by itself after 5 minutes, so this means several long steps in a row. A save then keeps its repository as any failed save does: save it again, as described above.
+- **A review** that ends while the store is damaged has no work of its own: its `runs/*.git` is deleted, the runner's log says why (`the save of review ... failed`), and the review keeps its verdict and takes no head from the store. If you see a `runs/*.git` left of a review from before #146, it can go: `sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- rm -rf runs/<unit>.git` (a work run's never).
 
 **Why this is safe:** it is the runner's normal save. No git runs in the kept repository or the store; hooks and config planted there do nothing. Only the
 commit that the runner saw at the end of the run is taken, and a commit id covers all of its content and history. The branch still needs its review.
@@ -397,7 +398,7 @@ step bundle personal-agent agent/coder-1/t7 > /tmp/t7.bundle
 
 `repos/<repo>.git/aside.XXXXXX/` holds what the runner moved out of the way of a ref: a file where a folder had to be (say a ref `refs/heads/agent`), or a
 folder where a file had to be. Nothing is deleted there, and the commits of such a ref are still in the store's packs. Before #146 two saves that ended together could,
-rarely, move the folder the other one had just made into an `aside.*`; the save said `ok` and the branch was then missing. Since then the move is done under a lock. To look, as `ubuntu`, with no agent running:
+rarely, move the folder the other one had just made into an `aside.*`; the save said `ok` and the branch was then missing. Since then the runner never runs two writing steps on one store at once. To look, as `ubuntu`, with no agent running:
 
 ```sh
 sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos/personal-agent.git -path '*/aside.*' -type f -exec sh -c 'echo "$1: $(cat "$1")"' x {} \;
