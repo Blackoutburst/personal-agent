@@ -179,7 +179,7 @@ shared login file, what a branch's own commits contain, and `/dev/shm` (all in t
 | Part of a run | Where it is now | Who could have written there before |
 |---|---|---|
 | HOME, Claude config, checkout, npm/Maven/Gradle/browser downloads | The unit's own `/tmp` (`/tmp/home`, `/tmp/claude`, `/tmp/<agent>-t<number>`) | Nobody: systemd makes it empty for this unit and deletes it with the unit, also after a timeout, a stop or a restart of the runner |
-| Git repository | `/var/lib/cchan-agents/runs/<unit>.git`, new for each run, deleted by the cleanup | Nobody: `origin` is fetched from the owner's address, agent branches from the store |
+| Git repository | `/var/lib/cchan-agents/runs/<unit>.git`, new for each run, deleted by the cleanup | Nobody: `origin` is fetched from the https address in the owner's config or the built-in list (#147; `repos.json` only for a repo in neither, see the table of routes), agent branches from the store |
 | The steps that make all this | `ops/agent-runner/run-workspace.sh`, passed as text from the runner's release under `/home` | Only the owner |
 | Agent branches | `/var/lib/cchan-agents/repos/<repo>.git`, now only a store | Earlier runs. Git never runs in it: see [How the store is read](#how-the-store-is-read-and-written). A branch is continued or reviewed only at the head the runner recorded, see [below](#which-branch-a-run-may-continue) |
 | Login | One file, `/var/lib/cchan-agents/claude/.credentials.json` | Earlier runs, see below |
@@ -246,7 +246,7 @@ verification browser about 19 s and 320 MB of disk while the run lasts (measured
 | `home/.m2`, `.gradle`, `.ssh` (Maven, Gradle and ssh ignore HOME) | Closed for these three by `MAVEN_OPTS`, `GRADLE_USER_HOME` and `ssh -F /dev/null`. **Open** for another program that ignores HOME, or a repo script that sets `MAVEN_OPTS` itself. Only the variables were checked, Maven and Gradle were not run |
 | Config, hooks, `commondir`, alternates and anything else in the shared clone that steers git; tags or branches named like `origin/main` | Closed: git does not run in the store, see above. **By hand** it still does: the owner's `cchan-sandbox-run -- git -C .../repos/<repo>.git` commands and the older worktree tool run what is planted there, as the sandbox user in their own unit. Use them when no agent is running, and never outside the sandbox (gap 9). [The store by hand](#the-store-by-hand) does not run it |
 | `deps/`, `verify/` | Closed for this repo: its tools no longer use them. **Open** for a repo whose own scripts name a folder there, such as `browser/` (Pixel Starship). A root-owned copy, as for its merge check (#136), closes it |
-| `repos.json` | Closed for repos with an `origin` in the runner's merge config and for the built-in two. **Open** for others: an agent could change where they come from. Give each repo its merge setting |
+| `repos.json` | Not used for repos with an entry in the runner's merge config, nor for the built-in two. **Open** for others: an agent could change where they come from. Give each repo its entry with `cloneFrom` |
 | A branch planted or rewritten in the store by a run on another ticket | Closed for a run that ended before the other one was prepared: only the recorded head is used, see above. **Open** for one that is active at the same moment: it can put a commit on the other run's branch in `runs/`, and the runner records that as the other run's work (next section). Any run can still damage the store, which stops work or loses it (gap 3) |
 | What a branch's own commits contain | **Open** on purpose: `CLAUDE.md` and `.claude/` committed by a run are read when the same agent resumes that ticket, and by the review of that branch. They are the work itself. The pins below limit an `env` block there; hooks and text are not limited. A reviewer's approval of a branch with changes in those files deserves a second look |
 | Other agents' branches | Each run gets a copy to look at, as they are in the store. None is checked out, so the CLI does not load anything from them. A run that reads one should treat it as unchecked text |
@@ -277,7 +277,32 @@ any more. No login is in these arguments, because other processes can see them.
 
 ### Steps for the owner (#141)
 
-None are needed to turn it on. As `ubuntu`, after the deploy:
+**Before the deploy: tell the runner where runs fetch each repo from (#147).** `origin` in the merge settings is the push address. On
+this server it is an SSH alias from the owner's own SSH config, which the sandbox does not have, so runs never use it. They need `cloneFrom`, an https address.
+Without it `uhcos` and `pixel-starship` launches are refused; `personal-agent` would still work, from the built-in list.
+As `ubuntu`, in `/home/ubuntu/.config/cchan-agent-runner/config.json`:
+
+1. Keep a copy: `cp -p ~/.config/cchan-agent-runner/config.json ~/.config/cchan-agent-runner/config.json.before-147`
+2. Add one line in each of three places. Leave every `origin` and everything else as it is:
+
+   | Inside | Add |
+   |---|---|
+   | `"merge"` (next to its own `"origin"`) | `"cloneFrom": "https://github.com/Blackoutburst/personal-agent.git",` |
+   | `"merge"` → `"repos"` → `"uhcos"` | `"cloneFrom": "https://github.com/Blackoutburst/uhcos.git",` |
+   | `"merge"` → `"repos"` → `"pixel-starship"` | `"cloneFrom": "https://github.com/Blackoutburst/pixel-starship.git",` |
+
+   If `"repos"` has a `"personal-agent"` entry of its own, its line goes there instead.
+3. Check it. This shows only the new setting, and must print the three https addresses:
+   ```sh
+   python3 -c 'import json,os; m=json.load(open(os.path.expanduser("~/.config/cchan-agent-runner/config.json")))["merge"]; r=m.get("repos",{}); print(r.get("personal-agent",m).get("cloneFrom"), r["uhcos"].get("cloneFrom"), r["pixel-starship"].get("cloneFrom"), sep="\n")'
+   ```
+4. Deploy. The runner reads the file when it starts, and the older release ignores the setting, so no extra restart is needed before the deploy.
+
+*Undo:* go back to the older release first ("Undo #141" below). It does not read `cloneFrom`, so the lines can stay. To remove them too, delete the
+three lines (or put the copy back, if nothing else in the file changed since) and restart the runner when no agent is running: `sudo systemctl restart cchan-agent-runner`.
+Without the lines, this release refuses runs on `uhcos` and `pixel-starship`.
+
+Nothing else is needed to turn #141 on. As `ubuntu`, after the deploy:
 
 1. **Look at one work run and one review.** Both must finish, and their ticket threads must say `cleanup confirmed`. If they say `cleanup NOT
    confirmed`, look what is left and send it to C-chan:

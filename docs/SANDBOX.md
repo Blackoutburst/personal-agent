@@ -56,7 +56,7 @@ data. The server is small (8 cores, 16 GB RAM, GTX 1060), so everything they run
    (no KVM needed: it runs under TCG, slower); `make all` itself does not start it.
    uhcos also needs the separate `unholyc` tool on the sandbox PATH. The sandbox hides `/home` and `/opt`, so install it
    system-wide, not under a home directory: the steps are in AGENT-RUNNER.md, step 5.
-4. Set its merge target in the runner config (`config.merge.repos.uhcos`): see
+4. Set its merge target and `cloneFrom`, the https address for runs, in the runner config (`config.merge.repos.uhcos`): see
    [AGENT-RUNNER.md](AGENT-RUNNER.md), "Other repos".
 
 ## How to run something in it
