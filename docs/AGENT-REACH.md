@@ -201,7 +201,7 @@ store nor in a run's repository after that run:
   form of their names. A name that git refuses, such as the `t1.lock` that a killed git leaves, is left out. Git reads that copy. Everything else in the store is ignored, whatever it is called.
 - **Links and other special files** among the objects and refs are not followed. The step stops with `STORE_DAMAGED` and changes nothing.
 - **Writing:** new packs, then the ref, as plain files that are put in place with a rename. A file or folder that is in the way of
-  a ref is moved to `aside.*` in the store. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
+  a ref is moved to `aside.*` in the store, and the runner runs the steps that write one store (prepare, save, remove-old) one after the other, per repo, inside its own process (#146; `QUEUE_TIMEOUT` below). So two runs that end together cannot move each other's new folder there. There is no lock file: every run can write next to the store. Only the runner runs these steps; a merge only reads the store, and the agents' own writes there are what the store check and `aside.*` are for. [Recovering from `aside.*`](#recovering-from-aside) says what to do with what is in one. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
 - **Saving at the end of a run:** the branch is read from the run's repository in the same way, and then read back whole into another
   empty repository. Only after that the runner records the head, and only after the record the run's repository is deleted. If
   the runner is stopped between these steps, the next one goes on from there: no false loss, no unrecorded branch.
@@ -283,7 +283,7 @@ Without it `uhcos` and `pixel-starship` launches are refused; `personal-agent` w
 As `ubuntu`, in `/home/ubuntu/.config/cchan-agent-runner/config.json`:
 
 1. Keep a copy: `cp -p ~/.config/cchan-agent-runner/config.json ~/.config/cchan-agent-runner/config.json.before-147`
-2. Add one line in each of three places. Leave every `origin` and everything else as it is:
+2. Add one line in each of three places, **as the first line inside its block, right after the `{`**: each line ends in a comma, which is only right when another entry follows it, and one placed last in its block makes the file invalid JSON. Leave every `origin` and everything else as it is:
 
    | Inside | Add |
    |---|---|
@@ -292,6 +292,21 @@ As `ubuntu`, in `/home/ubuntu/.config/cchan-agent-runner/config.json`:
    | `"merge"` → `"repos"` → `"pixel-starship"` | `"cloneFrom": "https://github.com/Blackoutburst/pixel-starship.git",` |
 
    If `"repos"` has a `"personal-agent"` entry of its own, its line goes there instead.
+   For example, with these entries only, the file reads (yours has more in it; the new lines stay first in their blocks):
+   ```json
+   {
+     "merge": {
+       "cloneFrom": "https://github.com/Blackoutburst/personal-agent.git",
+       "origin": "git@github-blackoutburst:Blackoutburst/personal-agent.git",
+       "repos": {
+         "uhcos": {
+           "cloneFrom": "https://github.com/Blackoutburst/uhcos.git",
+           "origin": "git@github-blackoutburst:Blackoutburst/uhcos.git"
+         }
+       }
+     }
+   }
+   ```
 3. Check it. This shows only the new setting, and must print the three https addresses:
    ```sh
    python3 -c 'import json,os; m=json.load(open(os.path.expanduser("~/.config/cchan-agent-runner/config.json")))["merge"]; r=m.get("repos",{}); print(r.get("personal-agent",m).get("cloneFrom"), r["uhcos"].get("cloneFrom"), r["pixel-starship"].get("cloneFrom"), sep="\n")'
@@ -309,7 +324,7 @@ Nothing else is needed to turn #141 on. As `ubuntu`, after the deploy:
    ```sh
    sudo ls /var/lib/cchan-agents/runs; sudo find /tmp /var/tmp -maxdepth 1 -name 'systemd-private-*-cchan-agent-*'
    ```
-   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved). If the runner's log or a run says `STORE_DAMAGED`, look
+   Do not delete a `runs/*.git` that is left: it holds work that is [not in the store](#work-that-was-not-saved), unless it is the one of a review (see there). If the runner's log or a run says `STORE_DAMAGED`, look
    for the cause with this, which only reads; it lists what is not a real file or folder, and what cannot be read:
    ```sh
    sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos '(' -not -type f -not -type d -o ! -readable ')' -ls
@@ -352,6 +367,12 @@ and then the kept work is refused, because it would replace the newer work. Noth
    curl -s --unix-socket /home/ubuntu/personal-agent-data/agent-runner/runner.sock -X POST -d '{"commit":"COMMIT"}' http://localhost/runs/RUN/save
    ```
 
+- **The answer says the work is saved, but the repository could not be deleted** (#146): the work is on the branch, the thread says so, and the run is kept in the runner's list
+  with the delete still to do. Run the same `save` again: it only deletes, it does not save a second time. A run with unsaved work, or with this delete still to do, is never dropped from the runner's list.
+- **No address is needed** to save (#146). A `cloneFrom` that was removed or broken since the run no longer stops it, so `NO_ADDRESS` cannot appear on a save; it still stops a new run on that repo.
+- **`QUEUE_TIMEOUT`** (#146): a prepare or save waited more than 15 minutes for an earlier step on the same repo's store and was not started; nothing was changed. A step that hangs ends by itself after 5 minutes, so this means several long steps in a row. A save then keeps its repository as any failed save does: save it again, as described above.
+- **A review** that ends while the store is damaged has no work of its own: its `runs/*.git` is deleted, the runner's log says why (`the save of review ... failed`), and the review keeps its verdict and takes no head from the store. If you see a `runs/*.git` left of a review from before #146, it can go: `sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- rm -rf runs/<unit>.git` (a work run's never).
+
 **Why this is safe:** it is the runner's normal save. No git runs in the kept repository or the store; hooks and config planted there do nothing. Only the
 commit that the runner saw at the end of the run is taken, and a commit id covers all of its content and history. The branch still needs its review.
 Do not copy the repository or fetch from it by hand. *Undo:* there is none and none is needed: the branch only got the commits its run made.
@@ -372,6 +393,26 @@ step bundle personal-agent agent/coder-1/t7 > /tmp/t7.bundle
   branches share names all of them. Send the output to C-chan before you change anything: the damaged object can come from
   another copy of that branch, or the branch has to leave the store.
 - `bundle` writes one branch to a file. Fetch from that file in your own clone: `git fetch /tmp/t7.bundle agent/coder-1/t7`.
+
+### Recovering from aside
+
+`repos/<repo>.git/aside.XXXXXX/` holds what the runner moved out of the way of a ref: a file where a folder had to be (say a ref `refs/heads/agent`), or a
+folder where a file had to be. Nothing is deleted there, and the commits of such a ref are still in the store's packs. Before #146 two saves that ended together could,
+rarely, move the folder the other one had just made into an `aside.*`; the save said `ok` and the branch was then missing. Since then the runner never runs two writing steps on one store at once. To look, as `ubuntu`, with no agent running:
+
+```sh
+sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos/personal-agent.git -path '*/aside.*' -type f -exec sh -c 'echo "$1: $(cat "$1")"' x {} \;
+```
+
+Each line is a file that was a ref; its content is the commit. The path inside `aside.XXXXXX` starts with the last part of the old place, so
+`aside.XXXXXX/agent/coder-1/t7` was `refs/heads/agent/coder-1/t7`. A branch that a run needs and that is missing is put back, only where nothing is now:
+
+```sh
+sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- sh -c 'mkdir -p repos/personal-agent.git/refs/heads/agent/coder-1 && cp -n repos/personal-agent.git/aside.XXXXXX/agent/coder-1/t7 repos/personal-agent.git/refs/heads/agent/coder-1/t7'
+```
+
+`cp -n` never overwrites; if the branch is there already, the aside copy is an older one and can stay. Do not delete an `aside.*`. A branch that comes back this way is
+still "never recorded" for the runner unless a run ended on it, so it is not continued or reviewed: see [Which branch a run may continue](#which-branch-a-run-may-continue).
 
 ### Checked, and not checked (#141)
 
