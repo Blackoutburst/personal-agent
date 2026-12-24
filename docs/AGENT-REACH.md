@@ -201,7 +201,7 @@ store nor in a run's repository after that run:
   form of their names. A name that git refuses, such as the `t1.lock` that a killed git leaves, is left out. Git reads that copy. Everything else in the store is ignored, whatever it is called.
 - **Links and other special files** among the objects and refs are not followed. The step stops with `STORE_DAMAGED` and changes nothing.
 - **Writing:** new packs, then the ref, as plain files that are put in place with a rename. A file or folder that is in the way of
-  a ref is moved to `aside.*` in the store. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
+  a ref is moved to `aside.*` in the store, under a lock (`repos/<repo>.git.lock`, next to the store; #146), so two runs that end together cannot move each other's new folder there. [Recovering from `aside.*`](#recovering-from-aside) says what to do with what is in one. Nothing in the store is deleted or repacked by the runner, so an existing store keeps all its branches, also those of the release before #141. It grows by about one small pack per run.
 - **Saving at the end of a run:** the branch is read from the run's repository in the same way, and then read back whole into another
   empty repository. Only after that the runner records the head, and only after the record the run's repository is deleted. If
   the runner is stopped between these steps, the next one goes on from there: no false loss, no unrecorded branch.
@@ -372,6 +372,26 @@ step bundle personal-agent agent/coder-1/t7 > /tmp/t7.bundle
   branches share names all of them. Send the output to C-chan before you change anything: the damaged object can come from
   another copy of that branch, or the branch has to leave the store.
 - `bundle` writes one branch to a file. Fetch from that file in your own clone: `git fetch /tmp/t7.bundle agent/coder-1/t7`.
+
+### Recovering from aside
+
+`repos/<repo>.git/aside.XXXXXX/` holds what the runner moved out of the way of a ref: a file where a folder had to be (say a ref `refs/heads/agent`), or a
+folder where a file had to be. Nothing is deleted there, and the commits of such a ref are still in the store's packs. Before #146 two saves that ended together could,
+rarely, move the folder the other one had just made into an `aside.*`; the save said `ok` and the branch was then missing. Since then the move is done under a lock. To look, as `ubuntu`, with no agent running:
+
+```sh
+sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- find repos/personal-agent.git -path '*/aside.*' -type f -exec sh -c 'echo "$1: $(cat "$1")"' x {} \;
+```
+
+Each line is a file that was a ref; its content is the commit. The path inside `aside.XXXXXX` starts with the last part of the old place, so
+`aside.XXXXXX/agent/coder-1/t7` was `refs/heads/agent/coder-1/t7`. A branch that a run needs and that is missing is put back, only where nothing is now:
+
+```sh
+sudo cchan-sandbox-run --cwd /var/lib/cchan-agents -- sh -c 'mkdir -p repos/personal-agent.git/refs/heads/agent/coder-1 && cp -n repos/personal-agent.git/aside.XXXXXX/agent/coder-1/t7 repos/personal-agent.git/refs/heads/agent/coder-1/t7'
+```
+
+`cp -n` never overwrites; if the branch is there already, the aside copy is an older one and can stay. Do not delete an `aside.*`. A branch that comes back this way is
+still "never recorded" for the runner unless a run ended on it, so it is not continued or reviewed: see [Which branch a run may continue](#which-branch-a-run-may-continue).
 
 ### Checked, and not checked (#141)
 
