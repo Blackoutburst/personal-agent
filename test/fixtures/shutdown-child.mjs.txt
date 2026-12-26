@@ -1,4 +1,4 @@
-// #150: the service for the real-process shutdown tests: the real startServer and signal handling with a stub account
+// (a .txt so that node --test does not run it as a test) #150: the service for the real-process shutdown tests: the real startServer and signal handling with a stub account
 // check, a fake provider command and a fake runner socket (from SHUTDOWN_CHILD = { dir, socket }). Prints "ready <port>".
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync } from 'node:fs';

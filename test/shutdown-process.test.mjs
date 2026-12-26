@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const SERVER_URL = new URL('../server.mjs', import.meta.url).href;
 const SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
 
 async function start(t, { env = () => ({}), setup = () => {} } = {}) {
@@ -92,7 +93,7 @@ test('SIGTERM while the runner events request is open ends the service within 2 
 // ---- B and C, and the behaviour the fix must keep: the real server process with a signed-in owner ----
 async function child(t, { wake = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'shutdown-child-')), runner = await fakeRunner(t, dir, { wake, holdMs: 300 });
-  const proc = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'shutdown-child.mjs')], { stdio: ['ignore', 'pipe', 'pipe'],
+  const proc = spawn(process.execPath, ['--input-type=module', '-e', readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'shutdown-child.mjs.txt'), 'utf8').replace("'../../server.mjs'", JSON.stringify(SERVER_URL))], { stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, SHUTDOWN_CHILD: JSON.stringify({ dir, socket: runner.socket }) } });
   let log = ''; proc.stderr.on('data', d => { log += d; });
   const exited = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })));
