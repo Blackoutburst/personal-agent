@@ -92,7 +92,10 @@ function composePost(result, fixed, limited, runner) {
   return [...fixed, ...out, beforeNote(result, remaining), runner].filter(Boolean).join('\n\n');
 }
 // A blocked run's kept text goes in the post after the question (the question itself is in the Needs-you).
-const blockedBefore = result => { const note = beforeNote(result, 7000); return note ? `\n\n${note}` : ''; };
+const blockedBefore = result => [result.questionCut ? gone('the question', result.questionCut) : '', beforeNote(result, 7000)].filter(Boolean).map(part => `\n\n${part.trim()}`).join('');
+// What a reviewer without a verdict wrote: nothing else on the Board would show it.
+const lastWords = result => result?.kind === 'unreported' && result.outcome
+  ? `\n\nIts last words: ${result.outcome}${result.outcomeCut ? gone('its last words', result.outcomeCut) : ''}` : '';
 
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();
@@ -301,7 +304,7 @@ export class BoardReporter {
     if (run.state === 'succeeded') {
       const result = run.result ?? {};
       const outcome = (result.kind === 'done' ? result.outcome
-        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000))
+        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`)
         + (result.outcomeCut ? gone(result.kind === 'done' ? 'the outcome' : 'its last words', result.outcomeCut) : '');
       const runner = `Runner: ${summary}.`;
       const evidence = composePost(result, [lost].filter(Boolean), [['', result.evidence, result.evidenceCut, 'the evidence']], runner);
@@ -417,7 +420,7 @@ export class BoardReporter {
       await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.${blockedBefore(run.result)}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
-      await this.#post(run, `${run.agent}'s review ended without a verdict: ${run.state} (${why}). ${summary}.`, 'ended');
+      await this.#post(run, `${run.agent}'s review ended without a verdict: ${run.state} (${why}). ${summary}.${lastWords(run.result)}`, 'ended');
     }
   }
 
