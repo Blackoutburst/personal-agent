@@ -67,6 +67,30 @@ function beforeNote(result, room = Infinity) {
   return head(first + result.before.length - keep.length) + keep;
 }
 const POST_MAX = 19000;
+const NOTE_ROOM = 220; // what a cut note and its separator may take: kept free for every part that comes after
+const gone = (what, n) => `\n[${n} more characters of ${what} are missing: it was too long to keep in full]`;
+// One part of a post with a limit of room characters, its end cut if it does not fit. cut: characters the runner already
+// cut from its end. The note with the TOTAL of missing characters always follows a cut, and always fits.
+function limitedPart(head, text, cut, room, what) {
+  if (!text && !cut) return '';
+  const full = `${head}${text}${cut ? gone(what, cut) : ''}`;
+  if (full.length <= room) return full;
+  const keep = Math.max(0, Math.min(text.length, room - head.length - NOTE_ROOM));
+  return `${head}${text.slice(0, keep)}${gone(what, cut + text.length - keep)}`;
+}
+// The parts of a post in order of priority: fixed lines and the Runner line always stay, then the limited parts in the order
+// given (findings, evidence), then the text before the report takes what is left. Nothing is cut without a note saying how much.
+function composePost(result, fixed, limited, runner) {
+  const hasBefore = Boolean(result.before);
+  let remaining = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
+  const out = [];
+  limited.forEach(([head, text, cut, what], i) => {
+    const later = limited.slice(i + 1).filter(([, t, c]) => t || c).length + (hasBefore ? 1 : 0);
+    const part = limitedPart(head, text ?? '', cut ?? 0, remaining - later * NOTE_ROOM, what);
+    if (part) { out.push(part); remaining -= part.length + 2; }
+  });
+  return [...fixed, ...out, beforeNote(result, remaining), runner].filter(Boolean).join('\n\n');
+}
 // A blocked run's kept text goes in the post after the question (the question itself is in the Needs-you).
 const blockedBefore = result => { const note = beforeNote(result, 7000); return note ? `\n\n${note}` : ''; };
 
@@ -276,11 +300,11 @@ export class BoardReporter {
     if (run.board.review) return this.#finishReview(run, summary);
     if (run.state === 'succeeded') {
       const result = run.result ?? {};
-      const outcome = result.kind === 'done' ? result.outcome
-        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000);
-      const runner = `Runner: ${summary}.`, fixed = [lost, result.evidence].filter(Boolean);
-      const room = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
-      const evidence = [...fixed, beforeNote(result, room), runner].filter(Boolean).join('\n\n');
+      const outcome = (result.kind === 'done' ? result.outcome
+        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000))
+        + (result.outcomeCut ? gone(result.kind === 'done' ? 'the outcome' : 'its last words', result.outcomeCut) : '');
+      const runner = `Runner: ${summary}.`;
+      const evidence = composePost(result, [lost].filter(Boolean), [['', result.evidence, result.evidenceCut, 'the evidence']], runner);
       await this.#ticket(run, { status: 'review', outcome, evidence, release_claim: true });
       await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.${note}`, 'finished');
     } else if (run.state === 'blocked') {
@@ -382,15 +406,9 @@ export class BoardReporter {
       const top = `Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
         + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`;
       const runner = `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`;
-      const fixed = [top, result.findings ? `Findings:\n${result.findings}` : '', result.evidence ? `Evidence:\n${result.evidence}` : ''].filter(Boolean);
-      const room = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
-      // The kept text takes the space that is left; the Runner line always stays. Findings and evidence are cut to fit last.
-      let parts = [...fixed, beforeNote(result, room), runner].filter(Boolean);
-      let body = parts.join('\n\n');
-      if (body.length > POST_MAX) { // findings and evidence alone do not fit: cut their ends, say so, keep the Runner line
-        const mark = '\n[cut: this post was too long]\n\n';
-        body = `${body.slice(0, POST_MAX - runner.length - mark.length)}${mark}${runner}`;
-      }
+      // Findings come first, then evidence, then the kept text; each cut says how many characters are missing. The Runner line stays.
+      const body = composePost(result, [top], [['Findings:\n', result.findings, result.findingsCut, 'the findings'],
+        ['Evidence:\n', result.evidence, result.evidenceCut, 'the evidence']], runner);
       await this.#post(run, body, 'review');
     } else if (run.state === 'blocked') {
       try {

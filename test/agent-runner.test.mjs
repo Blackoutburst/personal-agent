@@ -897,3 +897,69 @@ test('the Board post fits the kept text into the space left and always ends with
   const blocked = await post({ kind: 'blocked', question: 'q?', before: 'notes first' }, 'blocked');
   assert.match(blocked, /Text the agent wrote before its report:\nnotes first/);
 });
+
+test('a field cut at its own limit is counted: parser and Board post (#149 r3)', async () => {
+  const { FINDINGS_MAX, EVIDENCE_MAX, OUTCOME_MAX } = await import('../src/agent-runner.mjs');
+  const review = (f, e) => parseReport(`VERDICT: changes_requested\nFINDINGS: ${f}\nEVIDENCE: ${e}`, 'review');
+  const work = (o, e) => parseReport(`OUTCOME: ${o}\nEVIDENCE: ${e}`, 'work');
+  assert.ok(FINDINGS_MAX > 8000);
+  // Exactly at the limit: nothing is cut, no count.
+  let got = review('f'.repeat(FINDINGS_MAX), 'e'.repeat(EVIDENCE_MAX));
+  assert.equal(got.findings.length, FINDINGS_MAX); assert.equal(got.findingsCut, undefined); assert.equal(got.evidenceCut, undefined);
+  got = work('o'.repeat(OUTCOME_MAX), 'e'.repeat(EVIDENCE_MAX));
+  assert.equal(got.outcomeCut, undefined); assert.equal(got.evidenceCut, undefined);
+  // One over: each field says how many are missing.
+  got = review('f'.repeat(FINDINGS_MAX + 7), 'e'.repeat(EVIDENCE_MAX + 3));
+  assert.equal(got.findings.length, FINDINGS_MAX); assert.equal(got.findingsCut, 7); assert.equal(got.evidenceCut, 3);
+  got = work('o'.repeat(OUTCOME_MAX + 5), 'e'.repeat(EVIDENCE_MAX + 9));
+  assert.equal(got.outcomeCut, 5); assert.equal(got.evidenceCut, 9);
+  // The verdict rule is unchanged.
+  assert.equal(review('x', 'y').verdict, 'changes_requested');
+
+  const reporter = () => {
+    const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, status: 'todo', version: 1 } }, claim_ticket: { version: 2 } });
+    return { client, reporter: new BoardReporter({ client, projects: ['P'], ownerId: 'o' }) };
+  };
+  const review_ = async result => {
+    const { client, reporter: r } = reporter();
+    const run = { id: 'r9', unit: 'u', agent: 'rev', ticketId: 'T', branch: 'b', reviewBranch: 'b', reviewHead: 'h'.repeat(40), repo: 'demo', turns: 1, provider: 'p', modelAlias: 'm' };
+    await r.begin(run);
+    Object.assign(run, { state: 'succeeded', result, board: { ...run.board, review: true }, cleanup: { unitGone: true, worktreeRemoved: true } }); await r.finish(run);
+    return client.calls.filter(([name]) => name === 'post_message').at(-1)[1].body;
+  };
+  const coder = async result => {
+    const { client, reporter: r } = reporter();
+    const run = { id: 'r8', unit: 'u', agent: 'cod', ticketId: 'T', branch: 'b', repo: 'demo', turns: 1, provider: 'p', modelAlias: 'm' };
+    await r.begin(run);
+    Object.assign(run, { state: 'succeeded', result, cleanup: { unitGone: true, worktreeRemoved: true } }); await r.finish(run);
+    return client.calls.filter(([name]) => name === 'update_ticket').at(-1)[1].changes;
+  };
+  // Review: runner cuts are named with their count; a result saved before r3 (no count fields) still posts, with no note.
+  let post = await review_({ kind: 'review', verdict: 'changes_requested', findings: 'f'.repeat(FINDINGS_MAX), findingsCut: 7, evidence: 'e'.repeat(100), evidenceCut: 3 });
+  assert.match(post, /\[7 more characters of the findings are missing/); assert.match(post, /\[3 more characters of the evidence are missing/);
+  post = await review_({ kind: 'review', verdict: 'approve', findings: 'f'.repeat(9000), evidence: 'ok' });
+  assert.doesNotMatch(post, /are missing/); assert.ok(post.includes('f'.repeat(9000)));
+  // Coder: outcome and evidence.
+  let changes = await coder({ kind: 'done', outcome: 'o'.repeat(50), outcomeCut: 5, evidence: 'e'.repeat(50), evidenceCut: 9 });
+  assert.match(changes.outcome, /\[5 more characters of the outcome are missing/); assert.match(changes.evidence, /\[9 more characters of the evidence are missing/);
+  changes = await coder({ kind: 'done', outcome: 'done', evidence: 'proof' });
+  assert.equal(changes.outcome, 'done'); assert.doesNotMatch(changes.evidence, /are missing/);
+  changes = await coder({ kind: 'unreported', outcome: 'tail', outcomeCut: 40 });
+  assert.match(changes.outcome, /\[40 more characters of its last words are missing/);
+
+  // All parts long: findings keep priority, every cut is counted, the post fits and ends with the Runner line.
+  post = await review_({ kind: 'review', verdict: 'changes_requested', findings: 'f'.repeat(FINDINGS_MAX), findingsCut: 100, evidence: 'e'.repeat(EVIDENCE_MAX), evidenceCut: 50,
+    before: 'b'.repeat(6000), beforeCut: 12 });
+  assert.ok(post.length <= 19000); assert.match(post, /C-chan accepts or returns it\.$/);
+  assert.ok(post.includes('f'.repeat(FINDINGS_MAX)), 'findings whole');
+  const missing = what => Number(post.match(new RegExp(`\\[(\\d+) more characters of the ${what} are missing`))[1]);
+  assert.equal(missing('findings'), 100);
+  assert.equal(post.match(/e+/g).sort((a, b) => b.length - a.length)[0].length + missing('evidence'), EVIDENCE_MAX + 50);
+  assert.match(post, /Text the agent wrote before its report/);
+  // Findings alone fill the post: evidence and the text before shrink to their notes; findings are cut last and counted.
+  const huge = await review_({ kind: 'review', verdict: 'changes_requested', findings: 'f'.repeat(30000), evidence: 'e'.repeat(8000), before: 'b'.repeat(6000) });
+  assert.ok(huge.length <= 19000); assert.match(huge, /C-chan accepts or returns it\.$/);
+  const fl = huge.match(/f+/g).sort((a, b) => b.length - a.length)[0].length;
+  assert.equal(Number(huge.match(/\[(\d+) more characters of the findings are missing/)[1]) + fl, 30000);
+  assert.match(huge, /more characters of the evidence are missing/);
+});

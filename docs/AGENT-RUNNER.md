@@ -108,7 +108,13 @@ the run fails with `POLICY`, whatever the agent reported.
   (reviews, coder reports and questions): the last 6000 characters, after secrets are removed from all of it. If more was written,
   the post says how many characters at the start were cut (`beforeCut`); a post that has no room left for it (findings and
   evidence come first, the `Runner:` line always stays) cuts more and counts that too. The kept text is only for people: it
-  never sets the verdict. A review is an approval only if **every** line starting with `VERDICT:` says approve (also lines quoted in
+  never sets the verdict. **Limits of the block's fields:** FINDINGS 14000 characters, EVIDENCE 8000, OUTCOME 8000 (a run that
+  ends without a block keeps its last 2000). A field over its limit is cut at the end and the missing count is saved in the result
+  (`findingsCut`, `evidenceCut`, `outcomeCut`; absent when nothing was cut, so older saved results still load and post). The Board
+  post (and the ticket's outcome and evidence for coders) then says `[N more characters of the findings are missing ...]`. The
+  whole post is at most 19000 characters; when space is short the order is: the top line and the `Runner:` line (always kept),
+  FINDINGS, EVIDENCE, then the text before the block. A part cut again for the post adds to the same count. Secrets are removed
+  from the text before the block before it is cut; FINDINGS, EVIDENCE and OUTCOME are not redacted here. A review is an approval only if **every** line starting with `VERDICT:` says approve (also lines quoted in
   FINDINGS, EVIDENCE, a code fence or a draft before the block; the template `approve | changes_requested` is not approve). The
   block starts at the last `VERDICT:` line before the last `FINDINGS:` line; quoted `OUTCOME:`/`BLOCKED:` lines after it stay
   inside FINDINGS/EVIDENCE. A coder report is read the same way from `OUTCOME:`/`BLOCKED:` (lines in ``` fences are text), and

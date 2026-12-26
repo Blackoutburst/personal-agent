@@ -90,6 +90,9 @@ const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '
 // mode 'work' never reads a review: VERDICT lines in a coder's report are just text. Otherwise a VERDICT line means a review;
 // a review run that has none can still end with BLOCKED.
 export const BEFORE_MAX = 6000;
+// What one field of the block keeps (#149): FINDINGS has the most room because every blocker lives there. A field longer
+// than its limit is cut at the end, and the number of missing characters is saved (findingsCut, evidenceCut, outcomeCut).
+export const FINDINGS_MAX = 14000, EVIDENCE_MAX = 8000, OUTCOME_MAX = 8000;
 const LEAD_READ = 200000; // the text before the block that is read for secrets at all
 const headerAt = (text, name, fenced) => [...text.matchAll(new RegExp(`^${name}:`, 'gm'))].filter(m => !fenced.has(m.index)).map(m => m.index);
 function fencedLines(text) { // start offsets of lines inside ``` fences
@@ -132,9 +135,15 @@ export function parseReport(message, mode) {
   const lost = whole.length - body.length > LEAD_READ ? whole.length - body.length - LEAD_READ : 0;
   const before = kept ? { before: kept, ...(lead.length > kept.length || lost ? { beforeCut: lead.length - kept.length + lost } : {}) } : {};
   const headers = review ? 'FINDINGS|EVIDENCE' : 'EVIDENCE';
-  const field = (name, max = 8000) => {
+  const whole_ = name => {
     const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:${headers}):|(?![\\s\\S]))`, 'm'));
-    return match ? match[1].trim().slice(0, max) : '';
+    return match ? match[1].trim() : '';
+  };
+  const field = (name, max = 8000) => whole_(name).slice(0, max);
+  // A field with its limit: the text, and { [key]: missing characters } only when something was cut.
+  const limited = (name, max, key) => {
+    const all = whole_(name);
+    return [all.slice(0, max), all.length > max ? { [key]: all.length - max } : {}];
   };
   if (!review && /^BLOCKED:/.test(body)) {
     const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
@@ -155,13 +164,18 @@ export function parseReport(message, mode) {
       const own = field('VERDICT').split('\n')[0]; values.forEach((v, i) => { if (!v.trim()) values[i] = own; });
     }
     const verdict = values.every(v => says(v) === 'approve') ? 'approve' : 'changes_requested';
-    return { kind: 'review', verdict, findings: field('FINDINGS'), evidence: field('EVIDENCE'), ...before };
+    const [findings, findingsCut] = limited('FINDINGS', FINDINGS_MAX, 'findingsCut'), [evidence, evidenceCut] = limited('EVIDENCE', EVIDENCE_MAX, 'evidenceCut');
+    return { kind: 'review', verdict, findings, evidence, ...findingsCut, ...evidenceCut, ...before };
   }
   if (!review) {
-    const outcome = /^OUTCOME:/.test(body) ? field('OUTCOME') : '';
-    if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE'), ...before };
+    const [outcome, outcomeCut] = /^OUTCOME:/.test(body) ? limited('OUTCOME', OUTCOME_MAX, 'outcomeCut') : [''];
+    if (outcome) {
+      const [evidence, evidenceCut] = limited('EVIDENCE', EVIDENCE_MAX, 'evidenceCut');
+      return { kind: 'done', outcome, evidence, ...outcomeCut, ...evidenceCut, ...before };
+    }
   }
-  return { kind: 'unreported', outcome: whole.trim().slice(-2000) };
+  const lastWords = whole.trim();
+  return { kind: 'unreported', outcome: lastWords.slice(-2000), ...(lastWords.length > 2000 ? { outcomeCut: lastWords.length - 2000 } : {}) };
 }
 
 function rosterLines(run) {
