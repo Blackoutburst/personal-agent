@@ -12,6 +12,7 @@ import { dirname } from 'node:path';
 import { resolveModel, RUN_TMP } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { cloneSettingFor, mergeSettingsFor } from './agent-merge.mjs';
+import { redact } from './server-actions.mjs';
 import { COMMIT } from './agent-sandbox-ops.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
@@ -77,29 +78,197 @@ function retryAt(resetsAt) {
 const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
 
 // The agent's final message ends with a fixed block the runner reads back for the Board:
-//   OUTCOME: what was done           (or)   BLOCKED: one question for the owner
-//   EVIDENCE: tests run, commits, proof
-export function parseReport(message) {
-  const body = text(message, 40000);
-  const field = (name, max = 8000) => {
-    const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):|(?![\\s\\S]))`, 'm'));
-    return match ? match[1].trim().slice(0, max) : '';
+//   OUTCOME, EVIDENCE   (a coder)   or   VERDICT, FINDINGS, EVIDENCE   (a reviewer)   or   BLOCKED: one question for the owner
+// The reading rules (#149) are written down in docs/AGENT-RUNNER.md, "How a report is read". Keep them and this code the same.
+// Every character of the message ends up in a field, in `before` (the text outside the fields) or in a count of missing characters.
+export const BEFORE_MAX = 6000;
+// A longer message is read at its start and its end, half of this each. It is never an approval, and `unread` counts the rest.
+export const READ_MAX = 200000;
+const UNREAD_EDGE = 10000; // not shown in `before` next to the unread part: a secret cut in two there cannot be recognized
+export const FINDINGS_MAX = 14000, EVIDENCE_MAX = 8000, OUTCOME_MAX = 8000, QUESTION_MAX = 2000;
+
+// Every verdict in the whole message: the word VERDICT with a colon after it, in any case and markup, anywhere in a line; or alone
+// on its line; or directly followed by a refusal. Its value is the rest of the line, or the next line with text if that is empty.
+const VERDICT = /(?<![\p{L}\p{N}])(?<![\p{L}\p{N}]_)verdict(?:[^\p{L}\p{N}\n:：(]*(?:\([^)\n]{0,80}\)[^\p{L}\p{N}\n:：]*)?[:：]|(?=[^\p{L}\p{N}\n]*(?:changes|request|reject))|(?<=^[^\p{L}]*verdict)(?=[^\p{L}\p{N}]*$))/giu;
+const EMPTY = /^[\s*_`"'>#-]*$/;
+const APPROVES = /^[\s*_`"'>✅-]*approved?[\s*_`"'.!✅]*$/i;
+const NAMES_VERDICT = /^[^a-z]*(?:approve|changes|request|reject)/i;
+function readVerdicts(message) {
+  const lines = message.replace(/\p{Cf}/gu, '').split(/\r\n|[\n\r\u2028\u2029]/), found = [];
+  lines.forEach((line, i) => {
+    for (const match of line.matchAll(VERDICT)) {
+      let value = line.slice(match.index + match[0].length);
+      if (EMPTY.test(value)) {
+        value = lines.slice(i + 1, i + 50).find(next => !EMPTY.test(next)) ?? '';
+        if (value.search(VERDICT) >= 0) continue; // "My verdict:" above the VERDICT line, which is judged itself
+      }
+      found.push({ value, plain: line.startsWith('VERDICT:') });
+    }
+  });
+  return found;
+}
+
+// The closed code fences of a text, as [start, start of the closing line, end]. A fence that is never closed is not a fence;
+// `unclear` then says that it may have shifted which lines the others enclose.
+function readFences(value) {
+  const fences = []; let open = null;
+  for (const line of value.matchAll(/^[ \t]*(`{3,}|~{3,})(.*)$/gm)) {
+    if (!open) open = { at: line.index, mark: line[1] };
+    else if (line[1][0] === open.mark[0] && line[1].length >= open.mark.length && !line[2].trim()) { fences.push([open.at, line.index, line.index + line[0].length]); open = null; }
+  }
+  return { fences, unclear: Boolean(open) };
+}
+// The fence an offset is in, or null; ask in rising order.
+function fenceFinder(fences) {
+  let next = 0;
+  return at => { while (fences[next]?.[1] < at) next++; return fences[next]?.[0] < at ? fences[next] : null; };
+}
+// The headers: a name in capitals at the start of a line, with its colon.
+function readHeaders(message) {
+  const fenceAt = fenceFinder(readFences(message).fences);
+  return [...message.matchAll(/^(OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):/gm)].map(match => ({ name: match[1], at: match.index,
+    text: match.index + match[0].length, fenced: Boolean(fenceAt(match.index)) }));
+}
+
+// The one header per name that starts a field; every other header is text. In order of position, or null without a report.
+function chooseHeaders(headers, head, fields) {
+  const unfenced = list => list.some(h => !h.fenced) ? list.filter(h => !h.fenced) : list;
+  const named = name => headers.filter(h => h.name === name), heads = unfenced(named(head));
+  if (!heads.length) return null;
+  // The last report counts: a new one starts at a head that comes after an EVIDENCE and has its own first field.
+  const starts = new Set(heads), lastField = named(fields[0]).at(-1)?.at ?? -1;
+  let start = heads[0], finished = false;
+  for (const h of headers) {
+    if (h.at > start.at && h.name === 'EVIDENCE') finished = true;
+    else if (finished && starts.has(h) && h.at < lastField) { start = h; finished = false; }
+  }
+  const from = start === heads[0] ? 0 : start.at;
+  const chosen = fields.map(name => {
+    const all = named(name).filter(h => h.at >= from), after = all.filter(h => h.at > start.at);
+    return unfenced(after.length ? after : all)[0];
+  }).filter(Boolean);
+  const first = Math.min(...chosen.map(h => h.at));
+  // The verdict line nearest above the fields; a coder's OUTCOME is a field itself, so there its first line counts.
+  chosen.push(head === 'VERDICT' ? heads.findLast(h => h.at >= from && h.at < first) ?? heads.find(h => h.at >= from) : start);
+  return chosen.sort((a, b) => a.at - b.at);
+}
+
+// The first real BLOCKED question: not above the report and not a quote. In doubt it is a question. Only two things are quotes:
+// a line in a closed fence inside one field, with more text after that fence than a CHOICES line; and an unfenced line in FINDINGS or EVIDENCE with
+// another unfenced header after it. A question runs to the next header of another name, or to the end of its fence; a CHOICES line
+// that is all that follows the fence belongs to it.
+function readBlocked(message, headers, chosen, unread) {
+  const lastWord = to => { while (to && !/[\p{L}\p{N}]/u.test(message[to - 1])) to--; return to; }; // where the last word before `to` ends
+  const end = lastWord(message.length), lastLine = message.lastIndexOf('\n', end - 1) + 1;
+  const choices = message.slice(lastLine).match(/^CHOICES:.*/)?.[0], endBefore = choices ? lastWord(lastLine) : end;
+  let section = null, fenceAt = () => null;
+  const open = []; // headers outside fences and in the last one (read inside each field on its own), with their field
+  for (const h of headers) {
+    const at = chosen ? chosen.indexOf(h) : -1;
+    if (at >= 0) {
+      section = h;
+      const { fences, unclear } = readFences(message.slice(h.at, chosen[at + 1]?.at));
+      fenceAt = fenceFinder(unclear || unread ? [] : fences); // unclear which lines are fenced: none is
+    }
+    const fence = section && at < 0 ? fenceAt(h.at - section.at) : null;
+    if (!fence) open.push({ ...h, section });
+    else if (section.at + fence[2] >= endBefore && h.name === 'BLOCKED') open.push({ ...h, section, fenceEnd: section.at + fence[1], choicesAfter: section.at + fence[2] < end });
+  }
+  let later = null, laterPlain = null; // the next header of another name; a fenced one does not end an unfenced question
+  for (const h of open.toReversed()) {
+    if (h.name === 'BLOCKED') h.later = h.fenced ? later : laterPlain;
+    else { later = h; if (!h.fenced) laterPlain = h; }
+  }
+  for (const block of open) {
+    if (block.name !== 'BLOCKED' || (chosen && !block.section)) continue;
+    if (['FINDINGS', 'EVIDENCE'].includes(block.section?.name) && block.later && !block.fenceEnd) continue;
+    const to = block.fenceEnd ?? block.later?.at ?? message.length, asked = message.slice(block.text, to).trim();
+    if (asked && block.choicesAfter) return { asked: `${asked}\n${choices}`, outside: [message.slice(0, block.at), message.slice(to, lastLine) + message.slice(lastLine + choices.length)] };
+    if (asked) return { asked, outside: [message.slice(0, block.at), message.slice(to)] };
+  }
+  return null;
+}
+
+// { [key]: text, [key]Cut: missing characters }, the count only when something was cut.
+const limited = (key, all, max) => ({ [key]: all.slice(0, max), ...(all.length > max ? { [`${key}Cut`]: all.length - max } : {}) });
+const cutNote = count => `\n[${count} characters were cut here]\n`;
+// The start and the end of a text in at most room characters, with the count of what is missing between them. cut: what is
+// already missing between the two.
+function keepEnds(start, end, cut, room) {
+  const left = Math.max(0, room - cutNote(cut + start.length + end.length).length);
+  const head = start.slice(0, Math.max(Math.floor(left / 2), left - end.length)).trimEnd();
+  const tail = end.slice(Math.max(0, end.length - (left - head.length))).trimStart();
+  const missing = cut + start.length + end.length - head.length - tail.length;
+  return { text: `${head}${cutNote(missing)}${tail}`.trim(), cut: missing };
+}
+// The same for a kept `before` that has to get shorter still: one note, with the total.
+export function shortenBefore(before, cut, room) {
+  const note = cutNote(cut), at = cut ? before.indexOf(note.trim()) : Math.floor(before.length / 2);
+  if (at < 0) return keepEnds('', before, cut, room); // saved by an older runner, which kept only the end
+  if (!cut) return keepEnds(before.slice(0, at), before.slice(at), 0, room);
+  return keepEnds(before.slice(0, at).trimEnd(), before.slice(at + note.trim().length).trimStart(), cut, room);
+}
+
+const unreadMark = count => `\n[${count} characters were not read] `;
+// The text outside the fields: secrets come out of all of it before it is cut, so none is half-kept. `before` keeps its start and
+// its end, the last words of a run without a block (key 'outcome') only their end.
+function keepOutside(parts, key = 'before', unread = 0) {
+  let whole = parts.map(part => part.trim()).filter(Boolean).join('\n'), cut = 0;
+  if (unread) {
+    // The mark without the white space around it: the trim above may have taken that. Secrets come out before the edges do, so
+    // that leaving out an edge does not cut another secret in two.
+    const mark = unreadMark(unread).trim(), pieces = whole.split(mark).map(redact), last = pieces.length - 1;
+    const kept = pieces.map((piece, i) => piece.slice(i ? UNREAD_EDGE : 0, i < last ? -UNREAD_EDGE : undefined));
+    cut = pieces.join('').length - kept.join('').length;
+    whole = kept.join(mark);
+  }
+  const all = redact(whole).trim();
+  if (key === 'before' && (cut || all.length > BEFORE_MAX)) {
+    const mark = unreadMark(unread).trim(), at = cut ? all.indexOf(mark) : -1, half = Math.floor(all.length / 2);
+    const kept = at < 0 ? keepEnds(all.slice(0, half), all.slice(half), cut, BEFORE_MAX) : keepEnds(all.slice(0, at), all.slice(at + mark.length), cut, BEFORE_MAX);
+    return { before: kept.text, beforeCut: kept.cut };
+  }
+  const kept = all.slice(-BEFORE_MAX).trim();
+  cut += all.length - kept.length;
+  return kept ? { [key]: kept, ...(cut ? { [`${key}Cut`]: cut } : {}) } : {};
+}
+
+// mode 'work': a coder's report, VERDICT lines are just text. Otherwise a VERDICT line that names a verdict makes it a review.
+export function parseReport(message, mode) {
+  let whole = typeof message === 'string' ? message : '';
+  let unread = 0;
+  if (whole.length > READ_MAX) {
+    // The end starts with a whole line if that is near; half a line goes on in the line of the mark, so it never looks like a header.
+    const half = READ_MAX / 2, line = whole.lastIndexOf('\n', whole.length - half);
+    const from = line > half && line > whole.length - half - 2000 ? line : whole.length - half;
+    unread = from - half;
+    whole = whole.slice(0, half) + unreadMark(unread) + whole.slice(from);
+  }
+  const missing = unread ? { unread } : {};
+  const headers = readHeaders(whole), verdicts = mode === 'work' ? [] : readVerdicts(whole);
+  const review = verdicts.some(v => v.plain && NAMES_VERDICT.test(v.value));
+  let chosen = null;
+  if (review) chosen = chooseHeaders(headers, 'VERDICT', ['FINDINGS', 'EVIDENCE']);
+  else if (mode !== 'review') chosen = chooseHeaders(headers, 'OUTCOME', ['EVIDENCE']);
+  const field = name => {
+    const i = chosen.findIndex(h => h.name === name);
+    return i < 0 ? '' : whole.slice(chosen[i].text, chosen[i + 1]?.at).trim();
   };
-  const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
+  if (chosen && !review && !field('OUTCOME')) chosen = null;
+
+  const blocked = readBlocked(whole, headers, chosen, unread);
   if (blocked) {
     // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
-    const { question, choices } = splitBlockedChoices(blocked);
-    return { kind: 'blocked', question: question.slice(0, 2000), ...(choices.length ? { choices } : {}) };
+    const { question, choices } = splitBlockedChoices(blocked.asked);
+    return { kind: 'blocked', ...limited('question', question, QUESTION_MAX), ...(choices.length ? { choices } : {}), ...keepOutside(blocked.outside, 'before', unread), ...missing };
   }
-  // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
-  const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
-  if (verdict) {
-    const value = /^approve/.test(verdict) ? 'approve' : /^(changes|request|reject)/.test(verdict) ? 'changes_requested' : null;
-    if (value) return { kind: 'review', verdict: value, findings: field('FINDINGS'), evidence: field('EVIDENCE') };
-  }
-  const outcome = field('OUTCOME');
-  if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE') };
-  return { kind: 'unreported', outcome: body.trim().slice(-2000) };
+  if (!chosen) return { kind: 'unreported', outcome: '', ...keepOutside([whole], 'outcome', unread), ...missing };
+  const lead = whole.slice(0, chosen[0].at), evidence = limited('evidence', field('EVIDENCE'), EVIDENCE_MAX);
+  if (!review) return { kind: 'done', ...limited('outcome', field('OUTCOME'), OUTCOME_MAX), ...evidence, ...keepOutside([lead], 'before', unread), ...missing };
+  // What stands between the verdict and the next field is kept with the text outside; a verdict word alone needs no keeping.
+  const said = field('VERDICT'), alone = /^[^a-z]*(?:approved?|changes[ _]requested|request[ _]changes|rejected?)[^a-z]*$/i.test(said);
+  return { kind: 'review', verdict: !unread && verdicts.every(v => APPROVES.test(v.value)) ? 'approve' : 'changes_requested',
+    ...limited('findings', field('FINDINGS'), FINDINGS_MAX), ...evidence, ...keepOutside([lead, alone ? '' : `VERDICT: ${said}`], 'before', unread), ...missing };
 }
 
 function rosterLines(run) {
@@ -134,6 +303,8 @@ export function agentPrompt(run, ticket) {
     'or, if you cannot continue without the owner:',
     'BLOCKED: <one short, clear question>',
     'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
+    'The block must make sense on its own: put every important point in it in full, not only in text above it.',
+    'Every blocker, problem or open point belongs in the block in full, with file and line. Never write "blockers 1 and 2" and leave their text above.',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -160,10 +331,14 @@ export function reviewPrompt(run, ticket) {
     'End your final message with this block:',
     'VERDICT: approve | changes_requested',
     'FINDINGS: <each acceptance criterion: met or not, and why; then any bugs, with file and line>',
+    '  Write every blocker in full under FINDINGS, with file and line. Never write "blockers 1 and 2" and leave their text above.',
     'EVIDENCE: <the commands and tests you ran and their results>',
     'or, if you cannot review without the owner:',
     'BLOCKED: <one short, clear question>',
     'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
+    'Choose one verdict word. It stands alone on its line, with nothing after it. Write the word VERDICT with a colon nowhere else in your message, not',
+    'even in a quote: any other one that is not a plain approve turns an approval into changes_requested.',
+    'The report must make sense without any text before it: every blocker belongs under FINDINGS in full, with file and line.',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -669,7 +844,7 @@ export class AgentRunner extends EventEmitter {
       outcome = elapsed >= run.maxSeconds - 2 ? { state: 'timeout', error: `Deadline of ${run.maxSeconds}s reached.`, errorCode: 'TIMEOUT' }
         : { state: 'failed', error: `Agent exited with code ${exit.code} without a result.`, errorCode: 'PROVIDER_ERROR' };
     } else {
-      const report = parseReport(final);
+      const report = parseReport(final, run.mode === 'review' ? 'review' : 'work');
       outcome = report.kind === 'blocked' ? { state: 'blocked', result: report } : { state: 'succeeded', result: report };
       if (run.mode === 'review' && report.kind !== 'review') {
         outcome = { state: 'failed', result: report, error: 'The reviewer ended without a VERDICT.', errorCode: 'NO_VERDICT' };

@@ -241,6 +241,27 @@ test('Board reporter: a review run reads the ticket without claiming it and post
   assert.match(posts[1], /All criteria met\./); assert.match(posts[1], /The ticket was not changed/);
 });
 
+test('Board reporter: the text before the report is posted, and a cut is said (#149)', async () => {
+  const post = async result => {
+    const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, title: 'Seven', status: 'review', version: 5 } },
+      reserve_execution: new Error('no runtime grant') });
+    const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' });
+    const run = { id: 'v1', agent: 'rev-1', role: 'reviewer', ticketId: 'T', provider: 'claude', modelAlias: 'opus', model: 'm', maxTurns: 10,
+      maxSeconds: 600, branch: 'agent/rev-1/t7', repo: 'personal-agent', turns: 0, mode: 'review', reviewBranch: 'agent/coder-1/t7', reviewHead: 'feed000000001' };
+    await reporter.beginReview(run);
+    Object.assign(run, { state: 'succeeded', turns: 3, startedAt: 0, endedAt: 60000, cleanup: { unitGone: true, worktreeRemoved: true }, result });
+    await reporter.finish(run);
+    return client.calls.filter(call => call[0] === 'post_message').map(call => call[1].body).at(-1);
+  };
+  const full = parseReport('Blocker 1: a.mjs:1 is wrong.\nBlocker 2: b.mjs:2 is wrong.\nVERDICT: changes_requested\nFINDINGS: blockers 1 and 2\nEVIDENCE: x');
+  const body = await post(full);
+  assert.match(body, /Blocker 1: a\.mjs:1 is wrong\.\nBlocker 2: b\.mjs:2 is wrong\./);
+  assert.doesNotMatch(body, /were cut/);
+  const cut = await post(parseReport(`${'word '.repeat(3000)}\nVERDICT: approve\nFINDINGS: f\nEVIDENCE: e`));
+  assert.match(cut, /\d+ characters of it were cut/);
+  assert.doesNotMatch(await post(parseReport('VERDICT: approve\nFINDINGS: f\nEVIDENCE: e')), /before its report/);
+});
+
 test('Board mirror: roster agents become managed agent profiles, updated and archived with them; refusals are retried (#73)', async () => {
   let version = 0;
   const client = fakeBoard({

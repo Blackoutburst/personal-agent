@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { shorten, escalationQuestion, escalationSummary, legacyEscalationQuestion, HARD_LIMIT_CHOICES } from './escalation.mjs';
 import { COMPANION_UNIT as COMPANION } from './server-deploy.mjs';
+import { shortenBefore } from './agent-runner.mjs';
 // The runner's Board side (#72, docs/AGENT-RUNNER.md). The runner has its own Board worker identity, paired once by
 // the owner, with the credential kept inside its connect.py bridge (never read here). Sub-agents in the sandbox have
 // no Board access, so this reporter does the Board work for them:
@@ -52,6 +53,53 @@ const APPROVALS = new Set(['yes', 'yes.', 'yes, go ahead']);
 const isApproval = answer => typeof answer === 'string' && APPROVALS.has(answer.trim().toLowerCase());
 const CLOSED = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'withdrawn', 'closed', 'answered']);
 const choicesRefused = error => /choice/i.test(String(error?.message ?? '')) || /^(INVALID|INVALID_ARGUMENT|INVALID_CHOICES|VALIDATION|VALIDATION_ERROR)$/.test(String(error?.code ?? ''));
+
+// The text the agent wrote above its report block (#149), and a line saying so when it was cut: by the runner (too long)
+// or here (no room left in the post). room: how many characters the whole note may take; its start and its end are kept.
+function beforeNote(result, room = Infinity) {
+  if (!result.before) return '';
+  const head = cut => `Text the agent wrote before its report${cut ? ` (${cut} characters of it were cut: it was too long or the post had no room)` : ''}:\n`;
+  const first = result.beforeCut ?? 0;
+  const fits = head(first).length + result.before.length;
+  if (fits <= room) return head(first) + result.before;
+  const left = room - head(first + result.before.length).length;
+  if (left < 200) return `Text the agent wrote before its report: ${first + result.before.length} characters did not fit in this post and were cut.`;
+  const kept = shortenBefore(result.before, first, left);
+  return head(kept.cut) + kept.text;
+}
+// A message over the runner's read limit: said in every post about it.
+const unreadNote = result => result?.unread ? `The agent's message was too long to read in full: ${result.unread} characters in its middle were not read.` : '';
+const POST_MAX = 19000;
+const NOTE_ROOM = 220; // what a cut note and its separator may take: kept free for every part that comes after
+const gone = (what, n) => `\n[${n} more characters of ${what} are missing: it was too long to keep in full]`;
+// One part of a post with a limit of room characters, its end cut if it does not fit. cut: characters the runner already
+// cut from its end. The note with the TOTAL of missing characters always follows a cut, and always fits.
+function limitedPart(head, text, cut, room, what) {
+  if (!text && !cut) return '';
+  const full = `${head}${text}${cut ? gone(what, cut) : ''}`;
+  if (full.length <= room) return full;
+  const keep = Math.max(0, Math.min(text.length, room - head.length - NOTE_ROOM));
+  return `${head}${text.slice(0, keep)}${gone(what, cut + text.length - keep)}`;
+}
+// The parts of a post in order of priority: fixed lines and the Runner line always stay, then the limited parts in the order
+// given (findings, evidence), then the text before the report takes what is left. Nothing is cut without a note saying how much.
+function composePost(result, fixed, limited, runner) {
+  const hasBefore = Boolean(result.before);
+  fixed = [...fixed, unreadNote(result)].filter(Boolean);
+  let remaining = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
+  const out = [];
+  limited.forEach(([head, text, cut, what], i) => {
+    const later = limited.slice(i + 1).filter(([, t, c]) => t || c).length + (hasBefore ? 1 : 0);
+    const part = limitedPart(head, text ?? '', cut ?? 0, remaining - later * NOTE_ROOM, what);
+    if (part) { out.push(part); remaining -= part.length + 2; }
+  });
+  return [...fixed, ...out, beforeNote(result, remaining), runner].filter(Boolean).join('\n\n');
+}
+// A blocked run's kept text goes in the post after the question (the question itself is in the Needs-you).
+const blockedBefore = result => [result.questionCut ? gone('the question', result.questionCut) : '', unreadNote(result), beforeNote(result, 7000)].filter(Boolean).map(part => `\n\n${part.trim()}`).join('');
+// What a reviewer without a verdict wrote: nothing else on the Board would show it.
+const lastWords = result => result?.kind === 'unreported' && result.outcome
+  ? `\n\nIts last words: ${result.outcome}${result.outcomeCut ? gone('its last words', result.outcomeCut) : ''}${result.unread ? `\n${unreadNote(result)}` : ''}` : '';
 
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();
@@ -259,10 +307,11 @@ export class BoardReporter {
     if (run.board.review) return this.#finishReview(run, summary);
     if (run.state === 'succeeded') {
       const result = run.result ?? {};
-      const outcome = result.kind === 'done' ? result.outcome
-        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000);
-      const evidence = [lost, result.evidence, `Runner: ${summary}.`]
-        .filter(Boolean).join('\n\n');
+      const outcome = (result.kind === 'done' ? result.outcome
+        : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`)
+        + (result.outcomeCut ? gone(result.kind === 'done' ? 'the outcome' : 'its last words', result.outcomeCut) : '');
+      const runner = `Runner: ${summary}.`;
+      const evidence = composePost(result, [lost].filter(Boolean), [['', result.evidence, result.evidenceCut, 'the evidence']], runner);
       await this.#ticket(run, { status: 'review', outcome, evidence, release_claim: true });
       await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.${note}`, 'finished');
     } else if (run.state === 'blocked') {
@@ -272,7 +321,7 @@ export class BoardReporter {
         this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`);
         await this.#ticket(run, { release_claim: true, progress: `${run.agent} is blocked: ${run.result.question}`.slice(0, 2000) });
       }
-      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.${note}`, 'blocked');
+      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.${note}${blockedBefore(run.result)}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
       await this.#ticket(run, { status: 'todo', release_claim: true, progress: `${lost && `${lost}\n\n`}Last run ${run.state}: ${why}`.slice(0, 2000) });
@@ -361,19 +410,21 @@ export class BoardReporter {
   async #finishReview(run, summary) {
     const result = run.result ?? {};
     if (run.state === 'succeeded' && result.kind === 'review') {
-      const body = [`Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
-        + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`,
-        result.findings ? `Findings:\n${result.findings}` : '', result.evidence ? `Evidence:\n${result.evidence}` : '',
-        `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`].filter(Boolean).join('\n\n');
-      await this.#post(run, body.slice(0, 19000), 'review');
+      const top = `Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
+        + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`;
+      const runner = `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`;
+      // Findings come first, then evidence, then the kept text; each cut says how many characters are missing. The Runner line stays.
+      const body = composePost(result, [top], [['Findings:\n', result.findings, result.findingsCut, 'the findings'],
+        ['Evidence:\n', result.evidence, result.evidenceCut, 'the evidence']], runner);
+      await this.#post(run, body, 'review');
     } else if (run.state === 'blocked') {
       try {
         await this.#askBlocked(run, {});
       } catch (error) { this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`); }
-      await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.`, 'blocked');
+      await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.${blockedBefore(run.result)}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
-      await this.#post(run, `${run.agent}'s review ended without a verdict: ${run.state} (${why}). ${summary}.`, 'ended');
+      await this.#post(run, `${run.agent}'s review ended without a verdict: ${run.state} (${why}). ${summary}.${lastWords(run.result)}`, 'ended');
     }
   }
 

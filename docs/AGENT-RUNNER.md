@@ -103,8 +103,48 @@ the run fails with `POLICY`, whatever the agent reported.
 - The reviewer's workspace starts at `reviewBranch` (default: the last successful work branch on the ticket).
 - The reviewer reads the diff, runs the tests and checks each acceptance criterion. It ends with `VERDICT: approve |
   changes_requested`, `FINDINGS:` and `EVIDENCE:`. Without a verdict, the run fails with `NO_VERDICT`.
+
+  See "How a report is read" below for how the runner reads it.
+
 - The report is posted on the ticket's thread, and the ticket is not changed. The `run.ended` event carries `mode` and
   `verdict`. C-chan accepts the work or returns it (#76), based on that independent report, never on the author's "done".
+
+**How a report is read (#149).** `parseReport` in `src/agent-runner.mjs` follows these rules and no others. Change both together.
+
+1. **The whole message is read** (very long ones: rule 7). A header is `VERDICT:`, `FINDINGS:`, `EVIDENCE:`, `OUTCOME:` or `BLOCKED:` in capitals at the start of a
+   line. The first header of each name in the report starts that field, in any order. Every other header is text of the field it stands in.
+2. **The last report counts.** A new report starts at a `VERDICT:` (coder: `OUTCOME:`) line that comes after an `EVIDENCE:` and has its
+   own `FINDINGS:` (coder: `EVIDENCE:`) after it.
+3. **Fences.** A header outside code fences goes before one inside. If a name only appears inside a fence, that one counts, so a report in a
+   fence is read like any other. A fence that is never closed is not a fence.
+4. **Verdict.** A review is an approval only if every verdict in the whole message is a plain `approve` or `approved`, alone on the rest
+   of its line. A verdict is the word VERDICT with a colon after it, in any case and markup, anywhere: quoted, in a fence, inside a
+   sentence. The word alone on its line, or directly followed by a refusal, counts too. If nothing follows it, the next line with text
+   is its value. Everything else, also `approve with nits` and `approve | changes_requested`, makes the review `changes_requested`.
+   Without any plain `VERDICT:` line that names a verdict, the run fails with `NO_VERDICT`. A coder's report has no verdict.
+5. **Questions.** A `BLOCKED:` line with text, in or after the report, wins over the report. A question at the end of the message is always
+   asked, also in a fence. If only a `CHOICES:` line follows that fence, the question is asked with those choices. It is only a quote when
+   it stands in a fence that opens and closes inside one field, with any other text or a header after that fence; or, outside a fence,
+   in FINDINGS or EVIDENCE with another header outside a fence after it. If a fence of that field is never closed, it is unclear what is
+   fenced, and nothing in it counts as fenced. Above the report a question is overtaken. In doubt it is asked.
+6. **Nothing disappears.** All text outside the fields goes in `before`, without its secrets. If a question wins, that includes the report.
+7. **Very long messages.** Of a message over 200000 characters, the first and the last 100000 are read (up to 2000 more, to start at a
+   whole line). It is never an approval, and nothing in it counts as fenced for rule 5, so a question at its end is asked. `unread` is the
+   number of characters not read; the other counts do not include it, and the Board post names it. `before` leaves out the 10000 characters
+   on each side of the unread part (counted in `beforeCut`), because a secret cut in two there would not be recognized.
+
+| Kept in the result | Limit (characters) | Missing characters |
+| --- | --- | --- |
+| `findings` | 14000 | `findingsCut` |
+| `evidence` | 8000 | `evidenceCut` |
+| `outcome` | 8000 (6000, the end, if there was no block) | `outcomeCut` |
+| `question` | 2000 | `questionCut` |
+| `before` | 6000 (the start and the end, the count between them) | `beforeCut` |
+
+A count is only there when something was cut, so older saved results still post. Secrets are removed from `before` and from the last words
+of a run without a block, before the cut (their counts are of the text without secrets); the fields of a report are not redacted here.
+The Board post says how much is missing. It has at most 19000 characters: the top line and the `Runner:` line always stay, then FINDINGS,
+EVIDENCE and the text before the report get the room, in that order. What is cut again for the post is added to the same count.
 
 **Merge runs (#85).** After an accepted review, C-chan lands the branch on `main` herself: `agents_merge` (or
 `POST /runs` with `mode: merge`, `agent`, `ticketId`, `repo`, `branch`) with an agent that has the `merge` action (role
