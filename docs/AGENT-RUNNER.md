@@ -122,8 +122,8 @@ the run fails with `POLICY`, whatever the agent reported.
    sentence. The word alone on its line, or directly followed by a refusal, counts too. If nothing follows it, the next line with text
    is its value. Everything else, also `approve with nits` and `approve | changes_requested`, makes the review `changes_requested`.
    Without any plain `VERDICT:` line that names a verdict, the run fails with `NO_VERDICT`. A coder's report has no verdict.
-5. **Questions.** A `BLOCKED:` line in or after the report wins over the report. It is only a quote when it stands in a fence opened
-   inside the report, or in FINDINGS or EVIDENCE with another header after it or under another quoted header with no empty line
+5. **Questions.** A `BLOCKED:` line in or after the report wins over the report. It is only a quote when it stands in a fence that
+   opens and closes inside one field, or in FINDINGS or EVIDENCE with another header after it or under another quoted header with no empty line
    between. Above the report it is overtaken. In doubt it is asked.
 6. **Nothing disappears.** All text outside the fields goes in `before`, without its secrets. If a question wins, that includes the report.
 

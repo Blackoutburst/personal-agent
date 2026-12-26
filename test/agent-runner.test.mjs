@@ -963,3 +963,111 @@ test('a field cut at its own limit is counted: parser and Board post (#149 r3)',
   assert.equal(Number(huge.match(/\[(\d+) more characters of the findings are missing/)[1]) + fl, 30000);
   assert.match(huge, /more characters of the evidence are missing/);
 });
+
+// #149 round 4: the reading rules of docs/AGENT-RUNNER.md, "How a report is read".
+const approved = message => [undefined, 'review'].some(mode => parseReport(message, mode).verdict === 'approve');
+const REPORT = 'VERDICT: approve\nFINDINGS: all met\nEVIDENCE: 3/3';
+
+test('one verdict that is not a plain approve, anywhere and in any form, takes the approval away (#149 r4)', () => {
+  assert.ok(approved(REPORT));
+  const against = ['VERDICT: changes_requested', '**VERDICT:** changes_requested', '**VERDICT**: changes_requested', '__VERDICT:__ changes_requested', 'verdict: changes_requested',
+    'Verdict: request changes', '  VERDICT: changes_requested', '\tVERDICT: rejected', '> VERDICT: changes_requested', '> > **Verdict:** rejected', '- VERDICT: changes_requested',
+    '1. VERDICT: changes_requested', '## VERDICT: changes_requested', '## Verdict\n\nchanges_requested', 'VERDICT:\nchanges_requested', 'VERDICT:\n\n  changes_requested', '**VERDICT:**\n> changes_requested',
+    '`VERDICT: changes_requested`', '| VERDICT: | changes_requested |', '```\nVERDICT: changes_requested\n```', '```\nVERDICT: changes_requested', 'So my final verdict: changes_requested.',
+    'VERDICT (round 2): changes_requested', 'VERDICT changes_requested', 'VERDICT: approve | changes_requested', 'VERDICT: approve, but fix a.mjs:3 first', 'VERDICT: not approved',
+    'VERDICT: approve?', 'VERDICT: maybe', 'VERDICT:\nsee below', 'VERDICT:\n[ ] approve\n[x] changes_requested', 'VERDICT: ~~approve~~', 'VER\u200bDICT: changes_requested', 'VERDICT： changes_requested'];
+  for (const line of against) for (const nl of ['\n', '\r\n']) for (const far of ['', `${'word '.repeat(12000)}\n`]) {
+    for (const [where, message] of Object.entries({ before: `${line}\n${far}\n${REPORT}`, findings: `VERDICT: approve\nFINDINGS: it says\n${line}\n${far}EVIDENCE: 3/3`,
+      evidence: `${REPORT}\n${far}${line}\nend`, end: `${REPORT}\n${far}\n${line}` })) {
+      assert.ok(!approved(message.replaceAll('\n', nl)), `${JSON.stringify(line)} ${where} ${JSON.stringify(nl)}`);
+    }
+  }
+  // Plain approvals stay approvals, also said twice, under a heading or in a fence.
+  for (const message of [REPORT.replace('approve', 'Approve.'), REPORT.replace('approve', '**approved**'), REPORT.replace('approve', '\napprove'), `Here is my verdict:\n\n${REPORT}`,
+    `## Verdict\n\n${REPORT}`, `${REPORT}\n> VERDICT: approve`, `\`\`\`\n${REPORT}\n\`\`\``, `Log:\n\`\`\`\nnever closed\n\n${REPORT}`, REPORT.replaceAll('\n', '\r\n'),
+    `${REPORT}\nVERDICT_MISMATCH: seen, NO_VERDICT: seen, verdicts are read`]) assert.ok(approved(message), JSON.stringify(message));
+  // Without a plain VERDICT line there is no review at all, and the text is kept.
+  assert.deepEqual(parseReport('**VERDICT:** approve\nfine', 'review'), { kind: 'unreported', outcome: '**VERDICT:** approve\nfine' });
+});
+
+test('generated: no text of a message disappears, and one bad verdict is never an approval (#149 r4)', () => {
+  const drafts = ['', 'P1 notes\n', 'VERDICT: approve\nP1 oops\n\n', 'VERDICT: changes_requested\nFINDINGS: P1\nEVIDENCE: P2\n\n', 'OUTCOME: P1\nEVIDENCE: P2\n\n', 'EVIDENCE: P1\n', 'BLOCKED: P1?\n\n'];
+  const quotes = ['', '\nFINDINGS: P3\nP4', '\nEVIDENCE: P3\nP4', '\nVERDICT: approve\nFINDINGS: P3\nEVIDENCE: P4', '\nOUTCOME: P3\nBLOCKED: P4', '\n> FINDINGS: P3\n**EVIDENCE:** P4', '\n**Verdict:**\nrejected P3', '\nCHOICES: P3 | P4'];
+  const fences = [q => q, q => q && `\n\`\`\`${q}\n\`\`\`\nP5`, q => `\n~~~js${q}\nP5`], orders = [['V', 'F', 'E'], ['V', 'E', 'F'], ['F', 'E', 'V'], ['V', 'F'], ['O', 'E'], ['E', 'O']];
+  const ends = ['', '\nP9', '\n\nBLOCKED: P9?', '\n```'], pads = [0, 9000, 45000];
+  let checked = 0, approvals = 0;
+  for (const draft of drafts) for (const quote of quotes) for (const fence of fences) for (const order of orders) for (const end of ends) for (const place of ['F', 'E']) {
+    const pad = pads[checked % 3], nl = ['\n', '\r\n'][checked % 2], verdict = checked % 5 ? 'approve' : 'changes_requested'; checked++;
+    const fill = pad ? ` ${'zz '.repeat(pad / 3)}` : '', put = name => name === place || (name === 'O' && place === 'F') ? fence(quote) : '';
+    const part = { V: `VERDICT: ${verdict}`, F: `FINDINGS: P6${put('F')}${fill}`, E: `EVIDENCE: P7${put('E')}`, O: `OUTCOME: P8${put('O')}${fill}` };
+    const message = (draft + order.map(name => part[name]).join('\n') + end).replaceAll('\n', nl);
+    const mode = order.includes('O') ? 'work' : 'review', got = parseReport(message, mode), name = JSON.stringify(message.replace(/(zz ){20,}/, 'zz '));
+    const kept = ['findings', 'evidence', 'outcome', 'question', 'before'].map(key => got[key] ?? '').concat(got.choices ?? []).join('\n');
+    const cut = ['findingsCut', 'evidenceCut', 'outcomeCut', 'questionCut', 'beforeCut'].reduce((sum, key) => sum + (got[key] ?? 0), 0);
+    // Letters and digits kept, plus the count of what is missing, cover the message without the headers that became fields.
+    const solid = value => value.replace(/VERDICT|FINDINGS|EVIDENCE|OUTCOME|BLOCKED|CHOICES|approve|changes_requested|[^A-Za-z0-9]/g, '').length;
+    assert.ok(solid(kept) + cut >= solid(message), `lost text in ${name}`);
+    assert.ok(kept.length + cut <= message.length + 8, `counted too much in ${name}`);
+    if (!cut) for (const [mark] of message.matchAll(/P\d/g)) assert.ok(kept.includes(mark), `${mark} lost in ${name}`);
+    if (got.verdict === 'approve') { approvals++; assert.doesNotMatch(message, /changes_requested|rejected/, name); }
+    if (end.includes('BLOCKED') && !(quote && fence(quote).startsWith('\n~~~'))) assert.equal(got.kind, 'blocked', `question missed in ${name}`);
+  }
+  assert.ok(checked > 5000 && approvals > 100, `${checked} checked, ${approvals} approvals`);
+});
+
+test('quoted headers, fences, order and drafts: which text goes in which field (#149 r4)', () => {
+  const is = (message, want, mode = 'review') => assert.deepEqual(parseReport(message, mode), want, JSON.stringify(message).slice(0, 200));
+  const review = { kind: 'review', verdict: 'changes_requested' }, V = 'VERDICT: changes_requested\n';
+  is(`${V}FINDINGS: a\nFINDINGS: b\nc\nEVIDENCE: e\nEVIDENCE: f\ng`, { ...review, findings: 'a\nFINDINGS: b\nc', evidence: 'e\nEVIDENCE: f\ng' });
+  is(`${V}FINDINGS: a\n\`\`\`\nEVIDENCE: q\n\`\`\`\nb\nEVIDENCE: e`, { ...review, findings: 'a\n```\nEVIDENCE: q\n```\nb', evidence: 'e' });
+  is(`${V}FINDINGS: a\n\`\`\`\nopen\nEVIDENCE: ran\n\`\`\`\nout\n\`\`\``, { ...review, findings: 'a\n```\nopen', evidence: 'ran\n```\nout\n```' });
+  is(`${V}note\nFINDINGS: a`, { ...review, findings: 'a', evidence: '', before: 'VERDICT: changes_requested\nnote' });
+  is('VERDICT: approve with nits\nFINDINGS: a', { ...review, findings: 'a', evidence: '', before: 'VERDICT: approve with nits' });
+  is(`${V}FINDINGS: old\nEVIDENCE: old\n\n${V}FINDINGS: new\nEVIDENCE: new`, { ...review, findings: 'new', evidence: 'new', before: 'VERDICT: changes_requested\nFINDINGS: old\nEVIDENCE: old' });
+  is(`FINDINGS: a\nEVIDENCE: e\n${V}`, { ...review, findings: 'a', evidence: 'e' });
+  is('```\nOUTCOME: o\nEVIDENCE: e\n```', { kind: 'done', outcome: 'o', evidence: 'e\n```', before: '```' }, 'work');
+  // Far beyond the old 40000 character window, with exact counts.
+  const long = parseReport(`start\n${V}FINDINGS: ${'f'.repeat(60000)}\nEVIDENCE: ${'e'.repeat(50000)}`, 'review');
+  assert.deepEqual([long.findings.length, long.findingsCut, long.evidence.length, long.evidenceCut, long.before], [14000, 46000, 8000, 42000, 'start']);
+  const none = parseReport('w,'.repeat(3500), 'work'); assert.deepEqual([none.kind, none.outcome.length, none.outcomeCut], ['unreported', BEFORE_MAX, 1000]);
+  assert.equal(parseReport(`BLOCKED: ${'q'.repeat(2300)}`).questionCut, 300);
+  // A message full of headers is read in reasonable time.
+  const began = Date.now(); parseReport('OUTCOME: x\nEVIDENCE: y\nBLOCKED: a\nEVIDENCE: q\n'.repeat(10000), 'work'); assert.ok(Date.now() - began < 5000);
+});
+
+test('a real BLOCKED question wins over the report, a quoted one does not (#149 r4)', () => {
+  const kind = (message, mode) => parseReport(message, mode).kind, work = 'OUTCOME: did it\nEVIDENCE: 3/3', asked = 'BLOCKED: May I deploy?\nCHOICES: yes | no';
+  for (const [report, mode] of [[work, 'work'], [REPORT, 'review']]) {
+    const end = parseReport(`${report}\n${asked}`, mode);
+    assert.deepEqual([end.kind, end.question, end.choices, end.before], ['blocked', 'May I deploy?', ['yes', 'no'], report]);
+    assert.equal(kind(`${report}\n\n${asked}`, mode), 'blocked');
+    assert.equal(kind(`${report}\n\`\`\`\nlog\n\`\`\`\n${asked}`, mode), 'blocked');
+    assert.equal(kind(`${report}\n\`\`\`\nnever closed\n${asked}`, mode), 'blocked');
+    assert.equal(kind(`${report}\nOUTCOME: quoted\n\n${asked}`, mode), 'blocked');
+    assert.notEqual(kind(`${report}\n\`\`\`\n${asked}\n\`\`\``, mode), 'blocked');
+    assert.notEqual(kind(`${report}\n> ${asked}`, mode), 'blocked');
+    assert.notEqual(kind(`${report}\nOUTCOME: quoted\nBLOCKED: quoted?`, mode), 'blocked');
+    assert.notEqual(kind(`${report}\nBLOCKED: quoted?\nOUTCOME: quoted`, mode), 'blocked');
+    assert.notEqual(kind(`${asked}\n\n${report}`, mode), 'blocked');
+  }
+  assert.notEqual(kind('VERDICT: approve\nFINDINGS: it printed\nBLOCKED: q?\nEVIDENCE: e', 'review'), 'blocked');
+  assert.equal(kind('OUTCOME: half\nBLOCKED: q?\nEVIDENCE: e', 'work'), 'blocked');
+  assert.deepEqual(parseReport('BLOCKED: q?\nEVIDENCE: tried a', 'work'), { kind: 'blocked', question: 'q?', before: 'EVIDENCE: tried a' });
+});
+
+test('a review without a verdict and a cut question say so on the Board (#149 r4)', async () => {
+  const post = async (state, result) => {
+    const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, status: 'review', version: 1 } } });
+    const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' });
+    const run = { id: 'r9', agent: 'rev', ticketId: 'T', branch: 'b', reviewBranch: 'b', repo: 'demo', turns: 1, provider: 'p', modelAlias: 'm', mode: 'review' };
+    await reporter.beginReview(run);
+    Object.assign(run, { state, result, error: 'The reviewer ended without a VERDICT.', cleanup: { unitGone: true, worktreeRemoved: true } }); await reporter.finish(run);
+    return client.calls.filter(([name]) => name === 'post_message').at(-1)[1].body;
+  };
+  const secret = 'ghp_' + 'A1b2C3d4'.repeat(5);
+  const none = await post('failed', parseReport(`${'n '.repeat(4000)}\ntoken = ${secret}\n**VERDICT:** changes_requested\nBlocker: a.mjs:1`, 'review'));
+  assert.match(none, /Its last words:[\s\S]*Blocker: a\.mjs:1\n\[\d+ more characters of its last words are missing/); assert.ok(!none.includes(secret));
+  assert.match(await post('blocked', parseReport(`notes\nBLOCKED: ${'q'.repeat(2100)}`, 'review')), /\[100 more characters of the question are missing[\s\S]*before its report:\nnotes/);
+  const prompt = agentPrompt({ agent: 'a', mode: 'review', repo: 'r', base: 'main', reviewBranch: 'b' }, { number: 1, title: 'T' });
+  assert.match(prompt, /verdict word\. It stands alone on its line/);
+});

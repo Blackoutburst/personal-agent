@@ -105,27 +105,33 @@ function readVerdicts(message) {
   return found;
 }
 
-// The headers: a name in capitals at the start of a line, with its colon. fence: where the code fence around it opens, or -1.
-// A fence that is never closed is not a fence.
-function readHeaders(message) {
-  const fences = []; let open = null;
-  for (const line of message.matchAll(/^[ \t]*(`{3,}|~{3,})(.*)$/gm)) {
+// Which offsets of a text are inside a code fence; ask in rising order. A fence that is never closed is not a fence.
+function fenceReader(value) {
+  const fences = []; let open = null, next = 0;
+  for (const line of value.matchAll(/^[ \t]*(`{3,}|~{3,})(.*)$/gm)) {
     if (!open) open = { at: line.index, mark: line[1] };
     else if (line[1][0] === open.mark[0] && line[1].length >= open.mark.length && !line[2].trim()) { fences.push([open.at, line.index]); open = null; }
   }
+  return at => { while (fences[next]?.[1] < at) next++; return fences[next]?.[0] < at; };
+}
+// The headers: a name in capitals at the start of a line, with its colon.
+function readHeaders(message) {
+  const inFence = fenceReader(message);
   return [...message.matchAll(/^(OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):/gm)].map(match => ({ name: match[1], at: match.index,
-    text: match.index + match[0].length, fence: fences.find(([from, to]) => from < match.index && match.index < to)?.[0] ?? -1 }));
+    text: match.index + match[0].length, fenced: inFence(match.index) }));
 }
 
 // The one header per name that starts a field; every other header is text. In order of position, or null without a report.
 function chooseHeaders(headers, head, fields) {
-  const unfenced = list => list.some(h => h.fence < 0) ? list.filter(h => h.fence < 0) : list;
+  const unfenced = list => list.some(h => !h.fenced) ? list.filter(h => !h.fenced) : list;
   const named = name => headers.filter(h => h.name === name), heads = unfenced(named(head));
   if (!heads.length) return null;
   // The last report counts: a new one starts at a head that comes after an EVIDENCE and has its own first field.
-  let start = heads[0];
-  for (const next of heads) {
-    if (named('EVIDENCE').some(h => h.at > start.at && h.at < next.at) && named(fields[0]).some(h => h.at > next.at)) start = next;
+  const starts = new Set(heads), lastField = named(fields[0]).at(-1)?.at ?? -1;
+  let start = heads[0], finished = false;
+  for (const h of headers) {
+    if (h.at > start.at && h.name === 'EVIDENCE') finished = true;
+    else if (finished && starts.has(h) && h.at < lastField) { start = h; finished = false; }
   }
   const from = start === heads[0] ? 0 : start.at;
   const chosen = fields.map(name => {
@@ -138,19 +144,28 @@ function chooseHeaders(headers, head, fields) {
   return chosen.sort((a, b) => a.at - b.at);
 }
 
-// The first real BLOCKED question: not above the report and not a quote. Quotes are a line in a fence opened inside the report, and in
-// FINDINGS or EVIDENCE a line with another header after it, or under another quoted header with no empty line between. In doubt it is
-// a question. It runs to the next header of another name.
+// The first real BLOCKED question: not above the report and not a quote. Quotes are a line in a fence inside one field, and in FINDINGS
+// or EVIDENCE a line with another header after it, or under another quoted header with no empty line between. In doubt it is a
+// question. It runs to the next header of another name.
 function readBlocked(message, headers, chosen) {
-  for (const block of headers.filter(h => h.name === 'BLOCKED')) {
-    const from = chosen ? chosen[0].at : block.at, later = headers.find(h => h.at > block.at && h.name !== 'BLOCKED' && h.fence <= from);
-    const section = chosen?.findLast(h => h.at < block.at);
-    if (chosen && (!section || block.fence > from)) continue;
-    if (['FINDINGS', 'EVIDENCE'].includes(section?.name)) {
-      const quote = headers.findLast(h => h.at < block.at && h.at > section.at);
-      if (later || (quote && !/^[ \t]*$/m.test(message.slice(quote.at, block.at).trim()))) continue;
+  let section = null, inFence = () => false, quoting = false, last = 0;
+  const open = []; // headers outside fences (read inside each field on its own), with the field they stand in
+  for (const h of headers) {
+    const at = chosen ? chosen.indexOf(h) : -1;
+    if (at >= 0) { section = h; inFence = fenceReader(message.slice(h.at, chosen[at + 1]?.at)); quoting = false; }
+    else {
+      if (/(?:\r\n|[\n\r])[ \t]*(?:\r\n|[\n\r])/.test(message.slice(last, h.at))) quoting = false;
     }
-    const end = later?.at ?? message.length, asked = message.slice(block.text, end).trim();
+    if (at >= 0 || !section || !inFence(h.at - section.at)) open.push({ ...h, section, quoted: quoting });
+    if (at < 0) quoting = true;
+    last = h.at;
+  }
+  let later = null;
+  for (const h of open.toReversed()) { if (h.name === 'BLOCKED') h.later = later; else later = h; }
+  for (const block of open) {
+    if (block.name !== 'BLOCKED' || (chosen && !block.section)) continue;
+    if (['FINDINGS', 'EVIDENCE'].includes(block.section?.name) && (block.later || block.quoted)) continue;
+    const end = block.later?.at ?? message.length, asked = message.slice(block.text, end).trim();
     if (asked) return { asked, outside: [message.slice(0, block.at), message.slice(end)] };
   }
   return null;
