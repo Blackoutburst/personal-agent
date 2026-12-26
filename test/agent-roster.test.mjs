@@ -258,7 +258,7 @@ test('Board reporter: the text before the report is posted, and a cut is said (#
   assert.match(body, /Blocker 1: a\.mjs:1 is wrong\.\nBlocker 2: b\.mjs:2 is wrong\./);
   assert.doesNotMatch(body, /were cut/);
   const cut = await post(parseReport(`${'word '.repeat(3000)}\nVERDICT: approve\nFINDINGS: f\nEVIDENCE: e`));
-  assert.match(cut, /\d+ characters at its start were cut/);
+  assert.match(cut, /\d+ characters of it were cut/);
   assert.doesNotMatch(await post(parseReport('VERDICT: approve\nFINDINGS: f\nEVIDENCE: e')), /before its report/);
 });
 
