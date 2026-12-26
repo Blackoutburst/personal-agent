@@ -762,6 +762,13 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   };
 }
 
+// SIGINT / SIGTERM: one orderly close. Called by the service below and by the real-process shutdown tests (#150).
+export function stopOnSignals(app, proc = process) {
+  let stopping = false;
+  const stop = () => { if (stopping) return; stopping = true; app.close(); };
+  proc.once('SIGINT', stop); proc.once('SIGTERM', stop);
+}
+
 // Compare real paths: the service starts it through the ~/personal-agent/current link.
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href) {
   try {
@@ -778,8 +785,6 @@ if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === pat
         owners: String(process.env.COMPANION_AGENT_RUNNER_OWNERS ?? '').split(',').map(label => label.trim()).filter(Boolean) } : {},
       conversationOptions: { gatherMs: Number(process.env.COMPANION_GATHER_MS ?? 3500), texting: process.env.COMPANION_TEXTING !== 'off' } });
     console.log(`Personal Agent local bootstrap: ${app.url} (${process.env.COMPANION_MODE || 'unavailable'})`);
-    let stopping = false;
-    const stop = async () => { if (stopping) return; stopping = true; await app.close(); };
-    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+    stopOnSignals(app);
   } catch (error) { console.error(`Bootstrap refused: ${error.message}`); process.exitCode = 1; }
 }
