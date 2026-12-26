@@ -122,10 +122,15 @@ the run fails with `POLICY`, whatever the agent reported.
    sentence. The word alone on its line, or directly followed by a refusal, counts too. If nothing follows it, the next line with text
    is its value. Everything else, also `approve with nits` and `approve | changes_requested`, makes the review `changes_requested`.
    Without any plain `VERDICT:` line that names a verdict, the run fails with `NO_VERDICT`. A coder's report has no verdict.
-5. **Questions.** A `BLOCKED:` line in or after the report wins over the report. It is only a quote when it stands in a fence that
-   opens and closes inside one field, or in FINDINGS or EVIDENCE with another header after it or under another quoted header with no empty line
-   between. Above the report it is overtaken. In doubt it is asked.
+5. **Questions.** A `BLOCKED:` line with text, in or after the report, wins over the report. A question at the end of the message is always
+   asked. It is only a quote when it stands in a fence that opens and closes inside one field, with more text after that fence; or, outside
+   a fence, in FINDINGS or EVIDENCE with another header outside a fence after it. If a fence of that field is never closed, it is unclear
+   what is fenced, and nothing in it counts as fenced. Above the report a question is overtaken. In doubt it is asked.
 6. **Nothing disappears.** All text outside the fields goes in `before`, without its secrets. If a question wins, that includes the report.
+7. **Very long messages.** Of a message over 200000 characters, the first and the last 100000 are read (up to 2000 more, to start at a
+   whole line). It is never an approval, and nothing in it counts as fenced for rule 5, so a question at its end is asked. `unread` is the
+   number of characters not read; the other counts do not include it, and the Board post names it. `before` leaves out the 10000 characters
+   on each side of the unread part (counted in `beforeCut`), because a secret cut in two there would not be recognized.
 
 | Kept in the result | Limit (characters) | Missing characters |
 | --- | --- | --- |
@@ -133,7 +138,7 @@ the run fails with `POLICY`, whatever the agent reported.
 | `evidence` | 8000 | `evidenceCut` |
 | `outcome` | 8000 (6000, the end, if there was no block) | `outcomeCut` |
 | `question` | 2000 | `questionCut` |
-| `before` | 6000 (the end) | `beforeCut` |
+| `before` | 6000 (the start and the end, the count between them) | `beforeCut` |
 
 A count is only there when something was cut, so older saved results still post. Secrets are removed from `before` and from the last words
 of a run without a block, before the cut (their counts are of the text without secrets); the fields of a report are not redacted here.

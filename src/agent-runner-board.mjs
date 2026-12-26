@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { shorten, escalationQuestion, escalationSummary, legacyEscalationQuestion, HARD_LIMIT_CHOICES } from './escalation.mjs';
 import { COMPANION_UNIT as COMPANION } from './server-deploy.mjs';
+import { shortenBefore } from './agent-runner.mjs';
 // The runner's Board side (#72, docs/AGENT-RUNNER.md). The runner has its own Board worker identity, paired once by
 // the owner, with the credential kept inside its connect.py bridge (never read here). Sub-agents in the sandbox have
 // no Board access, so this reporter does the Board work for them:
@@ -54,18 +55,20 @@ const CLOSED = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'withdra
 const choicesRefused = error => /choice/i.test(String(error?.message ?? '')) || /^(INVALID|INVALID_ARGUMENT|INVALID_CHOICES|VALIDATION|VALIDATION_ERROR)$/.test(String(error?.code ?? ''));
 
 // The text the agent wrote above its report block (#149), and a line saying so when it was cut: by the runner (too long)
-// or here (no room left in the post). room: how many characters the whole note may take; the end of the text is kept.
+// or here (no room left in the post). room: how many characters the whole note may take; its start and its end are kept.
 function beforeNote(result, room = Infinity) {
   if (!result.before) return '';
-  const head = cut => `Text the agent wrote before its report${cut ? ` (${cut} characters at its start were cut: it was too long or the post had no room)` : ''}:\n`;
+  const head = cut => `Text the agent wrote before its report${cut ? ` (${cut} characters of it were cut: it was too long or the post had no room)` : ''}:\n`;
   const first = result.beforeCut ?? 0;
   const fits = head(first).length + result.before.length;
   if (fits <= room) return head(first) + result.before;
-  const left = room - head(first + result.before.length).length - 40; // 40: room for the cut count to grow
+  const left = room - head(first + result.before.length).length;
   if (left < 200) return `Text the agent wrote before its report: ${first + result.before.length} characters did not fit in this post and were cut.`;
-  const keep = result.before.slice(-left);
-  return head(first + result.before.length - keep.length) + keep;
+  const kept = shortenBefore(result.before, first, left);
+  return head(kept.cut) + kept.text;
 }
+// A message over the runner's read limit: said in every post about it.
+const unreadNote = result => result?.unread ? `The agent's message was too long to read in full: ${result.unread} characters in its middle were not read.` : '';
 const POST_MAX = 19000;
 const NOTE_ROOM = 220; // what a cut note and its separator may take: kept free for every part that comes after
 const gone = (what, n) => `\n[${n} more characters of ${what} are missing: it was too long to keep in full]`;
@@ -82,6 +85,7 @@ function limitedPart(head, text, cut, room, what) {
 // given (findings, evidence), then the text before the report takes what is left. Nothing is cut without a note saying how much.
 function composePost(result, fixed, limited, runner) {
   const hasBefore = Boolean(result.before);
+  fixed = [...fixed, unreadNote(result)].filter(Boolean);
   let remaining = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
   const out = [];
   limited.forEach(([head, text, cut, what], i) => {
@@ -92,10 +96,10 @@ function composePost(result, fixed, limited, runner) {
   return [...fixed, ...out, beforeNote(result, remaining), runner].filter(Boolean).join('\n\n');
 }
 // A blocked run's kept text goes in the post after the question (the question itself is in the Needs-you).
-const blockedBefore = result => [result.questionCut ? gone('the question', result.questionCut) : '', beforeNote(result, 7000)].filter(Boolean).map(part => `\n\n${part.trim()}`).join('');
+const blockedBefore = result => [result.questionCut ? gone('the question', result.questionCut) : '', unreadNote(result), beforeNote(result, 7000)].filter(Boolean).map(part => `\n\n${part.trim()}`).join('');
 // What a reviewer without a verdict wrote: nothing else on the Board would show it.
 const lastWords = result => result?.kind === 'unreported' && result.outcome
-  ? `\n\nIts last words: ${result.outcome}${result.outcomeCut ? gone('its last words', result.outcomeCut) : ''}` : '';
+  ? `\n\nIts last words: ${result.outcome}${result.outcomeCut ? gone('its last words', result.outcomeCut) : ''}${result.unread ? `\n${unreadNote(result)}` : ''}` : '';
 
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();

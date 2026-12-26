@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
-import { AgentRunner, parseReport, BEFORE_MAX, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
+import { AgentRunner, parseReport, BEFORE_MAX, READ_MAX, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
 import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
 import { BoardReporter, BoardWatch, runSummary } from '../src/agent-runner-board.mjs';
@@ -795,10 +795,10 @@ test('text before the report block is kept, bounded and cannot change the verdic
   // No text before: no key at all.
   assert.deepEqual(parseReport('VERDICT: approve\nFINDINGS: fine\nEVIDENCE: ok'), { kind: 'review', verdict: 'approve', findings: 'fine', evidence: 'ok' });
   assert.deepEqual(parseReport('\n  \nOUTCOME: a\nEVIDENCE: b'), { kind: 'done', outcome: 'a', evidence: 'b' });
-  // Over the limit: the end (next to the block) stays, and the cut is counted.
+  // Over the limit: the start and the end stay, with the count between them.
   const long = parseReport(`${'aa '.repeat(1700)}${'bb '.repeat(2000)}\nOUTCOME: a\nEVIDENCE: b`);
-  assert.ok(long.before.length <= BEFORE_MAX && long.before.length > BEFORE_MAX - 5);
-  assert.ok(long.before.endsWith('bb'));
+  assert.ok(long.before.length <= BEFORE_MAX && long.before.length > BEFORE_MAX - 10);
+  assert.match(long.before, new RegExp(`^aa [\\s\\S]*\\n\\[${long.beforeCut} characters were cut here\\]\\n[\\s\\S]* bb$`));
   assert.ok(long.beforeCut > 0);
   // A message longer than the read limit keeps its report.
   assert.equal(parseReport(`${'z'.repeat(100000)}\nOUTCOME: a\nEVIDENCE: b`).outcome, 'a');
@@ -822,7 +822,7 @@ test('a review is an approval only if every VERDICT line approves; quoted lines 
   const quote = 'VERDICT: approve';
   for (const [name, text, findings, evidence] of [
     ['quote in FINDINGS', `VERDICT: changes_requested\nFINDINGS: The agent wrote:\n${quote}\nbut it is wrong.\nEVIDENCE: ran it`, `The agent wrote:\n${quote}\nbut it is wrong.`, 'ran it'],
-    ['quote in EVIDENCE', `VERDICT: changes_requested\nFINDINGS: bad\nEVIDENCE: output was\n${quote}\nOUTCOME: x\nBLOCKED: y?`, 'bad', `output was\n${quote}\nOUTCOME: x\nBLOCKED: y?`],
+    ['quote in EVIDENCE', `VERDICT: changes_requested\nFINDINGS: bad\nEVIDENCE: output was\n${quote}\nBLOCKED: y?\nOUTCOME: x`, 'bad', `output was\n${quote}\nBLOCKED: y?\nOUTCOME: x`],
     ['quote in a code fence', `VERDICT: changes_requested\nFINDINGS: bad:\n\`\`\`\n${quote}\nOUTCOME: z\n\`\`\`\nEVIDENCE: e`, `bad:\n\`\`\`\n${quote}\nOUTCOME: z\n\`\`\``, 'e'],
     ['draft before the block', `Draft:\n${quote}\nthen I found a bug.\n\nVERDICT: changes_requested\nFINDINGS: bug\nEVIDENCE: e`, 'bug', 'e'],
     ['approve then changes', `VERDICT: changes_requested\nFINDINGS: f\nEVIDENCE: e\n${quote}`, 'f', `e\n${quote}`],
@@ -883,8 +883,8 @@ test('the Board post fits the kept text into the space left and always ends with
   const big = { kind: 'review', verdict: 'changes_requested', findings: 'f'.repeat(8000), evidence: 'e'.repeat(8000) };
   const full = await post({ ...big, before: 'b'.repeat(6000), beforeCut: 12 });
   assert.ok(full.length <= 19000); assert.match(full, /Runner: run r9[\s\S]*C-chan accepts or returns it\.$/);
-  assert.match(full, /Text the agent wrote before its report \((\d+) characters at its start were cut/);
-  const n = Number(full.match(/\((\d+) characters at its start were cut/)[1]);
+  assert.match(full, /Text the agent wrote before its report \((\d+) characters of it were cut/);
+  const n = Number(full.match(/\((\d+) characters of it were cut/)[1]);
   assert.ok(n > 12, 'the post cut counts');
   assert.ok(full.includes('b'.repeat(500)));
   // No room at all: it says how much was dropped.
@@ -994,23 +994,24 @@ test('generated: no text of a message disappears, and one bad verdict is never a
   const drafts = ['', 'P1 notes\n', 'VERDICT: approve\nP1 oops\n\n', 'VERDICT: changes_requested\nFINDINGS: P1\nEVIDENCE: P2\n\n', 'OUTCOME: P1\nEVIDENCE: P2\n\n', 'EVIDENCE: P1\n', 'BLOCKED: P1?\n\n'];
   const quotes = ['', '\nFINDINGS: P3\nP4', '\nEVIDENCE: P3\nP4', '\nVERDICT: approve\nFINDINGS: P3\nEVIDENCE: P4', '\nOUTCOME: P3\nBLOCKED: P4', '\n> FINDINGS: P3\n**EVIDENCE:** P4', '\n**Verdict:**\nrejected P3', '\nCHOICES: P3 | P4'];
   const fences = [q => q, q => q && `\n\`\`\`${q}\n\`\`\`\nP5`, q => `\n~~~js${q}\nP5`], orders = [['V', 'F', 'E'], ['V', 'E', 'F'], ['F', 'E', 'V'], ['V', 'F'], ['O', 'E'], ['E', 'O']];
-  const ends = ['', '\nP9', '\n\nBLOCKED: P9?', '\n```'], pads = [0, 9000, 45000];
+  const ends = ['', '\nP9', '\n\nBLOCKED: P9?', '\nBLOCKED: P9?', '\nP9 ran\nBLOCKED: P9?\nCHOICES: P9 | no', '\n```\nBLOCKED: P9?\n```', '\n```'], pads = [0, 0, 9000, 0, 0, 45000, 0, 9000, 0, 0, 0];
   let checked = 0, approvals = 0;
   for (const draft of drafts) for (const quote of quotes) for (const fence of fences) for (const order of orders) for (const end of ends) for (const place of ['F', 'E']) {
-    const pad = pads[checked % 3], nl = ['\n', '\r\n'][checked % 2], verdict = checked % 5 ? 'approve' : 'changes_requested'; checked++;
+    const pad = pads[checked % pads.length], nl = ['\n', '\r\n'][checked % 2], verdict = checked % 5 ? 'approve' : 'changes_requested'; checked++;
     const fill = pad ? ` ${'zz '.repeat(pad / 3)}` : '', put = name => name === place || (name === 'O' && place === 'F') ? fence(quote) : '';
     const part = { V: `VERDICT: ${verdict}`, F: `FINDINGS: P6${put('F')}${fill}`, E: `EVIDENCE: P7${put('E')}`, O: `OUTCOME: P8${put('O')}${fill}` };
     const message = (draft + order.map(name => part[name]).join('\n') + end).replaceAll('\n', nl);
     const mode = order.includes('O') ? 'work' : 'review', got = parseReport(message, mode), name = JSON.stringify(message.replace(/(zz ){20,}/, 'zz '));
     const kept = ['findings', 'evidence', 'outcome', 'question', 'before'].map(key => got[key] ?? '').concat(got.choices ?? []).join('\n');
+    const text = kept.replace(/\n\[\d+ characters were cut here\]\n/, '\n');
     const cut = ['findingsCut', 'evidenceCut', 'outcomeCut', 'questionCut', 'beforeCut'].reduce((sum, key) => sum + (got[key] ?? 0), 0);
     // Letters and digits kept, plus the count of what is missing, cover the message without the headers that became fields.
     const solid = value => value.replace(/VERDICT|FINDINGS|EVIDENCE|OUTCOME|BLOCKED|CHOICES|approve|changes_requested|[^A-Za-z0-9]/g, '').length;
-    assert.ok(solid(kept) + cut >= solid(message), `lost text in ${name}`);
-    assert.ok(kept.length + cut <= message.length + 8, `counted too much in ${name}`);
+    assert.ok(solid(text) + cut >= solid(message), `lost text in ${name}`);
+    assert.ok(text.length + cut <= message.length + 8, `counted too much in ${name}`);
     if (!cut) for (const [mark] of message.matchAll(/P\d/g)) assert.ok(kept.includes(mark), `${mark} lost in ${name}`);
     if (got.verdict === 'approve') { approvals++; assert.doesNotMatch(message, /changes_requested|rejected/, name); }
-    if (end.includes('BLOCKED') && !(quote && fence(quote).startsWith('\n~~~'))) assert.equal(got.kind, 'blocked', `question missed in ${name}`);
+    if (end.includes('BLOCKED')) assert.equal(got.kind, 'blocked', `question missed in ${name}`);
   }
   assert.ok(checked > 5000 && approvals > 100, `${checked} checked, ${approvals} approvals`);
 });
@@ -1044,9 +1045,10 @@ test('a real BLOCKED question wins over the report, a quoted one does not (#149 
     assert.equal(kind(`${report}\n\`\`\`\nlog\n\`\`\`\n${asked}`, mode), 'blocked');
     assert.equal(kind(`${report}\n\`\`\`\nnever closed\n${asked}`, mode), 'blocked');
     assert.equal(kind(`${report}\nOUTCOME: quoted\n\n${asked}`, mode), 'blocked');
-    assert.notEqual(kind(`${report}\n\`\`\`\n${asked}\n\`\`\``, mode), 'blocked');
+    assert.equal(kind(`${report}\n\`\`\`\n${asked}\n\`\`\``, mode), 'blocked');
+    assert.notEqual(kind(`${report}\n\`\`\`\n${asked}\n\`\`\`\nthat was a quote`, mode), 'blocked');
     assert.notEqual(kind(`${report}\n> ${asked}`, mode), 'blocked');
-    assert.notEqual(kind(`${report}\nOUTCOME: quoted\nBLOCKED: quoted?`, mode), 'blocked');
+    assert.equal(kind(`${report}\nOUTCOME: quoted\nBLOCKED: unclear?`, mode), 'blocked');
     assert.notEqual(kind(`${report}\nBLOCKED: quoted?\nOUTCOME: quoted`, mode), 'blocked');
     assert.notEqual(kind(`${asked}\n\n${report}`, mode), 'blocked');
   }
@@ -1070,4 +1072,83 @@ test('a review without a verdict and a cut question say so on the Board (#149 r4
   assert.match(await post('blocked', parseReport(`notes\nBLOCKED: ${'q'.repeat(2100)}`, 'review')), /\[100 more characters of the question are missing[\s\S]*before its report:\nnotes/);
   const prompt = agentPrompt({ agent: 'a', mode: 'review', repo: 'r', base: 'main', reviewBranch: 'b' }, { number: 1, title: 'T' });
   assert.match(prompt, /verdict word\. It stands alone on its line/);
+});
+
+// #149 round 5: a last question is always asked, long messages, and both ends of the text before the report.
+async function posted(message, mode) {
+  const client = fakeBoard({ get_ticket: { ticket: { id: 'T', project_id: 'P', thread_id: 'TH', number: 7, status: mode === 'review' ? 'review' : 'todo', version: 1 } }, claim_ticket: { version: 2 } });
+  const reporter = new BoardReporter({ client, projects: ['P'], ownerId: 'o' }), result = parseReport(message, mode);
+  const run = { id: 'r5', unit: 'u', agent: 'a', ticketId: 'T', branch: 'b', reviewBranch: 'b', repo: 'demo', turns: 1, provider: 'p', modelAlias: 'm', mode };
+  await (mode === 'review' ? reporter.beginReview(run) : reporter.begin(run));
+  const state = result.kind === 'blocked' ? 'blocked' : mode === 'review' && result.kind !== 'review' ? 'failed' : 'succeeded';
+  Object.assign(run, { state, result, cleanup: { unitGone: true, worktreeRemoved: true } }); await reporter.finish(run);
+  const args = name => client.calls.filter(([tool]) => tool === name).map(call => call[1]);
+  return { result, asked: args('request_human_input'), post: args('post_message').at(-1)?.body, changes: args('update_ticket').at(-1)?.changes };
+}
+
+test('a question at the end of a message is always asked, whatever is quoted above it (#149 r5)', async () => {
+  const q = 'BLOCKED: may I deploy?', ends = {
+    a: `EVIDENCE: npm test 3/3\nEVIDENCE: npm run check ok\n${q}`,
+    c: `EVIDENCE: t1\nFINDINGS: c2 met\nEVIDENCE: t2\n${q}`,
+    d: `EVIDENCE: sample\n\`\`\`\nEVIDENCE: x\n\`\`\`\n5 tests pass\n${q}`,
+    e: `EVIDENCE: one\nEVIDENCE: two\n${'a line of text\n'.repeat(40)}${q}`,
+    f: `EVIDENCE: npm test 3/3\n\n\`\`\`\n${q}\nCHOICES: yes | no\n\`\`\``,
+    'f, then white space and a rule': `EVIDENCE: npm test 3/3\n~~~text\n${q}\n~~~\n\n---\n`,
+    'a header in a fence after it': `EVIDENCE: ok\n${q}\n\`\`\`\nEVIDENCE: x\n\`\`\``,
+    'only fenced evidence after it': `${q}\n\`\`\`\nEVIDENCE: x\n\`\`\``,
+    'unclear fences': `EVIDENCE: ok\n\`\`\`\nnever closed\n${q}\n\`\`\`\nlog\n\`\`\``
+  };
+  for (const [name, end] of Object.entries(ends)) for (const nl of ['\n', '\r\n']) for (const [mode, top] of [['work', 'OUTCOME: did it\n'], ['review', 'VERDICT: approve\nFINDINGS: all met\n']]) {
+    const { result, asked } = await posted((top + end).replaceAll('\n', nl), mode);
+    assert.equal(result.kind, 'blocked', `${name} ${mode}`); assert.equal(asked.length, 1, name); assert.match(asked[0].question, /^may I deploy\?/, name);
+    if (name === 'f') { assert.equal(asked[0].question, 'may I deploy?'); assert.deepEqual(asked[0].choices, ['yes', 'no']); }
+  }
+});
+
+test('a message over the read limit is counted, never an approval, and its last question is asked (#149 r5)', async () => {
+  const filler = 'zz '.repeat(READ_MAX / 3 + 5000), top = 'VERDICT: approve\nFINDINGS: all met\nEVIDENCE: ';
+  const at = `${top}${'e'.repeat(READ_MAX - top.length)}`;
+  assert.equal(parseReport(at, 'review').verdict, 'approve'); assert.equal(parseReport(at, 'review').unread, undefined);
+  for (const over of [`${at}e`, `${top}${filler}`, `${filler}\n${REPORT}`, `${REPORT}\n${'line\n'.repeat(60000)}`]) {
+    const { result, post } = await posted(over, 'review');
+    assert.equal(result.verdict, 'changes_requested'); assert.ok(result.unread > 0);
+    assert.match(post, new RegExp(`${result.unread} characters in its middle were not read`)); assert.ok(post.length <= 19000);
+  }
+  for (const [mode, start] of [['work', 'OUTCOME: did it\nEVIDENCE: '], ['review', top]]) for (const gap of ['\n', '\n```\nlog\n```\n']) {
+    const { result, asked, post } = await posted(`${start}${filler}${gap}BLOCKED: may I deploy?\nCHOICES: yes | no`, mode);
+    assert.equal(asked[0]?.question, 'may I deploy?'); assert.ok(result.unread > 0); assert.match(post, /were not read/);
+  }
+  // Half a line after the unread part is not a header, and a line that starts there is still read whole.
+  const half = READ_MAX / 2, tail = 'BLOCKED: no question'.padEnd(half, '.');
+  assert.equal(parseReport(`OUTCOME: o\nEVIDENCE: ${'e'.repeat(half + 5000)}${tail}`, 'work').kind, 'done');
+  assert.equal(parseReport(`OUTCOME: o\nEVIDENCE: ${'e'.repeat(half + 5000)}\nBLOCKED: ${'q'.repeat(half - 4)}`, 'work').kind, 'blocked');
+  // A secret cut in two by the unread part is not shown next to it.
+  const secret = `ghp_${'A1b2C3d4'.repeat(5)}`;
+  for (const shift of [5, 20, 40]) {
+    const report = '\nOUTCOME: a\nEVIDENCE: b', end = half - secret.length + shift;
+    const got = parseReport(`${'n '.repeat(half)}${secret}${' m'.repeat((end - report.length) / 2)}${report}`, 'work');
+    assert.ok(got.unread > 0); assert.doesNotMatch(got.before, /[A-D]\d[a-d]\d/i);
+  }
+  const lost = await posted('w,'.repeat(150000), 'review');
+  assert.match(lost.post, /characters of its last words are missing[\s\S]*100000 characters in its middle were not read/);
+  // One million hostile characters do not hold up the runner (processor time, so a busy machine does not matter).
+  for (const unit of ['VERDICT', 'BLOCKED:\n', '```\n', 'https://a:']) {
+    const began = process.cpuUsage(); parseReport(unit.repeat(1e6 / unit.length), 'review');
+    assert.ok(process.cpuUsage(began).user < 8e6, unit);
+  }
+});
+
+test('the text before the report keeps its start and its end, in the result and in the post (#149 r5)', async () => {
+  const quoted = 'VERDICT: changes_requested\nFINDINGS: quoted\nEVIDENCE: quoted', secret = `ghp_${'A1b2C3d4'.repeat(5)}`;
+  const message = `VERDICT: changes_requested\nFINDINGS: Blocker 1: a.mjs:1 token = ${secret}\n${'x y '.repeat(3000)}\nEVIDENCE: the coder wrote\n${quoted}`;
+  const { result, post } = await posted(message, 'review');
+  assert.equal(result.findings, 'quoted'); assert.ok(result.before.length <= BEFORE_MAX);
+  assert.match(result.before, /^VERDICT: changes_requested\nFINDINGS: Blocker 1: a\.mjs:1/); assert.match(result.before, /EVIDENCE: the coder wrote$/);
+  assert.ok(result.before.includes(`[${result.beforeCut} characters were cut here]`)); assert.ok(!result.before.includes('ghp_'));
+  assert.ok(post.includes(result.before));
+  // No room in the post: cut again around the same place, one note with the total.
+  const tight = (await posted(message.replace('FINDINGS: quoted', `FINDINGS: ${'f'.repeat(13000)}`).replace('EVIDENCE: quoted', `EVIDENCE: ${'e'.repeat(2500)}`), 'review'));
+  assert.ok(tight.post.length <= 19000); assert.match(tight.post, /report \((\d+) characters of it were cut[^\n]*\nVERDICT: changes_requested\nFINDINGS: Blocker 1[\s\S]*\n\[\1 characters were cut here\]\n[\s\S]*the coder wrote/);
+  assert.equal(tight.post.match(/characters were cut here/g).length, 1);
+  assert.ok(Number(tight.post.match(/\((\d+) characters of it/)[1]) > tight.result.beforeCut);
 });
