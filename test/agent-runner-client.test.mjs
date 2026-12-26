@@ -94,3 +94,64 @@ test('the agent tools map to the runner request shape (#72)', async () => {
   const replies = raw.split('\n').filter(Boolean).map(line => JSON.parse(line));
   assert.equal(replies.find(reply => reply.id === 3).error.code, -32602, 'unknown launch fields are refused');
 });
+
+// #150: stop() ends the open events request and every timer; nothing is processed after it and the saved cursor stays.
+async function stoppable(t, { coalesceMs = 0, retryMs = 5000 } = {}) {
+  const open = [], answers = [];
+  const { client, seen } = await fakeRunner(t, (method, url) => {
+    if (url === '/events?after=0') return [200, { events: [], last: 5 }];
+    return new Promise(resolve => open.push(resolve)); // a long poll that the runner never answers on its own
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'agent-stop-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new BootstrapStore(dir, ROOT); t.after(() => store.close());
+  const queued = [], logs = [];
+  const make = () => new AgentEvents({ store, client, scheduler: { enqueueEvent: (id, wake) => queued.push(wake) }, companionFor: () => 'c-chan', coalesceMs, retryMs, log: line => logs.push(line) });
+  return { make, seen, open, queued, logs, store, answers };
+}
+const until = async check => { for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10)); assert.ok(check(), 'timed out'); };
+
+test('stop() ends the open events request at once; nothing is processed and the cursor stays (#150)', async t => {
+  const f = await stoppable(t), watcher = f.make();
+  watcher.start(); await until(() => f.open.length === 1);
+  assert.equal(watcher.cursor, 5);
+  const began = Date.now(); await watcher.stop();
+  assert.ok(Date.now() - began < 1000, 'the loop ended without waiting for the runner');
+  assert.equal(watcher.cursor, 5); assert.equal(f.queued.length, 0);
+  // The runner answering late (the socket is gone) changes nothing, and no new request is made.
+  for (const answer of f.open) answer([200, {}]);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(f.seen.filter(([, url]) => url.includes('&wait=')).length, 1); assert.equal(watcher.cursor, 5); assert.equal(f.logs.length, 0, 'a stop is not logged as an outage');
+});
+
+test('stop() during the retry wait and the coalescing wait ends them (#150)', async t => {
+  const down = await stoppable(t, { retryMs: 60_000 });
+  const broken = new AgentEvents({ store: down.store, client: { call: async () => { throw Object.assign(new Error('x'), { code: 'RUNNER_UNAVAILABLE' }); } },
+    scheduler: { enqueueEvent() {} }, companionFor: () => 'c-chan', retryMs: 60_000, log: line => down.logs.push(line) });
+  broken.start(); await until(() => down.logs.length === 1);
+  const began = Date.now(); await broken.stop(); assert.ok(Date.now() - began < 1000, 'the 60 s retry timer was cut short');
+
+  // An event arrived and the poller waits for more to join the same wake. The event is already kept (cursor moved, wake
+  // pending in the database), so stopping loses nothing: the next start sends it once.
+  const events = [{ seq: 6, type: 'run.ended', runId: 'r6', agent: 'a', ticketNumber: 1, state: 'succeeded', approved: true }];
+  const { client, seen } = await fakeRunner(t, (method, url) => url === '/events?after=0' ? [200, { events: [], last: 5 }] : [200, { events: events.filter(e => e.seq > Number(new URL(url, 'http://x').searchParams.get('after'))), last: 6 }]);
+  const dir = mkdtempSync(join(tmpdir(), 'agent-stop-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new BootstrapStore(dir, ROOT); t.after(() => store.close());
+  const queued = [];
+  const make = coalesceMs => new AgentEvents({ store, client, scheduler: { enqueueEvent: (id, wake) => queued.push(wake) }, companionFor: () => 'c-chan', coalesceMs });
+  const first = make(60_000); first.start(); await until(() => seen.some(([, url]) => url.includes('after=5&wait=')));
+  await new Promise(resolve => setTimeout(resolve, 100)); await first.stop();
+  assert.equal(first.cursor, 6); assert.equal(queued.length, 0, 'no wake was sent while stopping');
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM agent_wake_pending').get().n, 1, 'the event waits in the database');
+  const second = make(0); second.start(); await until(() => queued.length === 1); await new Promise(resolve => setTimeout(resolve, 100)); await second.stop();
+  assert.equal(second.cursor, 6); assert.equal(queued.length, 1, 'handled once, after the next start');
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM agent_wake_pending').get().n, 0);
+});
+
+test('AgentRunnerClient.call with an aborted signal fails at once and closes the request (#150)', async t => {
+  const f = await stoppable(t), controller = new AbortController();
+  const { client } = await fakeRunner(t, () => new Promise(() => {}));
+  const pending = client.call('GET', '/events?after=1&wait=25', null, { timeoutMs: 60_000, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { code: 'RUNNER_UNAVAILABLE' });
+  await assert.rejects(client.call('GET', '/x', null, { signal: controller.signal }), { code: 'RUNNER_UNAVAILABLE' });
+});
