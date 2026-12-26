@@ -12,6 +12,7 @@ import { dirname } from 'node:path';
 import { resolveModel, RUN_TMP } from './agent-providers.mjs';
 import { hardLimit, AGENT_HARD_LIMITS, splitBlockedChoices } from './escalation.mjs';
 import { cloneSettingFor, mergeSettingsFor } from './agent-merge.mjs';
+import { redact } from './server-actions.mjs';
 import { COMMIT } from './agent-sandbox-ops.mjs';
 import { RosterError } from './agent-roster.mjs';
 import { ManagerError, checkReview } from './agent-manager.mjs';
@@ -79,8 +80,19 @@ const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '
 // The agent's final message ends with a fixed block the runner reads back for the Board:
 //   OUTCOME: what was done           (or)   BLOCKED: one question for the owner
 //   EVIDENCE: tests run, commits, proof
+// What the agent wrote before the block is kept too (#149), the last BEFORE_MAX characters of it, with the number of
+// characters that did not fit. It is only text for people: the verdict, outcome and evidence come from the block alone,
+// which starts at the last VERDICT, OUTCOME or BLOCKED line, so a line like that in the text before cannot change them.
+export const BEFORE_MAX = 6000;
 export function parseReport(message) {
-  const body = text(message, 40000);
+  const whole = typeof message === 'string' ? message : '';
+  const tail = whole.slice(-40000); // the block is at the end: a long message loses its beginning, not its report
+  let at = 0;
+  for (const match of tail.matchAll(/^(?:OUTCOME|BLOCKED|VERDICT):/gm)) at = match.index;
+  const body = tail.slice(at);
+  const lead = (whole.slice(0, whole.length - body.length)).trim();
+  const kept = lead.slice(-BEFORE_MAX).trim();
+  const before = kept ? { before: redact(kept), ...(lead.length > kept.length ? { beforeCut: lead.length - kept.length } : {}) } : {};
   const field = (name, max = 8000) => {
     const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):|(?![\\s\\S]))`, 'm'));
     return match ? match[1].trim().slice(0, max) : '';
@@ -95,11 +107,11 @@ export function parseReport(message) {
   const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
   if (verdict) {
     const value = /^approve/.test(verdict) ? 'approve' : /^(changes|request|reject)/.test(verdict) ? 'changes_requested' : null;
-    if (value) return { kind: 'review', verdict: value, findings: field('FINDINGS'), evidence: field('EVIDENCE') };
+    if (value) return { kind: 'review', verdict: value, findings: field('FINDINGS'), evidence: field('EVIDENCE'), ...before };
   }
   const outcome = field('OUTCOME');
-  if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE') };
-  return { kind: 'unreported', outcome: body.trim().slice(-2000) };
+  if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE'), ...before };
+  return { kind: 'unreported', outcome: whole.trim().slice(-2000) };
 }
 
 function rosterLines(run) {
@@ -134,6 +146,7 @@ export function agentPrompt(run, ticket) {
     'or, if you cannot continue without the owner:',
     'BLOCKED: <one short, clear question>',
     'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
+    'The block must make sense on its own: put every important point in it in full, not only in text above it.',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -160,10 +173,12 @@ export function reviewPrompt(run, ticket) {
     'End your final message with this block:',
     'VERDICT: approve | changes_requested',
     'FINDINGS: <each acceptance criterion: met or not, and why; then any bugs, with file and line>',
+    '  Write every blocker in full under FINDINGS, with file and line. Never write "blockers 1 and 2" and leave their text above.',
     'EVIDENCE: <the commands and tests you ran and their results>',
     'or, if you cannot review without the owner:',
     'BLOCKED: <one short, clear question>',
     'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
+    'The report must make sense without any text before it: every blocker belongs under FINDINGS in full, with file and line.',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }

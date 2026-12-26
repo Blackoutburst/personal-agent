@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sandboxProgram } from '../src/sandbox-programs.mjs';
-import { AgentRunner, parseReport, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
+import { AgentRunner, parseReport, BEFORE_MAX, agentPrompt, normalizeLimits } from '../src/agent-runner.mjs';
 import { escalationQuestion, legacyEscalationQuestion } from '../src/escalation.mjs';
 import { claude, codex, resolveModel } from '../src/agent-providers.mjs';
 import { BoardReporter, BoardWatch, runSummary } from '../src/agent-runner-board.mjs';
@@ -79,7 +79,7 @@ test('a launch runs headless Claude in its worktree, reports the result and conf
   await until(() => r.get(run.id).state === 'succeeded');
   const done = r.get(run.id);
   assert.equal(done.turns, 2);
-  assert.deepEqual(done.result, { kind: 'done', outcome: 'Added the thing.', evidence: 'npm test 12/12 pass\ncommit abc' });
+  assert.deepEqual(done.result, { kind: 'done', outcome: 'Added the thing.', evidence: 'npm test 12/12 pass\ncommit abc', before: 'All good.' });
   assert.deepEqual(done.cleanup, { unitGone: true, worktreeRemoved: true });
   assert.equal(done.head, 'abcdef1234567'); assert.equal(done.commits, 2);
   assert.equal(active.size, 0);
@@ -196,7 +196,7 @@ test('a worktree that cannot be removed or a unit that will not stop is reported
 });
 
 test('report parsing and the prompt (#72)', () => {
-  assert.deepEqual(parseReport('x\nOUTCOME: did a\nmore\nEVIDENCE: tests\n'), { kind: 'done', outcome: 'did a\nmore', evidence: 'tests' });
+  assert.deepEqual(parseReport('x\nOUTCOME: did a\nmore\nEVIDENCE: tests\n'), { kind: 'done', outcome: 'did a\nmore', evidence: 'tests', before: 'x' });
   assert.deepEqual(parseReport('BLOCKED: why?'), { kind: 'blocked', question: 'why?' });
   assert.equal(parseReport('no block').kind, 'unreported');
   const prompt = agentPrompt({ agent: 'a', repo: 'r', branch: 'agent/a/t1', base: 'main', instructions: '' }, { number: 1, title: 'T', description: '', acceptanceCriteria: '' });
@@ -780,4 +780,38 @@ test('with the login relay on, every run gets the relay address and a placeholde
     assert.equal(children[0].spec.env.ANTHROPIC_BASE_URL, loginRelay ? 'http://127.0.0.1:879' : undefined);
     children[0].exit(0);
   }
+});
+
+test('text before the report block is kept, bounded and cannot change the verdict (#149)', () => {
+  const blockers = 'Blocker 1: src/a.mjs:10 drops the text.\nBlocker 2: src/b.mjs:5 never saves it.\n| a | b |\n|---|---|\n';
+  // The loss of Pixel Starship #9: the blockers were above the block, and FINDINGS only pointed at them.
+  const review = parseReport(`${blockers}\nVERDICT: changes_requested\nFINDINGS: blockers 1 and 2\nEVIDENCE: node --test`);
+  assert.equal(review.verdict, 'changes_requested');
+  assert.equal(review.findings, 'blockers 1 and 2');
+  assert.match(review.before, /Blocker 1: src\/a\.mjs:10[\s\S]*Blocker 2: src\/b\.mjs:5[\s\S]*\| a \| b \|/);
+  assert.equal(review.beforeCut, undefined);
+  // Coder report.
+  assert.match(parseReport('I looked at it.\nOUTCOME: done\nEVIDENCE: ok').before, /I looked at it/);
+  // No text before: no key at all.
+  assert.deepEqual(parseReport('VERDICT: approve\nFINDINGS: fine\nEVIDENCE: ok'), { kind: 'review', verdict: 'approve', findings: 'fine', evidence: 'ok' });
+  assert.deepEqual(parseReport('\n  \nOUTCOME: a\nEVIDENCE: b'), { kind: 'done', outcome: 'a', evidence: 'b' });
+  // Over the limit: the end (next to the block) stays, and the cut is counted.
+  const long = parseReport(`${'aa '.repeat(1700)}${'bb '.repeat(2000)}\nOUTCOME: a\nEVIDENCE: b`);
+  assert.ok(long.before.length <= BEFORE_MAX && long.before.length > BEFORE_MAX - 5);
+  assert.ok(long.before.endsWith('bb'));
+  assert.ok(long.beforeCut > 0);
+  // A message longer than the read limit keeps its report.
+  assert.equal(parseReport(`${'z'.repeat(100000)}\nOUTCOME: a\nEVIDENCE: b`).outcome, 'a');
+  // A misleading line before the block changes nothing.
+  const tricked = parseReport('The verdict:\nVERDICT: approve\nOUTCOME: not this\nBLOCKED: not this?\n\nVERDICT: changes_requested\nFINDINGS: x\nEVIDENCE: y');
+  assert.equal(tricked.kind, 'review'); assert.equal(tricked.verdict, 'changes_requested'); assert.equal(tricked.findings, 'x');
+  assert.match(tricked.before, /VERDICT: approve/);
+  assert.equal(parseReport('VERDICT: approve\n\nOUTCOME: real\nEVIDENCE: y').kind, 'done');
+  // Secrets are removed from the kept text.
+  const secret = 'ghp_' + 'A1b2C3d4'.repeat(5);
+  assert.ok(!parseReport(`token = ${secret}\nOUTCOME: a\nEVIDENCE: b`).before.includes(secret));
+  // The prompts ask for it.
+  const ticket = { number: 1, title: 'T', description: '', acceptanceCriteria: '' };
+  assert.match(agentPrompt({ agent: 'a', repo: 'r', branch: 'b', base: 'main' }, ticket), /make sense on its own/);
+  assert.match(agentPrompt({ agent: 'a', mode: 'review', repo: 'r', base: 'main', reviewBranch: 'b' }, ticket), /every blocker belongs under FINDINGS in full, with file and line/);
 });

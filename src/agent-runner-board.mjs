@@ -53,6 +53,13 @@ const isApproval = answer => typeof answer === 'string' && APPROVALS.has(answer.
 const CLOSED = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'withdrawn', 'closed', 'answered']);
 const choicesRefused = error => /choice/i.test(String(error?.message ?? '')) || /^(INVALID|INVALID_ARGUMENT|INVALID_CHOICES|VALIDATION|VALIDATION_ERROR)$/.test(String(error?.code ?? ''));
 
+// The text the agent wrote above its report block (#149), and a line saying so when the runner had to cut it.
+function beforeNote(result) {
+  if (!result.before) return '';
+  const cut = result.beforeCut ? ` (${result.beforeCut} characters at its start were cut: it was too long)` : '';
+  return `Text the agent wrote before its report${cut}:\n${result.before}`;
+}
+
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();
 
@@ -261,7 +268,7 @@ export class BoardReporter {
       const result = run.result ?? {};
       const outcome = result.kind === 'done' ? result.outcome
         : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000);
-      const evidence = [lost, result.evidence, `Runner: ${summary}.`]
+      const evidence = [lost, result.evidence, beforeNote(result), `Runner: ${summary}.`]
         .filter(Boolean).join('\n\n');
       await this.#ticket(run, { status: 'review', outcome, evidence, release_claim: true });
       await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.${note}`, 'finished');
@@ -364,6 +371,7 @@ export class BoardReporter {
       const body = [`Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
         + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`,
         result.findings ? `Findings:\n${result.findings}` : '', result.evidence ? `Evidence:\n${result.evidence}` : '',
+        beforeNote(result),
         `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`].filter(Boolean).join('\n\n');
       await this.#post(run, body.slice(0, 19000), 'review');
     } else if (run.state === 'blocked') {
