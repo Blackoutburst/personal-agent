@@ -111,7 +111,7 @@ the run fails with `POLICY`, whatever the agent reported.
 
 **How a report is read (#149).** `parseReport` in `src/agent-runner.mjs` follows these rules and no others. Change both together.
 
-1. **The whole message is read.** A header is `VERDICT:`, `FINDINGS:`, `EVIDENCE:`, `OUTCOME:` or `BLOCKED:` in capitals at the start of a
+1. **The whole message is read** (very long ones: rule 7). A header is `VERDICT:`, `FINDINGS:`, `EVIDENCE:`, `OUTCOME:` or `BLOCKED:` in capitals at the start of a
    line. The first header of each name in the report starts that field, in any order. Every other header is text of the field it stands in.
 2. **The last report counts.** A new report starts at a `VERDICT:` (coder: `OUTCOME:`) line that comes after an `EVIDENCE:` and has its
    own `FINDINGS:` (coder: `EVIDENCE:`) after it.
