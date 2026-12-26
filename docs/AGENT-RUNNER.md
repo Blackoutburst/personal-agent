@@ -103,6 +103,17 @@ the run fails with `POLICY`, whatever the agent reported.
 - The reviewer's workspace starts at `reviewBranch` (default: the last successful work branch on the ticket).
 - The reviewer reads the diff, runs the tests and checks each acceptance criterion. It ends with `VERDICT: approve |
   changes_requested`, `FINDINGS:` and `EVIDENCE:`. Without a verdict, the run fails with `NO_VERDICT`.
+
+  **Text before the block (#149).** What an agent writes above its block is kept, in the run result (`before`) and in the Board post
+  (reviews, coder reports and questions): the last 6000 characters, after secrets are removed from all of it. If more was written,
+  the post says how many characters at the start were cut (`beforeCut`); a post that has no room left for it (findings and
+  evidence come first, the `Runner:` line always stays) cuts more and counts that too. The kept text is only for people: it
+  never sets the verdict. A review is an approval only if **every** line starting with `VERDICT:` says approve (also lines quoted in
+  FINDINGS, EVIDENCE, a code fence or a draft before the block; the template `approve | changes_requested` is not approve). The
+  block starts at the last `VERDICT:` line before the last `FINDINGS:` line; quoted `OUTCOME:`/`BLOCKED:` lines after it stay
+  inside FINDINGS/EVIDENCE. A coder report is read the same way from `OUTCOME:`/`BLOCKED:` (lines in ``` fences are text), and
+  its `VERDICT:` lines are ignored. Prompts ask that every blocker is written in full, with file and line, inside the block.
+
 - The report is posted on the ticket's thread, and the ticket is not changed. The `run.ended` event carries `mode` and
   `verdict`. C-chan accepts the work or returns it (#76), based on that independent report, never on the author's "done".
 

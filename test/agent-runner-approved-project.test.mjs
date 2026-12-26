@@ -173,7 +173,7 @@ test('BLOCKED from a waived run still raises a Needs-you for the owner, and the 
   await until(() => s.children.length === 1);
   s.children[0].say({ type: 'result', is_error: false, result: 'Tried.\nBLOCKED: May I deploy?\nCHOICES: yes | no' }); s.children[0].exit(0);
   await until(() => s.r.get(run.id).state === 'blocked');
-  assert.deepEqual(s.r.get(run.id).result, { kind: 'blocked', question: 'May I deploy?', choices: ['yes', 'no'] });
+  assert.deepEqual(s.r.get(run.id).result, { kind: 'blocked', question: 'May I deploy?', choices: ['yes', 'no'], before: 'Tried.' });
   assert.deepEqual(parseReport('BLOCKED: x?'), { kind: 'blocked', question: 'x?' });
   for (const mode of ['work', 'review']) assert.ok(agentPrompt({ agent: 'a', mode, repo: 'r', branch: 'b', base: 'main', reviewBranch: 'b' }, { number: 1, title: 't' }).includes(AGENT_HARD_LIMITS));
 });

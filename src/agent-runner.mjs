@@ -80,37 +80,87 @@ const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '
 // The agent's final message ends with a fixed block the runner reads back for the Board:
 //   OUTCOME: what was done           (or)   BLOCKED: one question for the owner
 //   EVIDENCE: tests run, commits, proof
-// What the agent wrote before the block is kept too (#149), the last BEFORE_MAX characters of it, with the number of
-// characters that did not fit. It is only text for people: the verdict, outcome and evidence come from the block alone,
-// which starts at the last VERDICT, OUTCOME or BLOCKED line, so a line like that in the text before cannot change them.
+// A review's block is VERDICT, FINDINGS, EVIDENCE. What the agent wrote before the block is kept too (#149): the last
+// BEFORE_MAX characters of it, after the secrets are removed from all of it, with the number of characters that did not fit.
+// It is only text for people. Rules for reading the block, because report words can be quoted inside it:
+// - A review is an approval only if EVERY line starting with VERDICT: (also in a code fence, in FINDINGS, in the text
+//   before) says approve. Any other line, including the template "approve | changes_requested", makes it changes_requested.
+// - The block starts at the last VERDICT line before the last FINDINGS line (a review), or at the last OUTCOME/BLOCKED line
+//   before the last EVIDENCE line (other runs), outside code fences. Quoted lines after that stay inside FINDINGS/EVIDENCE.
+// mode 'work' never reads a review: VERDICT lines in a coder's report are just text. Otherwise a VERDICT line means a review;
+// a review run that has none can still end with BLOCKED.
 export const BEFORE_MAX = 6000;
-export function parseReport(message) {
+const LEAD_READ = 200000; // the text before the block that is read for secrets at all
+const headerAt = (text, name, fenced) => [...text.matchAll(new RegExp(`^${name}:`, 'gm'))].filter(m => !fenced.has(m.index)).map(m => m.index);
+function fencedLines(text) { // start offsets of lines inside ``` fences
+  const set = new Set(); let inside = false, at = 0;
+  for (const line of text.split('\n')) {
+    const fence = /^\s*(```|~~~)/.test(line);
+    if (inside || fence) set.add(at);
+    if (fence) inside = !inside;
+    at += line.length + 1;
+  }
+  return set;
+}
+export function parseReport(message, mode) {
   const whole = typeof message === 'string' ? message : '';
   const tail = whole.slice(-40000); // the block is at the end: a long message loses its beginning, not its report
+  const fenced = fencedLines(tail);
+  const verdictLines = [...tail.matchAll(/^VERDICT:[ \t]*(.*)$/gm)];
+  const named = line => /^(approved?|changes|request|reject)/i.test(line.trim().replace(/[^A-Za-z_ ]/g, ''));
+  // Any VERDICT line means a review, unless this is not a review run; a VERDICT line with no verdict word at all is none.
+  const review = mode !== 'work' && verdictLines.some(m => named(m[1]) || !m[1].trim());
+  const last = list => list.length ? list[list.length - 1] : -1;
   let at = 0;
-  for (const match of tail.matchAll(/^(?:OUTCOME|BLOCKED|VERDICT):/gm)) at = match.index;
+  if (review) {
+    const findings = last(headerAt(tail, 'FINDINGS', fenced));
+    const starts = headerAt(tail, 'VERDICT', fenced);
+    const before = starts.filter(i => findings < 0 || i < findings);
+    at = last(before.length ? before : starts);
+    if (at < 0) at = tail.length;
+  } else {
+    const evidence = last(headerAt(tail, 'EVIDENCE', fenced));
+    const starts = [...headerAt(tail, 'OUTCOME', fenced), ...headerAt(tail, 'BLOCKED', fenced)].sort((x, y) => x - y);
+    const before = starts.filter(i => evidence < 0 || i < evidence);
+    at = last(before.length ? before : starts);
+    if (at < 0) at = tail.length;
+  }
   const body = tail.slice(at);
-  const lead = (whole.slice(0, whole.length - body.length)).trim();
+  // Secrets come out of the whole text first, then it is cut: a secret lying across the cut is never half-kept.
+  const lead = redact(whole.slice(0, whole.length - body.length).slice(-LEAD_READ)).trim();
   const kept = lead.slice(-BEFORE_MAX).trim();
-  const before = kept ? { before: redact(kept), ...(lead.length > kept.length ? { beforeCut: lead.length - kept.length } : {}) } : {};
+  const lost = whole.length - body.length > LEAD_READ ? whole.length - body.length - LEAD_READ : 0;
+  const before = kept ? { before: kept, ...(lead.length > kept.length || lost ? { beforeCut: lead.length - kept.length + lost } : {}) } : {};
+  const headers = review ? 'FINDINGS|EVIDENCE' : 'EVIDENCE';
   const field = (name, max = 8000) => {
-    const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:OUTCOME|EVIDENCE|BLOCKED|VERDICT|FINDINGS):|(?![\\s\\S]))`, 'm'));
+    const match = body.match(new RegExp(`^${name}:[ \\t]*([\\s\\S]*?)(?=^(?:${headers}):|(?![\\s\\S]))`, 'm'));
     return match ? match[1].trim().slice(0, max) : '';
   };
-  const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
-  if (blocked) {
-    // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
-    const { question, choices } = splitBlockedChoices(blocked);
-    return { kind: 'blocked', question: question.slice(0, 2000), ...(choices.length ? { choices } : {}) };
+  if (!review && /^BLOCKED:/.test(body)) {
+    const blocked = field('BLOCKED', 40000); // not cut here: a CHOICES line near the end must be read whole
+    if (blocked) {
+      // Choices are read from the whole text first: cutting the question first could drop the CHOICES line.
+      const { question, choices } = splitBlockedChoices(blocked);
+      return { kind: 'blocked', question: question.slice(0, 2000), ...(choices.length ? { choices } : {}), ...before };
+    }
   }
-  // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
-  const verdict = field('VERDICT').toLowerCase().replace(/[^a-z_ ]/g, '').trim().replace(/\s+/g, '_');
-  if (verdict) {
-    const value = /^approve/.test(verdict) ? 'approve' : /^(changes|request|reject)/.test(verdict) ? 'changes_requested' : null;
-    if (value) return { kind: 'review', verdict: value, findings: field('FINDINGS'), evidence: field('EVIDENCE'), ...before };
+  if (review) {
+    // A reviewer's report (#73): VERDICT approve | changes_requested, FINDINGS, EVIDENCE.
+    const says = line => {
+      const v = line.toLowerCase().replace(/[^a-z_| ]/g, '').trim().replace(/\s+/g, '_');
+      return /^approved?$/.test(v) ? 'approve' : 'other';
+    };
+    const values = verdictLines.map(m => m[1]);
+    if (values.some(v => !v.trim())) { // "VERDICT:" alone: the word is on the next line
+      const own = field('VERDICT').split('\n')[0]; values.forEach((v, i) => { if (!v.trim()) values[i] = own; });
+    }
+    const verdict = values.every(v => says(v) === 'approve') ? 'approve' : 'changes_requested';
+    return { kind: 'review', verdict, findings: field('FINDINGS'), evidence: field('EVIDENCE'), ...before };
   }
-  const outcome = field('OUTCOME');
-  if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE'), ...before };
+  if (!review) {
+    const outcome = /^OUTCOME:/.test(body) ? field('OUTCOME') : '';
+    if (outcome) return { kind: 'done', outcome, evidence: field('EVIDENCE'), ...before };
+  }
   return { kind: 'unreported', outcome: whole.trim().slice(-2000) };
 }
 
@@ -147,6 +197,7 @@ export function agentPrompt(run, ticket) {
     'BLOCKED: <one short, clear question>',
     'CHOICES: <answer 1> | <answer 2>   (only when the answer is a pick from a short list: one line, 2 to 6 short, different answers)',
     'The block must make sense on its own: put every important point in it in full, not only in text above it.',
+    'Every blocker, problem or open point belongs in the block in full, with file and line. Never write "blockers 1 and 2" and leave their text above.',
     '', AGENT_HARD_LIMITS
   ].join('\n');
 }
@@ -684,7 +735,7 @@ export class AgentRunner extends EventEmitter {
       outcome = elapsed >= run.maxSeconds - 2 ? { state: 'timeout', error: `Deadline of ${run.maxSeconds}s reached.`, errorCode: 'TIMEOUT' }
         : { state: 'failed', error: `Agent exited with code ${exit.code} without a result.`, errorCode: 'PROVIDER_ERROR' };
     } else {
-      const report = parseReport(final);
+      const report = parseReport(final, run.mode === 'review' ? 'review' : 'work');
       outcome = report.kind === 'blocked' ? { state: 'blocked', result: report } : { state: 'succeeded', result: report };
       if (run.mode === 'review' && report.kind !== 'review') {
         outcome = { state: 'failed', result: report, error: 'The reviewer ended without a VERDICT.', errorCode: 'NO_VERDICT' };

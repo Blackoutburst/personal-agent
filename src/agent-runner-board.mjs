@@ -53,12 +53,22 @@ const isApproval = answer => typeof answer === 'string' && APPROVALS.has(answer.
 const CLOSED = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'withdrawn', 'closed', 'answered']);
 const choicesRefused = error => /choice/i.test(String(error?.message ?? '')) || /^(INVALID|INVALID_ARGUMENT|INVALID_CHOICES|VALIDATION|VALIDATION_ERROR)$/.test(String(error?.code ?? ''));
 
-// The text the agent wrote above its report block (#149), and a line saying so when the runner had to cut it.
-function beforeNote(result) {
+// The text the agent wrote above its report block (#149), and a line saying so when it was cut: by the runner (too long)
+// or here (no room left in the post). room: how many characters the whole note may take; the end of the text is kept.
+function beforeNote(result, room = Infinity) {
   if (!result.before) return '';
-  const cut = result.beforeCut ? ` (${result.beforeCut} characters at its start were cut: it was too long)` : '';
-  return `Text the agent wrote before its report${cut}:\n${result.before}`;
+  const head = cut => `Text the agent wrote before its report${cut ? ` (${cut} characters at its start were cut: it was too long or the post had no room)` : ''}:\n`;
+  const first = result.beforeCut ?? 0;
+  const fits = head(first).length + result.before.length;
+  if (fits <= room) return head(first) + result.before;
+  const left = room - head(first + result.before.length).length - 40; // 40: room for the cut count to grow
+  if (left < 200) return `Text the agent wrote before its report: ${first + result.before.length} characters did not fit in this post and were cut.`;
+  const keep = result.before.slice(-left);
+  return head(first + result.before.length - keep.length) + keep;
 }
+const POST_MAX = 19000;
+// A blocked run's kept text goes in the post after the question (the question itself is in the Needs-you).
+const blockedBefore = result => { const note = beforeNote(result, 7000); return note ? `\n\n${note}` : ''; };
 
 export class BoardReporter {
   #client; #projects; #ownerId; #log; #beats = new Map();
@@ -268,8 +278,9 @@ export class BoardReporter {
       const result = run.result ?? {};
       const outcome = result.kind === 'done' ? result.outcome
         : `${run.agent} finished without the OUTCOME block. Its last words: ${result.outcome ?? ''}`.slice(0, 4000);
-      const evidence = [lost, result.evidence, beforeNote(result), `Runner: ${summary}.`]
-        .filter(Boolean).join('\n\n');
+      const runner = `Runner: ${summary}.`, fixed = [lost, result.evidence].filter(Boolean);
+      const room = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
+      const evidence = [...fixed, beforeNote(result, room), runner].filter(Boolean).join('\n\n');
       await this.#ticket(run, { status: 'review', outcome, evidence, release_claim: true });
       await this.#post(run, `${run.agent} finished; the ticket is in review. ${summary}.${note}`, 'finished');
     } else if (run.state === 'blocked') {
@@ -279,7 +290,7 @@ export class BoardReporter {
         this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`);
         await this.#ticket(run, { release_claim: true, progress: `${run.agent} is blocked: ${run.result.question}`.slice(0, 2000) });
       }
-      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.${note}`, 'blocked');
+      await this.#post(run, `${run.agent} stopped with a question for the owner (Needs-you). ${summary}.${note}${blockedBefore(run.result)}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
       await this.#ticket(run, { status: 'todo', release_claim: true, progress: `${lost && `${lost}\n\n`}Last run ${run.state}: ${why}`.slice(0, 2000) });
@@ -368,17 +379,24 @@ export class BoardReporter {
   async #finishReview(run, summary) {
     const result = run.result ?? {};
     if (run.state === 'succeeded' && result.kind === 'review') {
-      const body = [`Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
-        + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`,
-        result.findings ? `Findings:\n${result.findings}` : '', result.evidence ? `Evidence:\n${result.evidence}` : '',
-        beforeNote(result),
-        `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`].filter(Boolean).join('\n\n');
-      await this.#post(run, body.slice(0, 19000), 'review');
+      const top = `Review by ${run.agent} of ${run.reviewBranch}${run.reviewHead ? ` @ ${run.reviewHead.slice(0, 10)}` : ''}: `
+        + `VERDICT ${result.verdict === 'approve' ? 'approve' : 'changes requested'}.`;
+      const runner = `Runner: ${summary}. The ticket was not changed: C-chan accepts or returns it.`;
+      const fixed = [top, result.findings ? `Findings:\n${result.findings}` : '', result.evidence ? `Evidence:\n${result.evidence}` : ''].filter(Boolean);
+      const room = POST_MAX - [...fixed, runner].join('\n\n').length - 4;
+      // The kept text takes the space that is left; the Runner line always stays. Findings and evidence are cut to fit last.
+      let parts = [...fixed, beforeNote(result, room), runner].filter(Boolean);
+      let body = parts.join('\n\n');
+      if (body.length > POST_MAX) { // findings and evidence alone do not fit: cut their ends, say so, keep the Runner line
+        const mark = '\n[cut: this post was too long]\n\n';
+        body = `${body.slice(0, POST_MAX - runner.length - mark.length)}${mark}${runner}`;
+      }
+      await this.#post(run, body, 'review');
     } else if (run.state === 'blocked') {
       try {
         await this.#askBlocked(run, {});
       } catch (error) { this.#log(`Needs-you for ${run.id} failed: ${error.code ?? error.message}`); }
-      await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.`, 'blocked');
+      await this.#post(run, `${run.agent} stopped its review with a question for the owner (Needs-you). ${summary}.${blockedBefore(run.result)}`, 'blocked');
     } else {
       const why = run.error ? String(run.error).slice(0, 400) : run.state;
       await this.#post(run, `${run.agent}'s review ended without a verdict: ${run.state} (${why}). ${summary}.`, 'ended');
