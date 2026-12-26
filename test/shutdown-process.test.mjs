@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync, mkdirSync, chmodSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -114,6 +115,11 @@ test('SIGTERM while a proactive wake is running ends the service within 5 second
   const result = await c.stop();
   console.log(`B: stopped in ${result.ms} ms (code ${result.code}, signal ${result.signal})`);
   assert.equal(result.code, 0); assert.ok(result.ms < 5000, `took ${result.ms} ms`);
+  // The cut-off wake ends as interrupted (never delivered, never run again by itself).
+  const db = sqlite(c.dir); t.after(() => db.close());
+  assert.deepEqual(db.prepare('SELECT state FROM conv_wakes').all().map(row => row.state), ['interrupted']);
+  // The scheduler's own row is settled by the next start from the wake's state (as after a crash); the wake is never run again.
+  assert.deepEqual(db.prepare('SELECT state FROM scheduler_occurrences').all().map(row => row.state), ['admitted']);
 });
 
 test('SIGTERM while a server action waits for its turn ends the service within 5 seconds (C)', async t => {
@@ -123,4 +129,50 @@ test('SIGTERM while a server action waits for its turn ends the service within 5
   const result = await c.stop();
   console.log(`C: stopped in ${result.ms} ms (code ${result.code}, signal ${result.signal})`);
   assert.equal(result.code, 0); assert.ok(result.ms < 5000, `took ${result.ms} ms`);
+});
+
+// ---- what the shutdown must keep and refuse (#150) ----
+const sqlite = dir => new DatabaseSync(join(dir, 'data', 'bootstrap.sqlite'), { readOnly: true });
+const stuck = (port, path = '/api/conversation') => { const socket = net.connect(port, '127.0.0.1'); socket.on('error', () => {}); socket.on('data', () => {});
+  socket.write(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a`); return socket; };
+
+test('a reply running at SIGTERM is saved as interrupted and the service ends cleanly', async t => {
+  const c = await child(t);
+  await chat(c, 'SLOW question');
+  await c.until(() => c.calls().length >= 1, 'the reply is running'); await new Promise(r => setTimeout(r, 500));
+  const result = await c.stop();
+  assert.equal(result.code, 0); assert.ok(result.ms < 5000, `took ${result.ms} ms`); assert.doesNotMatch(c.log(), /still open|did not finish/);
+  const db = sqlite(c.dir); t.after(() => db.close());
+  const turn = db.prepare("SELECT state, error FROM conv_turns WHERE request_id='msg-1'").get();
+  assert.equal(turn.state, 'error'); assert.match(turn.error ?? '', /INTERRUPTED/, JSON.stringify(turn));
+});
+
+test('new connections are refused once the shutdown has begun; a request finishing then gets no service', async t => {
+  const service = await start(t), hold = stuck(service.port);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  service.child.kill('SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const refused = await new Promise(resolve => { const s = net.connect(service.port, '127.0.0.1'); s.on('connect', () => { s.destroy(); resolve('connected'); }); s.on('error', error => resolve(error.code)); });
+  assert.equal(refused, 'ECONNREFUSED');
+  let answer = ''; hold.on('data', d => { answer += d; });
+  hold.write('a'.repeat(98) + '"}'); await new Promise(resolve => setTimeout(resolve, 300));
+  assert.doesNotMatch(answer, /^HTTP\/1.1 200/);
+  const result = await Promise.race([service.exited, new Promise(resolve => setTimeout(() => resolve({ code: 'late' }), 8000))]);
+  hold.destroy(); assert.equal(result.code, 0);
+});
+
+test('a client that never closes does not hold up the stop: its connection is forced shut after a few seconds', async t => {
+  const service = await start(t), hold = stuck(service.port); let closed = false; hold.on('close', () => { closed = true; });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const result = await timedStop(service);
+  assert.equal(result.code, 0); assert.ok(result.ms < 6000, `took ${result.ms} ms`); assert.ok(closed, 'the connection was closed by the service');
+});
+
+test('a second SIGTERM closes the remaining connections at once', async t => {
+  const service = await start(t), hold = stuck(service.port);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const began = Date.now(); service.child.kill('SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 300)); service.child.kill('SIGTERM');
+  const result = await service.exited; hold.destroy();
+  assert.equal(result.code, 0); assert.equal(result.signal, null); assert.ok(Date.now() - began < 2500, `took ${Date.now() - began} ms (the normal wait is 3 s)`);
 });
