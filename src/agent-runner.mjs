@@ -154,11 +154,13 @@ function chooseHeaders(headers, head, fields) {
 }
 
 // The first real BLOCKED question: not above the report and not a quote. In doubt it is a question. Only two things are quotes:
-// a line in a closed fence inside one field, with more text after that fence; and an unfenced line in FINDINGS or EVIDENCE with
-// another unfenced header after it. A question runs to the next header of another name, or to the end of its fence.
+// a line in a closed fence inside one field, with more text after that fence than a CHOICES line; and an unfenced line in FINDINGS or EVIDENCE with
+// another unfenced header after it. A question runs to the next header of another name, or to the end of its fence; a CHOICES line
+// that is all that follows the fence belongs to it.
 function readBlocked(message, headers, chosen, unread) {
-  let end = message.length;
-  while (end && !/[\p{L}\p{N}]/u.test(message[end - 1])) end--; // where the last word of the message ends
+  const lastWord = to => { while (to && !/[\p{L}\p{N}]/u.test(message[to - 1])) to--; return to; }; // where the last word before `to` ends
+  const end = lastWord(message.length), lastLine = message.lastIndexOf('\n', end - 1) + 1;
+  const choices = message.slice(lastLine).match(/^CHOICES:.*/)?.[0], endBefore = choices ? lastWord(lastLine) : end;
   let section = null, fenceAt = () => null;
   const open = []; // headers outside fences and in the last one (read inside each field on its own), with their field
   for (const h of headers) {
@@ -170,7 +172,7 @@ function readBlocked(message, headers, chosen, unread) {
     }
     const fence = section && at < 0 ? fenceAt(h.at - section.at) : null;
     if (!fence) open.push({ ...h, section });
-    else if (section.at + fence[2] >= end && h.name === 'BLOCKED') open.push({ ...h, section, fenceEnd: section.at + fence[1] });
+    else if (section.at + fence[2] >= endBefore && h.name === 'BLOCKED') open.push({ ...h, section, fenceEnd: section.at + fence[1], choicesAfter: section.at + fence[2] < end });
   }
   let later = null, laterPlain = null; // the next header of another name; a fenced one does not end an unfenced question
   for (const h of open.toReversed()) {
@@ -181,6 +183,7 @@ function readBlocked(message, headers, chosen, unread) {
     if (block.name !== 'BLOCKED' || (chosen && !block.section)) continue;
     if (['FINDINGS', 'EVIDENCE'].includes(block.section?.name) && block.later && !block.fenceEnd) continue;
     const to = block.fenceEnd ?? block.later?.at ?? message.length, asked = message.slice(block.text, to).trim();
+    if (asked && block.choicesAfter) return { asked: `${asked}\n${choices}`, outside: [message.slice(0, block.at), message.slice(to, lastLine) + message.slice(lastLine + choices.length)] };
     if (asked) return { asked, outside: [message.slice(0, block.at), message.slice(to)] };
   }
   return null;
@@ -212,9 +215,12 @@ const unreadMark = count => `\n[${count} characters were not read] `;
 function keepOutside(parts, key = 'before', unread = 0) {
   let whole = parts.map(part => part.trim()).filter(Boolean).join('\n'), cut = 0;
   if (unread) {
-    const pieces = whole.split(unreadMark(unread)), last = pieces.length - 1, length = whole.length;
-    whole = pieces.map((piece, i) => piece.slice(i ? UNREAD_EDGE : 0, i < last ? -UNREAD_EDGE : undefined)).join(unreadMark(unread));
-    cut = length - whole.length;
+    // The mark without the white space around it: the trim above may have taken that. Secrets come out before the edges do, so
+    // that leaving out an edge does not cut another secret in two.
+    const mark = unreadMark(unread).trim(), pieces = whole.split(mark).map(redact), last = pieces.length - 1;
+    const kept = pieces.map((piece, i) => piece.slice(i ? UNREAD_EDGE : 0, i < last ? -UNREAD_EDGE : undefined));
+    cut = pieces.join('').length - kept.join('').length;
+    whole = kept.join(mark);
   }
   const all = redact(whole).trim();
   if (key === 'before' && (cut || all.length > BEFORE_MAX)) {

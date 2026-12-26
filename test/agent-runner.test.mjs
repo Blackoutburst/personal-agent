@@ -1138,6 +1138,52 @@ test('a message over the read limit is counted, never an approval, and its last 
   }
 });
 
+// #149 round 6.
+test('a secret cut in two by the read limit is never shown, whatever comes right after the unread part (#149 r6)', async () => {
+  const half = READ_MAX / 2, token = `ghp_${'A1b2C3d4'.repeat(5)}`, url = 'postgres://admin:Zq7wK8eR9tYp@db.local/x';
+  const starts = { BLOCKED: 'BLOCKED: may I? ', OUTCOME: 'OUTCOME: did it\nEVIDENCE: ', VERDICT: 'VERDICT: approve\nFINDINGS: met\nEVIDENCE: ', 'white space': '' };
+  const secrets = [[url, url.indexOf('@'), /Zq7w|R9tYp/], [token, 10, /ghp_|A1b2|C3d4/]];
+  const leaks = [];
+  for (const [name, start] of Object.entries(starts)) for (const mode of name === 'BLOCKED' || !start ? ['work', 'review'] : [name === 'OUTCOME' ? 'work' : 'review']) {
+    for (const [secret, shown, pattern] of secrets) for (const gap of ['\n', '\n\n\n', '\n \t\n']) for (const at of [half, half - 10000]) {
+      // at: where the secret is cut, by the read limit itself or by leaving out the 10000 characters next to it.
+      const fill = 'n '.repeat(half).slice(0, at - shown - 1), end = `${gap}${start}`.padEnd(half, start ? 'k' : ' ');
+      const { result, post } = await posted(`${fill} ${secret} ${'m '.repeat(30000)}${end}`, mode), label = `${name} ${mode} ${shown} ${JSON.stringify(gap)} ${at}`;
+      assert.ok(result.unread > 0 && post, label);
+      assert.equal(result.kind, { BLOCKED: 'blocked', OUTCOME: 'done', VERDICT: 'review' }[name] ?? 'unreported', label); assert.notEqual(result.verdict, 'approve');
+      if (pattern.test(JSON.stringify(result))) leaks.push(`result: ${label}`);
+      if (pattern.test(post)) leaks.push(`post: ${label}`);
+    }
+  }
+  assert.deepEqual(leaks, []);
+  // The same on the other side: a secret where the left out characters after the unread part end.
+  for (const shift of [5, 20, 40]) {
+    const end = `\n${'k '.repeat(5000).slice(0, 9999 - shift)}${token} ${'m '.repeat(900)}\nOUTCOME: a\nEVIDENCE: `.padEnd(half, 'k');
+    const { result, post } = await posted(`${'n '.repeat(half)}${end}`, 'work');
+    assert.match(result.before, /m m$/); assert.doesNotMatch(result.before + post, /[A-D]\d[a-d]\d/i);
+  }
+});
+
+test('a fenced question with only its CHOICES line after the fence is asked with those choices (#149 r6)', async () => {
+  const q = '```\nBLOCKED: may I deploy?\n```', c = 'CHOICES: yes | C++';
+  for (const nl of ['\n', '\r\n']) for (const [mode, top] of [['work', 'OUTCOME: did it\nEVIDENCE: 3/3\n'], ['review', 'VERDICT: approve\nFINDINGS: all met\nEVIDENCE: 3/3\n']]) {
+    const read = end => posted((top + end).replaceAll('\n', nl), mode);
+    for (const end of [`${q}\n${c}`, `${q}\n\n${c}\n`, `${q}\n${c}\n\n---\n`]) {
+      const { result, asked } = await read(end);
+      assert.equal(result.kind, 'blocked', end); assert.equal(result.verdict, undefined); assert.equal(asked.length, 1);
+      assert.equal(asked[0].question, 'may I deploy?'); assert.deepEqual(asked[0].choices, ['yes', 'C++']);
+      assert.match(result.before, /3\/3/); assert.doesNotMatch(result.before, /CHOICES/);
+    }
+    // Choices that cannot be used stay in the question.
+    const bad = await read(`${q}\nCHOICES: yes`);
+    assert.equal(bad.asked.length, 1); assert.match(bad.asked[0].question, /CHOICES: yes/); assert.equal(bad.result.choices, undefined);
+    for (const end of [`${q}\n${c}\nthat was a quote`, `${q}\nthe log said\n${c}`, `${q}\nthat was a quote`, `${q}\n${c}\nEVIDENCE: more`, `${q}\nEVIDENCE: more\n${c}`]) {
+      const { result, asked } = await read(end);
+      assert.equal(result.kind, mode === 'review' ? 'review' : 'done', end); assert.equal(asked.length, 0, end);
+    }
+  }
+});
+
 test('the text before the report keeps its start and its end, in the result and in the post (#149 r5)', async () => {
   const quoted = 'VERDICT: changes_requested\nFINDINGS: quoted\nEVIDENCE: quoted', secret = `ghp_${'A1b2C3d4'.repeat(5)}`;
   const message = `VERDICT: changes_requested\nFINDINGS: Blocker 1: a.mjs:1 token = ${secret}\n${'x y '.repeat(3000)}\nEVIDENCE: the coder wrote\n${quoted}`;

@@ -123,9 +123,10 @@ the run fails with `POLICY`, whatever the agent reported.
    is its value. Everything else, also `approve with nits` and `approve | changes_requested`, makes the review `changes_requested`.
    Without any plain `VERDICT:` line that names a verdict, the run fails with `NO_VERDICT`. A coder's report has no verdict.
 5. **Questions.** A `BLOCKED:` line with text, in or after the report, wins over the report. A question at the end of the message is always
-   asked. It is only a quote when it stands in a fence that opens and closes inside one field, with more text after that fence; or, outside
-   a fence, in FINDINGS or EVIDENCE with another header outside a fence after it. If a fence of that field is never closed, it is unclear
-   what is fenced, and nothing in it counts as fenced. Above the report a question is overtaken. In doubt it is asked.
+   asked, also in a fence. If only a `CHOICES:` line follows that fence, the question is asked with those choices. It is only a quote when
+   it stands in a fence that opens and closes inside one field, with any other text or a header after that fence; or, outside a fence,
+   in FINDINGS or EVIDENCE with another header outside a fence after it. If a fence of that field is never closed, it is unclear what is
+   fenced, and nothing in it counts as fenced. Above the report a question is overtaken. In doubt it is asked.
 6. **Nothing disappears.** All text outside the fields goes in `before`, without its secrets. If a question wins, that includes the report.
 7. **Very long messages.** Of a message over 200000 characters, the first and the last 100000 are read (up to 2000 more, to start at a
    whole line). It is never an approval, and nothing in it counts as fenced for rule 5, so a question at its end is asked. `unread` is the
