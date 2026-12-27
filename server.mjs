@@ -174,7 +174,10 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   let refreshWorkspaceInstructions = () => {};
   const allowedOrigins = () => new Set(publicOrigin ? [publicOrigin] :
     [`http://127.0.0.1:${server.address().port}`, `http://localhost:${server.address().port}`]);
+  let forceNow = () => {};
+  let closing = null; // #150: set when the shutdown begins; new requests are refused from then on
   const server = createServer({ maxHeaderSize: 16384, requestTimeout: 120000, headersTimeout: 5000 }, async (req, res) => {
+    if (closing) { res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', connection: 'close', 'retry-after': '5' }); res.end('{"error":{"code":"SHUTTING_DOWN","message":"The service is stopping."}}'); return; }
     const send = (status, body, type = 'application/json; charset=utf-8') => {
       if (res.destroyed || res.headersSent) return;
       const encoded = req.method === 'HEAD' ? undefined : (type.startsWith('application/json') ? JSON.stringify(body) : body);
@@ -746,20 +749,48 @@ export async function startServer({ dataDir, mode = 'unavailable', port = 4318, 
   return {
     server, store, url: `http://127.0.0.1:${server.address().port}`,
     conversations, files, scheduler: schedulerService, discord, groupChat, mail, minecraft, selfRestart,
-    async close() {
-      await selfRestart?.close();
-      pushHold?.stop();
-      weather?.stop(); boardCompanion?.stop(); agentEvents?.stop();
-      discord?.stop(); await minecraft?.stop();
-      await schedulerService?.stop();
-      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-      // Running replies end as interrupted; nothing writes to a closed store.
-      await groupChat?.shutdown();
-      await conversations?.shutdown();
-      asr?.stop();
-      store.close();
-    }
+    // #150: stop taking connections, abort what runs, then wait; nothing waits for a request or turn that only ends by an abort that comes later.
+    // The server's remaining connections are forced shut after graceMs; a step that hangs is waited for at most stepMs, so the
+    // process ends well before systemd's 15 s kill, and the store is closed only when nothing that writes to it is left.
+    close({ graceMs = 3000, stepMs = 6000 } = {}) {
+      return closing ??= (async () => {
+        const settled = promise => Promise.resolve(promise).catch(error => console.error(`shutdown: a step failed: ${error?.code ?? error?.name ?? 'Error'}`));
+        const listening = server.listening ? new Promise(resolve => server.close(() => resolve())) : Promise.resolve();
+        server.closeIdleConnections();
+        const force = setTimeout(() => server.closeAllConnections(), graceMs); force.unref?.();
+        forceNow = () => server.closeAllConnections();
+        // Synchronous stops first: pollers, timers, and the scheduler's flag (so no wake starts), then the aborts.
+        pushHold?.stop();
+        weather?.stop(); boardCompanion?.stop(); discord?.stop();
+        const steps = [settled(agentEvents?.stop()), settled(selfRestart?.close()), settled(minecraft?.stop()), settled(schedulerService?.stop()),
+          settled(groupChat?.shutdown()), settled(conversations?.shutdown())];
+        let late = null;
+        const everything = Promise.all([...steps, settled(listening)]);
+        await Promise.race([everything, new Promise(resolve => { late = setTimeout(() => { console.error('shutdown: a step did not finish in time; closing anyway'); resolve(); }, stepMs); late.unref?.(); })]);
+        clearTimeout(late); clearTimeout(force); server.closeAllConnections();
+        asr?.stop();
+        store.close();
+      })();
+    },
+    forceClose() { forceNow(); }
   };
+}
+
+// SIGINT / SIGTERM: one orderly close. Called by the service below and by the real-process shutdown tests (#150).
+export function stopOnSignals(app, proc = process) {
+  let stopping = false;
+  // A second signal skips the wait for slow clients: their connections are closed now (the rest of the stop goes on).
+  // The process ends because nothing is open any more. Only if something still is, 3 s after the close finished, it is
+  // named in the log and the process ends with code 1 (a leftover to fix, not to hide).
+  const stop = () => {
+    if (stopping) return app.forceClose?.();
+    stopping = true;
+    app.close().catch(error => console.error(`shutdown failed: ${error?.code ?? error?.name ?? 'Error'}`)).finally(() => {
+      const left = setTimeout(() => { console.error(`shutdown: still open after the stop: ${process.getActiveResourcesInfo().join(', ')}`); process.exit(1); }, 3000);
+      left.unref();
+    });
+  };
+  proc.on('SIGINT', stop); proc.on('SIGTERM', stop);
 }
 
 // Compare real paths: the service starts it through the ~/personal-agent/current link.
@@ -778,8 +809,6 @@ if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === pat
         owners: String(process.env.COMPANION_AGENT_RUNNER_OWNERS ?? '').split(',').map(label => label.trim()).filter(Boolean) } : {},
       conversationOptions: { gatherMs: Number(process.env.COMPANION_GATHER_MS ?? 3500), texting: process.env.COMPANION_TEXTING !== 'off' } });
     console.log(`Personal Agent local bootstrap: ${app.url} (${process.env.COMPANION_MODE || 'unavailable'})`);
-    let stopping = false;
-    const stop = async () => { if (stopping) return; stopping = true; await app.close(); };
-    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+    stopOnSignals(app);
   } catch (error) { console.error(`Bootstrap refused: ${error.message}`); process.exitCode = 1; }
 }

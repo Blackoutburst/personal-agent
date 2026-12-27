@@ -13,8 +13,11 @@ export class AgentRunnerClient {
   #socket; #request;
   constructor({ socket, requestImpl = httpRequest }) { this.#socket = socket; this.#request = requestImpl; }
 
-  call(method, path, body = null, { timeoutMs = 10_000 } = {}) {
+  // signal (#150): aborting it destroys the open request at once; the call then fails with RUNNER_UNAVAILABLE.
+  call(method, path, body = null, { timeoutMs = 10_000, signal } = {}) {
     return new Promise((resolve, reject) => {
+      const aborted = () => Object.assign(new Error('Runner call aborted.'), { code: 'RUNNER_UNAVAILABLE' });
+      if (signal?.aborted) return reject(aborted());
       const payload = body === null ? null : JSON.stringify(body);
       const req = this.#request({ socketPath: this.#socket, method, path, timeout: timeoutMs,
         headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {} }, res => {
@@ -29,6 +32,11 @@ export class AgentRunnerClient {
       });
       req.on('timeout', () => req.destroy(Object.assign(new Error('Runner timeout.'), { code: 'RUNNER_UNAVAILABLE' })));
       req.on('error', error => reject(Object.assign(error, { code: 'RUNNER_UNAVAILABLE' })));
+      if (signal) {
+        const abort = () => req.destroy(aborted());
+        signal.addEventListener('abort', abort, { once: true });
+        req.on('close', () => signal.removeEventListener('abort', abort));
+      }
       req.end(payload ?? undefined);
     });
   }
@@ -172,9 +180,9 @@ const HOUR = 3_600_000, DAY = 86_400_000;
 // (agent_wake_seen), and are capped per hour (the rest wait in agent_wake_pending until the cap frees). Milestones go
 // to the owner as one short message, held while quiet hours are on.
 export class AgentEvents {
-  #db; #client; #scheduler; #companionFor; #log; #stopped = true; #retryMs; #coalesceMs; #maxPerHour; #now; #quiet; #sleep;
+  #db; #client; #scheduler; #companionFor; #log; #stopped = true; #abort = new AbortController(); #loop = null; #retryMs; #coalesceMs; #maxPerHour; #now; #quiet; #sleep;
   constructor({ store, client, scheduler, companionFor, log = () => {}, retryMs = 5000, coalesceMs = 3000, maxPerHour = 12,
-    now = () => Date.now(), quiet = () => false, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+    now = () => Date.now(), quiet = () => false, sleep = null }) {
     this.#db = store.db; this.#client = client; this.#scheduler = scheduler; this.#companionFor = companionFor; this.#log = log; this.#retryMs = retryMs;
     this.#coalesceMs = coalesceMs; this.#maxPerHour = maxPerHour; this.#now = now; this.#quiet = quiet; this.#sleep = sleep;
     this.#db.exec(`CREATE TABLE IF NOT EXISTS agent_runner_cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
@@ -187,8 +195,20 @@ export class AgentEvents {
   get cursor() { return this.#db.prepare('SELECT seq FROM agent_runner_cursor WHERE id=1').get()?.seq ?? null; }
   #save(seq) { this.#db.prepare('INSERT INTO agent_runner_cursor (id, seq) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq').run(seq); }
 
+  // Waits ms, or until stop() (#150): a stopped poller leaves no timer behind. An injected sleep (tests) is raced with the stop.
+  #wait(ms) {
+    const signal = this.#abort.signal;
+    if (signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+      const timer = this.#sleep ? null : setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+      this.#sleep?.(ms).then(done, done);
+    });
+  }
+
   async #fetch(cursor, wait) {
-    const { body } = await this.#client.call('GET', `/events?after=${cursor}&wait=${wait}`, null, { timeoutMs: (wait + 10) * 1000 });
+    const { body } = await this.#client.call('GET', `/events?after=${cursor}&wait=${wait}`, null, { timeoutMs: (wait + 10) * 1000, signal: this.#abort.signal });
     const events = Array.isArray(body.events) ? body.events.filter(event => Number.isSafeInteger(event?.seq) && event.seq > cursor) : [];
     return { events, last: body.last };
   }
@@ -246,17 +266,21 @@ export class AgentEvents {
   async once({ wait = 25 } = {}) {
     let cursor = this.cursor;
     if (cursor === null) {
-      const { body } = await this.#client.call('GET', '/events?after=0');
+      const { body } = await this.#client.call('GET', '/events?after=0', null, { signal: this.#abort.signal });
+      if (this.#abort.signal.aborted) return [];
       this.#save(Number(body.last ?? 0)); return [];
     }
     const first = await this.#fetch(cursor, wait);
+    // Stopped while the request was open: nothing is processed and the cursor stays, so the next start asks for the same events.
+    if (this.#abort.signal.aborted) return [];
     // The runner was reset (its log restarted below our cursor): start again from its latest event.
     if (!first.events.length && Number.isSafeInteger(first.last) && first.last < cursor) { this.#save(first.last); return []; }
     let woke = this.#ingest(first.events);
     if (first.events.length && this.#coalesceMs > 0) {
       // Coalescing: events that follow within the window join the same wake.
-      await this.#sleep(this.#coalesceMs);
-      const more = await this.#fetch(Math.max(...first.events.map(event => event.seq)), 0);
+      await this.#wait(this.#coalesceMs);
+      const more = this.#abort.signal.aborted ? { events: [] } : await this.#fetch(Math.max(...first.events.map(event => event.seq)), 0);
+      if (this.#abort.signal.aborted) return woke;
       woke = woke.concat(this.#ingest(more.events));
     }
     this.#flush(this.#companionFor());
@@ -264,18 +288,21 @@ export class AgentEvents {
   }
 
   start() {
+    if (this.#abort.signal.aborted) this.#abort = new AbortController();
     this.#stopped = false;
     const loop = async () => {
       while (!this.#stopped) {
         try { await this.once(); }
         catch (error) {
+          if (this.#stopped) return;
           this.#log(`agent runner events unavailable: ${error.code ?? 'ERROR'}`);
-          await new Promise(resolve => setTimeout(resolve, this.#retryMs).unref?.());
+          await this.#wait(this.#retryMs);
         }
       }
     };
-    loop();
+    this.#loop = loop();
   }
 
-  stop() { this.#stopped = true; }
+  // #150: ends the open events request and any wait or retry timer. Resolves when the loop has ended.
+  stop() { this.#stopped = true; this.#abort.abort(); return this.#loop; }
 }
