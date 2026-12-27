@@ -785,7 +785,7 @@ export function stopOnSignals(app, proc = process) {
   const stop = () => {
     if (stopping) return app.forceClose?.();
     stopping = true;
-    app.close().catch(error => console.error(`shutdown failed: ${error?.code ?? error?.name ?? 'Error'}`)).finally(() => {
+    app.close().catch(error => { console.error(`shutdown failed: ${error?.code ?? error?.name ?? 'Error'}`); proc.exitCode = 1; }).finally(() => {
       const left = setTimeout(() => { console.error(`shutdown: still open after the stop: ${process.getActiveResourcesInfo().join(', ')}`); process.exit(1); }, 3000);
       left.unref();
     });

@@ -1,5 +1,6 @@
-// #150: how long the real service process takes to end after SIGTERM, with clients still connected.
-// Characterisation on the old code: these pass, so the ticket's suggested cause is NOT reproduced by them (see the ticket report).
+// #150/#151: how long the real service process takes to end after SIGTERM, with clients still connected.
+// Tests A and C (the runner events poll, the server action) fail on the code before #150; the client tests below keep the
+// forced close after 3 s honest: a client that never closes must be cut at about 3 s, not at the 6 s step limit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -34,7 +35,9 @@ async function timedStop({ child, exited }) {
   const began = Date.now();
   child.kill('SIGTERM');
   // systemd kills after 15 s: the test does the same, and says so.
-  const result = await Promise.race([exited, new Promise(resolve => setTimeout(() => { child.kill('SIGKILL'); resolve({ code: null, signal: 'killed after 15 s' }); }, 15_000))]);
+  let timer;
+  const result = await Promise.race([exited, new Promise(resolve => { timer = setTimeout(() => { child.kill('SIGKILL'); resolve({ code: null, signal: 'killed after 15 s' }); }, 15_000); })]);
+  clearTimeout(timer);
   return { ...result, ms: Date.now() - began };
 }
 
@@ -105,7 +108,7 @@ async function child(t, { wake = false } = {}) {
   assert.equal((await post('/api/companion', { action: 'setProfile', profile: { name: 'C', character: 'pip', color: 'mint', timezone: 'UTC' } })).status, 200);
   const calls = () => { try { return readFileSync(join(dir, 'runtimes', 'blackout', 'claude-home', 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean); } catch { return []; } };
   const until = async (check, what) => {  for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise(r => setTimeout(r, 100)); } assert.fail('timed out: ' + what + ' seen=' + runner.seen.join(' ') + ' log=' + log); };
-  return { proc, exited, dir, port, url, post, calls, until, log: () => log, stop: () => timedStop({ child: proc, exited }) };
+  return { proc, exited, dir, port, url, cookie, post, calls, until, log: () => log, stop: () => timedStop({ child: proc, exited }) };
 }
 const chat = async (c, text) => { const made = await c.post('/api/conversation', { action: 'createThread', requestId: 'thread-1', title: 'x' }); if (!made.body.thread) assert.fail(JSON.stringify(made)); const thread = made.body.thread.id;
   assert.equal((await c.post('/api/conversation', { action: 'submit', requestId: 'msg-1', threadId: thread, text })).status, 200); return thread; };
@@ -134,8 +137,17 @@ test('SIGTERM while a server action waits for its turn ends the service within 5
 
 // ---- what the shutdown must keep and refuse (#150) ----
 const sqlite = dir => new DatabaseSync(join(dir, 'data', 'bootstrap.sqlite'), { readOnly: true });
-const stuck = (port, path = '/api/conversation') => { const socket = net.connect(port, '127.0.0.1'); socket.on('error', () => {}); socket.on('data', () => {});
-  socket.write(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a`); return socket; };
+// A signed-in client like the real app (the child service accepts the session): cookie, Origin and a real thread, then a file
+// upload whose body never ends. An upload has no 3 s body deadline (a JSON body does), so only the service's own forced close ends it.
+const stuckJson = c => { const socket = net.connect(c.port, '127.0.0.1'); socket.on('error', () => {}); socket.on('data', () => {});
+  socket.write(`POST /api/conversation HTTP/1.1\r\nHost: 127.0.0.1:${c.port}\r\nOrigin: ${c.url}\r\nCookie: ${c.cookie}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a`); return socket; };
+const stuck = async c => {
+  const made = await c.post('/api/conversation', { action: 'createThread', requestId: 'thread-stuck', title: 'x' });
+  if (!made.body.thread) assert.fail(JSON.stringify(made));
+  const socket = net.connect(c.port, '127.0.0.1'); socket.on('error', () => {}); socket.on('data', () => {});
+  socket.write(`POST /api/files HTTP/1.1\r\nHost: 127.0.0.1:${c.port}\r\nOrigin: ${c.url}\r\nCookie: ${c.cookie}\r\nContent-Type: application/octet-stream\r\n`
+    + `Content-Length: 100000\r\nX-File-Name: a.bin\r\nX-Thread-Id: ${made.body.thread.id}\r\nX-Request-Id: upload-1\r\n\r\n` + 'x'.repeat(10));
+  return socket; };
 
 test('a reply running at SIGTERM is saved as interrupted and the service ends cleanly', async t => {
   const c = await child(t);
@@ -149,9 +161,9 @@ test('a reply running at SIGTERM is saved as interrupted and the service ends cl
 });
 
 test('new connections are refused once the shutdown has begun; a request finishing then gets no service', async t => {
-  const service = await start(t), hold = stuck(service.port);
+  const service = await child(t), hold = stuckJson(service);
   await new Promise(resolve => setTimeout(resolve, 300));
-  service.child.kill('SIGTERM');
+  service.proc.kill('SIGTERM');
   await new Promise(resolve => setTimeout(resolve, 400));
   const refused = await new Promise(resolve => { const s = net.connect(service.port, '127.0.0.1'); s.on('connect', () => { s.destroy(); resolve('connected'); }); s.on('error', error => resolve(error.code)); });
   assert.equal(refused, 'ECONNREFUSED');
@@ -163,17 +175,37 @@ test('new connections are refused once the shutdown has begun; a request finishi
 });
 
 test('a client that never closes does not hold up the stop: its connection is forced shut after a few seconds', async t => {
-  const service = await start(t), hold = stuck(service.port); let closed = false; hold.on('close', () => { closed = true; });
+  const service = await child(t), hold = await stuck(service); let closed = false; hold.on('close', () => { closed = true; });
   await new Promise(resolve => setTimeout(resolve, 300));
-  const result = await timedStop(service);
-  assert.equal(result.code, 0); assert.ok(result.ms < 6000, `took ${result.ms} ms`); assert.ok(closed, 'the connection was closed by the service');
+  const result = await service.stop();
+  assert.equal(result.code, 0); assert.ok(result.ms < 4500, `took ${result.ms} ms (forced close at 3 s; the 6 s step limit must not be what ends it)`); console.log(`forced close: stopped in ${result.ms} ms`); assert.ok(closed, 'the connection was closed by the service');
 });
 
 test('a second SIGTERM closes the remaining connections at once', async t => {
-  const service = await start(t), hold = stuck(service.port);
+  const service = await child(t), hold = await stuck(service);
   await new Promise(resolve => setTimeout(resolve, 300));
-  const began = Date.now(); service.child.kill('SIGTERM');
-  await new Promise(resolve => setTimeout(resolve, 300)); service.child.kill('SIGTERM');
+  const began = Date.now(); service.proc.kill('SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 300)); service.proc.kill('SIGTERM');
   const result = await service.exited; hold.destroy();
   assert.equal(result.code, 0); assert.equal(result.signal, null); assert.ok(Date.now() - began < 2500, `took ${Date.now() - began} ms (the normal wait is 3 s)`);
+});
+
+// ---- a failing app.close() ends with exit code 1 (#151) ----
+test('a failing app.close() ends the process with exit code 1', async () => {
+  const { stopOnSignals } = await import(SERVER_URL);
+  const handlers = {}, proc = { exitCode: undefined, on: (name, fn) => { handlers[name] = fn; } };
+  const logged = []; const realError = console.error; console.error = (...a) => logged.push(a.join(' '));
+  try {
+    stopOnSignals({ close: () => Promise.reject(Object.assign(new Error('boom'), { code: 'EBOOM' })) }, proc);
+    handlers.SIGTERM(); await new Promise(resolve => setTimeout(resolve, 50));
+  } finally { console.error = realError; }
+  assert.equal(proc.exitCode, 1); assert.match(logged.join('\n'), /shutdown failed: EBOOM/);
+});
+
+test('a successful app.close() leaves the exit code alone', async () => {
+  const { stopOnSignals } = await import(SERVER_URL);
+  const handlers = {}, proc = { exitCode: undefined, on: (name, fn) => { handlers[name] = fn; } };
+  stopOnSignals({ close: () => Promise.resolve() }, proc);
+  handlers.SIGINT(); await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(proc.exitCode, undefined);
 });
