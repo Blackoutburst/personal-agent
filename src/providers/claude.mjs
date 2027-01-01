@@ -69,7 +69,8 @@ export function loginCommand({ binary = 'claude', home }) {
   return { binary, args: ['auth', 'login'], env: { CLAUDE_CONFIG_DIR: home } };
 }
 
-const NOT_SIGNED_IN = /not logged in|please run \/login|invalid api key|oauth token (has )?expired/i;
+// The last two are an expired login the CLI cannot renew. A plain 401 stays PROVIDER_ERROR here (#129).
+const NOT_SIGNED_IN = /not logged in|please run \/login|invalid api key|oauth token (has )?expired|login reached its time limit|run `claude auth login`/i;
 const USAGE_LIMIT = /usage limit|limit reached|rate limit/i;
 
 // Translate one stream-json line into zero or more normalized events.
